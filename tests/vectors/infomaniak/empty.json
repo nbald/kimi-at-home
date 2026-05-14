@@ -1,0 +1,434 @@
+{
+  "name": "empty",
+  "prompt": " ",
+  "system": null,
+  "model": "moonshotai/Kimi-K2.6",
+  "source": "Infomaniak API, likely BF16",
+  "temperature": 0,
+  "max_tokens": 16,
+  "content": " I notice your message appears to be empty or contains only formatting. How can I",
+  "usage": {
+    "prompt_tokens": 10,
+    "total_tokens": 26,
+    "completion_tokens": 16,
+    "prompt_tokens_details": null
+  },
+  "tokens": [
+    {
+      "token": "I",
+      "logprob": -0.6957466006278992,
+      "top_logprobs": [
+        {
+          "token": "I",
+          "logprob": -0.6957466006278992
+        },
+        {
+          "token": "I'm",
+          "logprob": -2.695746660232544
+        },
+        {
+          "token": "Hello",
+          "logprob": -2.883246660232544
+        },
+        {
+          "token": "你好",
+          "logprob": -3.070746660232544
+        },
+        {
+          "token": "It",
+          "logprob": -3.070746660232544
+        }
+      ]
+    },
+    {
+      "token": " notice",
+      "logprob": -0.31799256801605225,
+      "top_logprobs": [
+        {
+          "token": " notice",
+          "logprob": -0.31799256801605225
+        },
+        {
+          "token": " need",
+          "logprob": -2.067992687225342
+        },
+        {
+          "token": " see",
+          "logprob": -2.317992687225342
+        },
+        {
+          "token": " can",
+          "logprob": -3.942992687225342
+        },
+        {
+          "token": " don't",
+          "logprob": -4.067992687225342
+        }
+      ]
+    },
+    {
+      "token": " your",
+      "logprob": -0.3617820143699646,
+      "top_logprobs": [
+        {
+          "token": " your",
+          "logprob": -0.3617820143699646
+        },
+        {
+          "token": " you've",
+          "logprob": -1.4867820739746094
+        },
+        {
+          "token": " this",
+          "logprob": -3.6117820739746094
+        },
+        {
+          "token": " the",
+          "logprob": -3.8617820739746094
+        },
+        {
+          "token": " that",
+          "logprob": -4.486782073974609
+        }
+      ]
+    },
+    {
+      "token": " message",
+      "logprob": -0.0010156240314245224,
+      "top_logprobs": [
+        {
+          "token": " message",
+          "logprob": -0.0010156240314245224
+        },
+        {
+          "token": " input",
+          "logprob": -8.001015663146973
+        },
+        {
+          "token": " image",
+          "logprob": -8.251015663146973
+        },
+        {
+          "token": " prompt",
+          "logprob": -9.126015663146973
+        },
+        {
+          "token": " question",
+          "logprob": -9.438515663146973
+        }
+      ]
+    },
+    {
+      "token": " appears",
+      "logprob": -0.1435483992099762,
+      "top_logprobs": [
+        {
+          "token": " appears",
+          "logprob": -0.1435483992099762
+        },
+        {
+          "token": " seems",
+          "logprob": -2.7685484886169434
+        },
+        {
+          "token": " is",
+          "logprob": -3.1435484886169434
+        },
+        {
+          "token": " contains",
+          "logprob": -4.518548488616943
+        },
+        {
+          "token": " shows",
+          "logprob": -5.643548488616943
+        }
+      ]
+    },
+    {
+      "token": " to",
+      "logprob": -0.01446652039885521,
+      "top_logprobs": [
+        {
+          "token": " to",
+          "logprob": -0.01446652039885521
+        },
+        {
+          "token": " empty",
+          "logprob": -4.639466285705566
+        },
+        {
+          "token": " incomplete",
+          "logprob": -5.889466285705566
+        },
+        {
+          "token": " blank",
+          "logprob": -6.264466285705566
+        },
+        {
+          "token": " as",
+          "logprob": -11.576966285705566
+        }
+      ]
+    },
+    {
+      "token": " be",
+      "logprob": -0.002453771186992526,
+      "top_logprobs": [
+        {
+          "token": " be",
+          "logprob": -0.002453771186992526
+        },
+        {
+          "token": " contain",
+          "logprob": -6.127453804016113
+        },
+        {
+          "token": " have",
+          "logprob": -8.752453804016113
+        },
+        {
+          "token": " show",
+          "logprob": -10.002453804016113
+        },
+        {
+          "token": " start",
+          "logprob": -10.877453804016113
+        }
+      ]
+    },
+    {
+      "token": " empty",
+      "logprob": -0.3489166498184204,
+      "top_logprobs": [
+        {
+          "token": " empty",
+          "logprob": -0.3489166498184204
+        },
+        {
+          "token": " blank",
+          "logprob": -1.4739166498184204
+        },
+        {
+          "token": " incomplete",
+          "logprob": -2.973916530609131
+        },
+        {
+          "token": " cut",
+          "logprob": -5.223916530609131
+        },
+        {
+          "token": " just",
+          "logprob": -5.223916530609131
+        }
+      ]
+    },
+    {
+      "token": " or",
+      "logprob": -0.07165823876857758,
+      "top_logprobs": [
+        {
+          "token": " or",
+          "logprob": -0.07165823876857758
+        },
+        {
+          "token": ".",
+          "logprob": -2.821658134460449
+        },
+        {
+          "token": " —",
+          "logprob": -5.946658134460449
+        },
+        {
+          "token": " -",
+          "logprob": -6.196658134460449
+        },
+        {
+          "token": "—",
+          "logprob": -6.321658134460449
+        }
+      ]
+    },
+    {
+      "token": " contains",
+      "logprob": -0.6559016108512878,
+      "top_logprobs": [
+        {
+          "token": " contains",
+          "logprob": -0.6559016108512878
+        },
+        {
+          "token": " just",
+          "logprob": -0.7809016108512878
+        },
+        {
+          "token": " incomplete",
+          "logprob": -5.2809014320373535
+        },
+        {
+          "token": " may",
+          "logprob": -5.2809014320373535
+        },
+        {
+          "token": " contain",
+          "logprob": -5.6559014320373535
+        }
+      ]
+    },
+    {
+      "token": " only",
+      "logprob": -0.03284955024719238,
+      "top_logprobs": [
+        {
+          "token": " only",
+          "logprob": -0.03284955024719238
+        },
+        {
+          "token": " just",
+          "logprob": -4.657849311828613
+        },
+        {
+          "token": " formatting",
+          "logprob": -5.532849311828613
+        },
+        {
+          "token": " something",
+          "logprob": -5.657849311828613
+        },
+        {
+          "token": " a",
+          "logprob": -5.657849311828613
+        }
+      ]
+    },
+    {
+      "token": " formatting",
+      "logprob": -0.20998293161392212,
+      "top_logprobs": [
+        {
+          "token": " formatting",
+          "logprob": -0.20998293161392212
+        },
+        {
+          "token": " whitespace",
+          "logprob": -2.5849828720092773
+        },
+        {
+          "token": " a",
+          "logprob": -2.5849828720092773
+        },
+        {
+          "token": " the",
+          "logprob": -4.709982872009277
+        },
+        {
+          "token": " special",
+          "logprob": -5.084982872009277
+        }
+      ]
+    },
+    {
+      "token": ".",
+      "logprob": -0.22565266489982605,
+      "top_logprobs": [
+        {
+          "token": ".",
+          "logprob": -0.22565266489982605
+        },
+        {
+          "token": " characters",
+          "logprob": -1.8506526947021484
+        },
+        {
+          "token": " markers",
+          "logprob": -4.475652694702148
+        },
+        {
+          "token": " elements",
+          "logprob": -4.725652694702148
+        },
+        {
+          "token": " code",
+          "logprob": -5.100652694702148
+        }
+      ]
+    },
+    {
+      "token": " How",
+      "logprob": -0.008634612895548344,
+      "top_logprobs": [
+        {
+          "token": " How",
+          "logprob": -0.008634612895548344
+        },
+        {
+          "token": " I'm",
+          "logprob": -5.383634567260742
+        },
+        {
+          "token": " \n\n",
+          "logprob": -5.633634567260742
+        },
+        {
+          "token": " Is",
+          "logprob": -9.008634567260742
+        },
+        {
+          "token": " I'd",
+          "logprob": -9.133634567260742
+        }
+      ]
+    },
+    {
+      "token": " can",
+      "logprob": -1.3232143828645349e-05,
+      "top_logprobs": [
+        {
+          "token": " can",
+          "logprob": -1.3232143828645349e-05
+        },
+        {
+          "token": " may",
+          "logprob": -11.25001335144043
+        },
+        {
+          "token": " are",
+          "logprob": -16.81251335144043
+        },
+        {
+          "token": " might",
+          "logprob": -16.87501335144043
+        },
+        {
+          "token": " would",
+          "logprob": -16.87501335144043
+        }
+      ]
+    },
+    {
+      "token": " I",
+      "logprob": -1.311301275563892e-06,
+      "top_logprobs": [
+        {
+          "token": " I",
+          "logprob": -1.311301275563892e-06
+        },
+        {
+          "token": " help",
+          "logprob": -14.250000953674316
+        },
+        {
+          "token": " i",
+          "logprob": -15.250000953674316
+        },
+        {
+          "token": "I",
+          "logprob": -15.375000953674316
+        },
+        {
+          "token": " **",
+          "logprob": -16.437501907348633
+        }
+      ]
+    }
+  ]
+}

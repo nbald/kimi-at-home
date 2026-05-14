@@ -1,0 +1,1682 @@
+{
+  "name": "french",
+  "prompt": "Explique en une phrase ce qu'est un réseau de neurones.",
+  "system": null,
+  "model": "moonshotai/Kimi-K2.6",
+  "source": "Infomaniak API, likely BF16",
+  "temperature": 0,
+  "max_tokens": 64,
+  "content": " Un réseau de neurones est un modèle d'intelligence artificielle inspiré du cerveau humain, composé de couches de neurones artificiels interconnectés qui apprennent à reconnaître des patterns dans les données pour effectuer des tâches comme la classification,",
+  "usage": {
+    "prompt_tokens": 25,
+    "total_tokens": 89,
+    "completion_tokens": 64,
+    "prompt_tokens_details": null
+  },
+  "tokens": [
+    {
+      "token": "Un",
+      "logprob": -0.002300237538293004,
+      "top_logprobs": [
+        {
+          "token": "Un",
+          "logprob": -0.002300237538293004
+        },
+        {
+          "token": "C",
+          "logprob": -6.252300262451172
+        },
+        {
+          "token": "**",
+          "logprob": -9.377300262451172
+        },
+        {
+          "token": "\n\n",
+          "logprob": -9.689800262451172
+        },
+        {
+          "token": "Vo",
+          "logprob": -9.752300262451172
+        }
+      ]
+    },
+    {
+      "token": " ré",
+      "logprob": -0.0015263822861015797,
+      "top_logprobs": [
+        {
+          "token": " ré",
+          "logprob": -0.0015263822861015797
+        },
+        {
+          "token": " **",
+          "logprob": -6.501526355743408
+        },
+        {
+          "token": " re",
+          "logprob": -11.626526832580566
+        },
+        {
+          "token": " rés",
+          "logprob": -12.501526832580566
+        },
+        {
+          "token": " mod",
+          "logprob": -12.564026832580566
+        }
+      ]
+    },
+    {
+      "token": "se",
+      "logprob": -1.680836794548668e-05,
+      "top_logprobs": [
+        {
+          "token": "se",
+          "logprob": -1.680836794548668e-05
+        },
+        {
+          "token": "ss",
+          "logprob": -11.875017166137695
+        },
+        {
+          "token": "ése",
+          "logprob": -12.875017166137695
+        },
+        {
+          "token": "**",
+          "logprob": -12.937517166137695
+        },
+        {
+          "token": "sea",
+          "logprob": -13.187517166137695
+        }
+      ]
+    },
+    {
+      "token": "au",
+      "logprob": -1.1920922133867862e-06,
+      "top_logprobs": [
+        {
+          "token": "au",
+          "logprob": -1.1920922133867862e-06
+        },
+        {
+          "token": "aux",
+          "logprob": -13.625000953674316
+        },
+        {
+          "token": "aut",
+          "logprob": -17.375001907348633
+        },
+        {
+          "token": "aude",
+          "logprob": -17.875001907348633
+        },
+        {
+          "token": "u",
+          "logprob": -18.250001907348633
+        }
+      ]
+    },
+    {
+      "token": " de",
+      "logprob": -1.7881377516459906e-06,
+      "top_logprobs": [
+        {
+          "token": " de",
+          "logprob": -1.7881377516459906e-06
+        },
+        {
+          "token": " d",
+          "logprob": -14.500001907348633
+        },
+        {
+          "token": " neur",
+          "logprob": -14.812501907348633
+        },
+        {
+          "token": " est",
+          "logprob": -15.187501907348633
+        },
+        {
+          "token": " ",
+          "logprob": -15.750001907348633
+        }
+      ]
+    },
+    {
+      "token": " neur",
+      "logprob": -3.015949550899677e-05,
+      "top_logprobs": [
+        {
+          "token": " neur",
+          "logprob": -3.015949550899677e-05
+        },
+        {
+          "token": " **",
+          "logprob": -11.375030517578125
+        },
+        {
+          "token": " neurons",
+          "logprob": -12.000030517578125
+        },
+        {
+          "token": " neuron",
+          "logprob": -12.250030517578125
+        },
+        {
+          "token": " ré",
+          "logprob": -12.625030517578125
+        }
+      ]
+    },
+    {
+      "token": "ones",
+      "logprob": -3.135155202471651e-05,
+      "top_logprobs": [
+        {
+          "token": "ones",
+          "logprob": -3.135155202471651e-05
+        },
+        {
+          "token": "one",
+          "logprob": -10.375031471252441
+        },
+        {
+          "token": "ONES",
+          "logprob": -17.125030517578125
+        },
+        {
+          "token": " est",
+          "logprob": -17.375030517578125
+        },
+        {
+          "token": "unes",
+          "logprob": -17.500030517578125
+        }
+      ]
+    },
+    {
+      "token": " est",
+      "logprob": -0.00036900385748595,
+      "top_logprobs": [
+        {
+          "token": " est",
+          "logprob": -0.00036900385748595
+        },
+        {
+          "token": " art",
+          "logprob": -8.12536907196045
+        },
+        {
+          "token": ",",
+          "logprob": -11.12536907196045
+        },
+        {
+          "token": " mod",
+          "logprob": -12.06286907196045
+        },
+        {
+          "token": " **",
+          "logprob": -12.18786907196045
+        }
+      ]
+    },
+    {
+      "token": " un",
+      "logprob": -0.0003660247311927378,
+      "top_logprobs": [
+        {
+          "token": " un",
+          "logprob": -0.0003660247311927378
+        },
+        {
+          "token": " **",
+          "logprob": -8.3753662109375
+        },
+        {
+          "token": " une",
+          "logprob": -9.5003662109375
+        },
+        {
+          "token": " mod",
+          "logprob": -10.5003662109375
+        },
+        {
+          "token": " le",
+          "logprob": -11.3128662109375
+        }
+      ]
+    },
+    {
+      "token": " mod",
+      "logprob": -0.002646160777658224,
+      "top_logprobs": [
+        {
+          "token": " mod",
+          "logprob": -0.002646160777658224
+        },
+        {
+          "token": " syst",
+          "logprob": -6.627645969390869
+        },
+        {
+          "token": " **",
+          "logprob": -7.002645969390869
+        },
+        {
+          "token": " programme",
+          "logprob": -8.627646446228027
+        },
+        {
+          "token": " ensemble",
+          "logprob": -9.127646446228027
+        }
+      ]
+    },
+    {
+      "token": "èle",
+      "logprob": -6.496695277746767e-05,
+      "top_logprobs": [
+        {
+          "token": "èle",
+          "logprob": -6.496695277746767e-05
+        },
+        {
+          "token": "ème",
+          "logprob": -9.750064849853516
+        },
+        {
+          "token": "è",
+          "logprob": -12.125064849853516
+        },
+        {
+          "token": "ène",
+          "logprob": -14.750064849853516
+        },
+        {
+          "token": "é",
+          "logprob": -15.250064849853516
+        }
+      ]
+    },
+    {
+      "token": " d",
+      "logprob": -0.3649996519088745,
+      "top_logprobs": [
+        {
+          "token": " d",
+          "logprob": -0.3649996519088745
+        },
+        {
+          "token": " in",
+          "logprob": -1.2399996519088745
+        },
+        {
+          "token": " math",
+          "logprob": -4.989999771118164
+        },
+        {
+          "token": " de",
+          "logprob": -5.239999771118164
+        },
+        {
+          "token": " computation",
+          "logprob": -5.489999771118164
+        }
+      ]
+    },
+    {
+      "token": "'int",
+      "logprob": -0.18253794312477112,
+      "top_logprobs": [
+        {
+          "token": "'int",
+          "logprob": -0.18253794312477112
+        },
+        {
+          "token": "'",
+          "logprob": -1.8075379133224487
+        },
+        {
+          "token": "'in",
+          "logprob": -5.932538032531738
+        },
+        {
+          "token": "’",
+          "logprob": -9.682538032531738
+        },
+        {
+          "token": "int",
+          "logprob": -10.182538032531738
+        }
+      ]
+    },
+    {
+      "token": "elligence",
+      "logprob": -8.344646857949556e-07,
+      "top_logprobs": [
+        {
+          "token": "elligence",
+          "logprob": -8.344646857949556e-07
+        },
+        {
+          "token": " intelligence",
+          "logprob": -14.125000953674316
+        },
+        {
+          "token": "ellig",
+          "logprob": -16.25
+        },
+        {
+          "token": "é",
+          "logprob": -17.375
+        },
+        {
+          "token": "elli",
+          "logprob": -17.75
+        }
+      ]
+    },
+    {
+      "token": " art",
+      "logprob": -1.3470558769768104e-05,
+      "top_logprobs": [
+        {
+          "token": " art",
+          "logprob": -1.3470558769768104e-05
+        },
+        {
+          "token": " artic",
+          "logprob": -11.37501335144043
+        },
+        {
+          "token": " Art",
+          "logprob": -14.37501335144043
+        },
+        {
+          "token": " computation",
+          "logprob": -15.00001335144043
+        },
+        {
+          "token": " in",
+          "logprob": -15.31251335144043
+        }
+      ]
+    },
+    {
+      "token": "ific",
+      "logprob": -2.0265558760002023e-06,
+      "top_logprobs": [
+        {
+          "token": "ific",
+          "logprob": -2.0265558760002023e-06
+        },
+        {
+          "token": "IFIC",
+          "logprob": -14.250001907348633
+        },
+        {
+          "token": "ifice",
+          "logprob": -14.625001907348633
+        },
+        {
+          "token": "ifi",
+          "logprob": -14.625001907348633
+        },
+        {
+          "token": "ifique",
+          "logprob": -15.125001907348633
+        }
+      ]
+    },
+    {
+      "token": "ielle",
+      "logprob": -0.0385417565703392,
+      "top_logprobs": [
+        {
+          "token": "ielle",
+          "logprob": -0.0385417565703392
+        },
+        {
+          "token": "iel",
+          "logprob": -3.288541793823242
+        },
+        {
+          "token": "iale",
+          "logprob": -7.913541793823242
+        },
+        {
+          "token": "ière",
+          "logprob": -9.538541793823242
+        },
+        {
+          "token": "iele",
+          "logprob": -10.288541793823242
+        }
+      ]
+    },
+    {
+      "token": " inspir",
+      "logprob": -0.2568649649620056,
+      "top_logprobs": [
+        {
+          "token": " inspir",
+          "logprob": -0.2568649649620056
+        },
+        {
+          "token": " compos",
+          "logprob": -1.5068650245666504
+        },
+        {
+          "token": " constitu",
+          "logprob": -6.00686502456665
+        },
+        {
+          "token": " qui",
+          "logprob": -7.25686502456665
+        },
+        {
+          "token": " struct",
+          "logprob": -7.50686502456665
+        }
+      ]
+    },
+    {
+      "token": "é",
+      "logprob": -2.3841855067985307e-07,
+      "top_logprobs": [
+        {
+          "token": "é",
+          "logprob": -2.3841855067985307e-07
+        },
+        {
+          "token": "er",
+          "logprob": -15.375
+        },
+        {
+          "token": "ée",
+          "logprob": -16.875
+        },
+        {
+          "token": " du",
+          "logprob": -17
+        },
+        {
+          "token": "és",
+          "logprob": -18.5
+        }
+      ]
+    },
+    {
+      "token": " du",
+      "logprob": -3.4570634852570947e-06,
+      "top_logprobs": [
+        {
+          "token": " du",
+          "logprob": -3.4570634852570947e-06
+        },
+        {
+          "token": "du",
+          "logprob": -13.000003814697266
+        },
+        {
+          "token": " de",
+          "logprob": -14.250003814697266
+        },
+        {
+          "token": " bi",
+          "logprob": -15.625003814697266
+        },
+        {
+          "token": " par",
+          "logprob": -15.875003814697266
+        }
+      ]
+    },
+    {
+      "token": " c",
+      "logprob": -0.08896290510892868,
+      "top_logprobs": [
+        {
+          "token": " c",
+          "logprob": -0.08896290510892868
+        },
+        {
+          "token": " fonction",
+          "logprob": -2.4639627933502197
+        },
+        {
+          "token": " cortex",
+          "logprob": -11.46396255493164
+        },
+        {
+          "token": " cerv",
+          "logprob": -11.96396255493164
+        },
+        {
+          "token": " cer",
+          "logprob": -13.71396255493164
+        }
+      ]
+    },
+    {
+      "token": "erve",
+      "logprob": -2.3841855067985307e-07,
+      "top_logprobs": [
+        {
+          "token": "erve",
+          "logprob": -2.3841855067985307e-07
+        },
+        {
+          "token": "œ",
+          "logprob": -16
+        },
+        {
+          "token": "ERVE",
+          "logprob": -16.375
+        },
+        {
+          "token": "éré",
+          "logprob": -17.125
+        },
+        {
+          "token": "erv",
+          "logprob": -18.625
+        }
+      ]
+    },
+    {
+      "token": "au",
+      "logprob": -2.3841855067985307e-07,
+      "top_logprobs": [
+        {
+          "token": "au",
+          "logprob": -2.3841855067985307e-07
+        },
+        {
+          "token": "aux",
+          "logprob": -15.75
+        },
+        {
+          "token": " hum",
+          "logprob": -17.75
+        },
+        {
+          "token": "a",
+          "logprob": -18.25
+        },
+        {
+          "token": "u",
+          "logprob": -18.375
+        }
+      ]
+    },
+    {
+      "token": " hum",
+      "logprob": -0.0012056708801537752,
+      "top_logprobs": [
+        {
+          "token": " hum",
+          "logprob": -0.0012056708801537752
+        },
+        {
+          "token": " bi",
+          "logprob": -6.7512054443359375
+        },
+        {
+          "token": ",",
+          "logprob": -10.376205444335938
+        },
+        {
+          "token": " human",
+          "logprob": -13.501205444335938
+        },
+        {
+          "token": "hum",
+          "logprob": -13.751205444335938
+        }
+      ]
+    },
+    {
+      "token": "ain",
+      "logprob": -1.1920928244535389e-07,
+      "top_logprobs": [
+        {
+          "token": "ain",
+          "logprob": -1.1920928244535389e-07
+        },
+        {
+          "token": "aine",
+          "logprob": -16.625
+        },
+        {
+          "token": "ains",
+          "logprob": -18
+        },
+        {
+          "token": "AIN",
+          "logprob": -18.75
+        },
+        {
+          "token": ",",
+          "logprob": -19.125
+        }
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.00011562632425921038,
+      "top_logprobs": [
+        {
+          "token": ",",
+          "logprob": -0.00011562632425921038
+        },
+        {
+          "token": " qui",
+          "logprob": -9.375115394592285
+        },
+        {
+          "token": " où",
+          "logprob": -11.000115394592285
+        },
+        {
+          "token": " et",
+          "logprob": -12.125115394592285
+        },
+        {
+          "token": " compos",
+          "logprob": -12.500115394592285
+        }
+      ]
+    },
+    {
+      "token": " compos",
+      "logprob": -0.004257187247276306,
+      "top_logprobs": [
+        {
+          "token": " compos",
+          "logprob": -0.004257187247276306
+        },
+        {
+          "token": " constitu",
+          "logprob": -5.8792572021484375
+        },
+        {
+          "token": " capable",
+          "logprob": -6.6292572021484375
+        },
+        {
+          "token": " où",
+          "logprob": -9.754257202148438
+        },
+        {
+          "token": " compose",
+          "logprob": -10.504257202148438
+        }
+      ]
+    },
+    {
+      "token": "é",
+      "logprob": -2.50339189733495e-06,
+      "top_logprobs": [
+        {
+          "token": "é",
+          "logprob": -2.50339189733495e-06
+        },
+        {
+          "token": "ée",
+          "logprob": -13.62500286102295
+        },
+        {
+          "token": "és",
+          "logprob": -13.87500286102295
+        },
+        {
+          "token": "éd",
+          "logprob": -15.75000286102295
+        },
+        {
+          "token": " de",
+          "logprob": -16.062501907348633
+        }
+      ]
+    },
+    {
+      "token": " de",
+      "logprob": -0.003195776604115963,
+      "top_logprobs": [
+        {
+          "token": " de",
+          "logprob": -0.003195776604115963
+        },
+        {
+          "token": " d",
+          "logprob": -5.753195762634277
+        },
+        {
+          "token": " couches",
+          "logprob": -11.003195762634277
+        },
+        {
+          "token": " of",
+          "logprob": -14.628195762634277
+        },
+        {
+          "token": " **",
+          "logprob": -14.940695762634277
+        }
+      ]
+    },
+    {
+      "token": " couches",
+      "logprob": -0.10052714496850967,
+      "top_logprobs": [
+        {
+          "token": " couches",
+          "logprob": -0.10052714496850967
+        },
+        {
+          "token": " neur",
+          "logprob": -2.350527048110962
+        },
+        {
+          "token": " cell",
+          "logprob": -8.975526809692383
+        },
+        {
+          "token": " neuron",
+          "logprob": -9.600526809692383
+        },
+        {
+          "token": " n",
+          "logprob": -9.725526809692383
+        }
+      ]
+    },
+    {
+      "token": " de",
+      "logprob": -0.0013318725395947695,
+      "top_logprobs": [
+        {
+          "token": " de",
+          "logprob": -0.0013318725395947695
+        },
+        {
+          "token": " d",
+          "logprob": -6.751331806182861
+        },
+        {
+          "token": " interconnect",
+          "logprob": -8.75133228302002
+        },
+        {
+          "token": " inter",
+          "logprob": -13.50133228302002
+        },
+        {
+          "token": " neuron",
+          "logprob": -14.12633228302002
+        }
+      ]
+    },
+    {
+      "token": " neur",
+      "logprob": -0.0871632844209671,
+      "top_logprobs": [
+        {
+          "token": " neur",
+          "logprob": -0.0871632844209671
+        },
+        {
+          "token": " «",
+          "logprob": -3.337163209915161
+        },
+        {
+          "token": " n",
+          "logprob": -3.337163209915161
+        },
+        {
+          "token": " \"",
+          "logprob": -4.71216344833374
+        },
+        {
+          "token": " **",
+          "logprob": -6.83716344833374
+        }
+      ]
+    },
+    {
+      "token": "ones",
+      "logprob": -1.6689286894688848e-06,
+      "top_logprobs": [
+        {
+          "token": "ones",
+          "logprob": -1.6689286894688848e-06
+        },
+        {
+          "token": "one",
+          "logprob": -14.125001907348633
+        },
+        {
+          "token": "ons",
+          "logprob": -14.875001907348633
+        },
+        {
+          "token": "unes",
+          "logprob": -15.750001907348633
+        },
+        {
+          "token": "ules",
+          "logprob": -15.750001907348633
+        }
+      ]
+    },
+    {
+      "token": " art",
+      "logprob": -0.00012838016846217215,
+      "top_logprobs": [
+        {
+          "token": " art",
+          "logprob": -0.00012838016846217215
+        },
+        {
+          "token": " interconnect",
+          "logprob": -9.125128746032715
+        },
+        {
+          "token": " artic",
+          "logprob": -11.375128746032715
+        },
+        {
+          "token": "-art",
+          "logprob": -12.875128746032715
+        },
+        {
+          "token": "art",
+          "logprob": -13.625128746032715
+        }
+      ]
+    },
+    {
+      "token": "ific",
+      "logprob": -3.576278118089249e-07,
+      "top_logprobs": [
+        {
+          "token": "ific",
+          "logprob": -3.576278118089249e-07
+        },
+        {
+          "token": "i",
+          "logprob": -15.75
+        },
+        {
+          "token": "ifi",
+          "logprob": -16.625
+        },
+        {
+          "token": "ifice",
+          "logprob": -17.25
+        },
+        {
+          "token": "IFIC",
+          "logprob": -18.5
+        }
+      ]
+    },
+    {
+      "token": "iels",
+      "logprob": -8.34461570775602e-06,
+      "top_logprobs": [
+        {
+          "token": "iels",
+          "logprob": -8.34461570775602e-06
+        },
+        {
+          "token": " interconnect",
+          "logprob": -12.250008583068848
+        },
+        {
+          "token": "iel",
+          "logprob": -12.750008583068848
+        },
+        {
+          "token": "ils",
+          "logprob": -14.625008583068848
+        },
+        {
+          "token": "illes",
+          "logprob": -16.62500762939453
+        }
+      ]
+    },
+    {
+      "token": " interconnect",
+      "logprob": -0.0008226824575103819,
+      "top_logprobs": [
+        {
+          "token": " interconnect",
+          "logprob": -0.0008226824575103819
+        },
+        {
+          "token": " inter",
+          "logprob": -7.3758225440979
+        },
+        {
+          "token": " connect",
+          "logprob": -9.500823020935059
+        },
+        {
+          "token": " interconnected",
+          "logprob": -10.000823020935059
+        },
+        {
+          "token": " reli",
+          "logprob": -10.125823020935059
+        }
+      ]
+    },
+    {
+      "token": "és",
+      "logprob": -0.00010954733443213627,
+      "top_logprobs": [
+        {
+          "token": "és",
+          "logprob": -0.00010954733443213627
+        },
+        {
+          "token": "ées",
+          "logprob": -9.125109672546387
+        },
+        {
+          "token": "é",
+          "logprob": -15.375109672546387
+        },
+        {
+          "token": "es",
+          "logprob": -15.500109672546387
+        },
+        {
+          "token": " qui",
+          "logprob": -15.875109672546387
+        }
+      ]
+    },
+    {
+      "token": " qui",
+      "logprob": -0.0011655449634417892,
+      "top_logprobs": [
+        {
+          "token": " qui",
+          "logprob": -0.0011655449634417892
+        },
+        {
+          "token": ",",
+          "logprob": -7.376165390014648
+        },
+        {
+          "token": " cap",
+          "logprob": -8.251165390014648
+        },
+        {
+          "token": " capable",
+          "logprob": -9.376165390014648
+        },
+        {
+          "token": " (",
+          "logprob": -9.626165390014648
+        }
+      ]
+    },
+    {
+      "token": " app",
+      "logprob": -0.23594069480895996,
+      "top_logprobs": [
+        {
+          "token": " app",
+          "logprob": -0.23594069480895996
+        },
+        {
+          "token": " trait",
+          "logprob": -1.61094069480896
+        },
+        {
+          "token": " analys",
+          "logprob": -4.610940933227539
+        },
+        {
+          "token": " extra",
+          "logprob": -9.360940933227539
+        },
+        {
+          "token": " tra",
+          "logprob": -9.485940933227539
+        }
+      ]
+    },
+    {
+      "token": "ren",
+      "logprob": -3.576278118089249e-07,
+      "top_logprobs": [
+        {
+          "token": "ren",
+          "logprob": -3.576278118089249e-07
+        },
+        {
+          "token": "rend",
+          "logprob": -15.25
+        },
+        {
+          "token": "rena",
+          "logprob": -16.5
+        },
+        {
+          "token": "enn",
+          "logprob": -18.25
+        },
+        {
+          "token": "REN",
+          "logprob": -19.5
+        }
+      ]
+    },
+    {
+      "token": "n",
+      "logprob": -2.50339189733495e-06,
+      "top_logprobs": [
+        {
+          "token": "n",
+          "logprob": -2.50339189733495e-06
+        },
+        {
+          "token": "nen",
+          "logprob": -13.62500286102295
+        },
+        {
+          "token": "ent",
+          "logprob": -14.25000286102295
+        },
+        {
+          "token": "dent",
+          "logprob": -14.75000286102295
+        },
+        {
+          "token": "nn",
+          "logprob": -15.50000286102295
+        }
+      ]
+    },
+    {
+      "token": "ent",
+      "logprob": -8.344646857949556e-07,
+      "top_logprobs": [
+        {
+          "token": "ent",
+          "logprob": -8.344646857949556e-07
+        },
+        {
+          "token": "ant",
+          "logprob": -14.000000953674316
+        },
+        {
+          "token": "ENT",
+          "logprob": -18.625
+        },
+        {
+          "token": " à",
+          "logprob": -18.625
+        },
+        {
+          "token": "ont",
+          "logprob": -19.875
+        }
+      ]
+    },
+    {
+      "token": " à",
+      "logprob": -0.0007544293766841292,
+      "top_logprobs": [
+        {
+          "token": " à",
+          "logprob": -0.0007544293766841292
+        },
+        {
+          "token": " automat",
+          "logprob": -7.875754356384277
+        },
+        {
+          "token": " progressive",
+          "logprob": -8.625754356384277
+        },
+        {
+          "token": " par",
+          "logprob": -9.500754356384277
+        },
+        {
+          "token": " des",
+          "logprob": -9.750754356384277
+        }
+      ]
+    },
+    {
+      "token": " recon",
+      "logprob": -0.012980487197637558,
+      "top_logprobs": [
+        {
+          "token": " recon",
+          "logprob": -0.012980487197637558
+        },
+        {
+          "token": " partir",
+          "logprob": -4.7629804611206055
+        },
+        {
+          "token": " identifier",
+          "logprob": -5.8879804611206055
+        },
+        {
+          "token": " re",
+          "logprob": -6.6379804611206055
+        },
+        {
+          "token": " effect",
+          "logprob": -9.012980461120605
+        }
+      ]
+    },
+    {
+      "token": "na",
+      "logprob": -4.768370445162873e-07,
+      "top_logprobs": [
+        {
+          "token": "na",
+          "logprob": -4.768370445162873e-07
+        },
+        {
+          "token": "naissance",
+          "logprob": -14.75
+        },
+        {
+          "token": "naire",
+          "logprob": -17
+        },
+        {
+          "token": "a",
+          "logprob": -17.5
+        },
+        {
+          "token": "no",
+          "logprob": -17.625
+        }
+      ]
+    },
+    {
+      "token": "î",
+      "logprob": -1.6569954823353328e-05,
+      "top_logprobs": [
+        {
+          "token": "î",
+          "logprob": -1.6569954823353328e-05
+        },
+        {
+          "token": "ît",
+          "logprob": -11.375016212463379
+        },
+        {
+          "token": "ï",
+          "logprob": -12.250016212463379
+        },
+        {
+          "token": "Î",
+          "logprob": -15.625016212463379
+        },
+        {
+          "token": "iss",
+          "logprob": -16.750017166137695
+        }
+      ]
+    },
+    {
+      "token": "tre",
+      "logprob": -1.1920928244535389e-07,
+      "top_logprobs": [
+        {
+          "token": "tre",
+          "logprob": -1.1920928244535389e-07
+        },
+        {
+          "token": "tr",
+          "logprob": -16
+        },
+        {
+          "token": "re",
+          "logprob": -17.75
+        },
+        {
+          "token": "tt",
+          "logprob": -18.5
+        },
+        {
+          "token": "-t",
+          "logprob": -18.875
+        }
+      ]
+    },
+    {
+      "token": " des",
+      "logprob": -4.410734163684538e-06,
+      "top_logprobs": [
+        {
+          "token": " des",
+          "logprob": -4.410734163684538e-06
+        },
+        {
+          "token": " les",
+          "logprob": -12.375004768371582
+        },
+        {
+          "token": "des",
+          "logprob": -16.250003814697266
+        },
+        {
+          "token": " et",
+          "logprob": -17.187503814697266
+        },
+        {
+          "token": " Des",
+          "logprob": -18.437503814697266
+        }
+      ]
+    },
+    {
+      "token": " patterns",
+      "logprob": -0.18751227855682373,
+      "top_logprobs": [
+        {
+          "token": " patterns",
+          "logprob": -0.18751227855682373
+        },
+        {
+          "token": " motifs",
+          "logprob": -1.8125122785568237
+        },
+        {
+          "token": " sch",
+          "logprob": -4.937512397766113
+        },
+        {
+          "token": " mod",
+          "logprob": -8.187512397766113
+        },
+        {
+          "token": " patrons",
+          "logprob": -8.437512397766113
+        }
+      ]
+    },
+    {
+      "token": " dans",
+      "logprob": -0.023447036743164062,
+      "top_logprobs": [
+        {
+          "token": " dans",
+          "logprob": -0.023447036743164062
+        },
+        {
+          "token": " et",
+          "logprob": -4.023447036743164
+        },
+        {
+          "token": " à",
+          "logprob": -5.273447036743164
+        },
+        {
+          "token": " pour",
+          "logprob": -9.398447036743164
+        },
+        {
+          "token": " en",
+          "logprob": -9.898447036743164
+        }
+      ]
+    },
+    {
+      "token": " les",
+      "logprob": -0.1269422173500061,
+      "top_logprobs": [
+        {
+          "token": " les",
+          "logprob": -0.1269422173500061
+        },
+        {
+          "token": " des",
+          "logprob": -2.1269421577453613
+        },
+        {
+          "token": " données",
+          "logprob": -12.12694263458252
+        },
+        {
+          "token": " vos",
+          "logprob": -12.56444263458252
+        },
+        {
+          "token": " de",
+          "logprob": -12.87694263458252
+        }
+      ]
+    },
+    {
+      "token": " données",
+      "logprob": -1.9788545614574105e-05,
+      "top_logprobs": [
+        {
+          "token": " données",
+          "logprob": -1.9788545614574105e-05
+        },
+        {
+          "token": " donn",
+          "logprob": -11.000020027160645
+        },
+        {
+          "token": " don",
+          "logprob": -13.375020027160645
+        },
+        {
+          "token": " dados",
+          "logprob": -14.125020027160645
+        },
+        {
+          "token": "don",
+          "logprob": -15.437520027160645
+        }
+      ]
+    },
+    {
+      "token": " pour",
+      "logprob": -0.04704609885811806,
+      "top_logprobs": [
+        {
+          "token": " pour",
+          "logprob": -0.04704609885811806
+        },
+        {
+          "token": " en",
+          "logprob": -3.422046184539795
+        },
+        {
+          "token": " par",
+          "logprob": -4.922046184539795
+        },
+        {
+          "token": ".",
+          "logprob": -5.797046184539795
+        },
+        {
+          "token": " a",
+          "logprob": -6.547046184539795
+        }
+      ]
+    },
+    {
+      "token": " effect",
+      "logprob": -0.00958035048097372,
+      "top_logprobs": [
+        {
+          "token": " effect",
+          "logprob": -0.00958035048097372
+        },
+        {
+          "token": " ré",
+          "logprob": -4.759580135345459
+        },
+        {
+          "token": " accompl",
+          "logprob": -7.634580135345459
+        },
+        {
+          "token": " rés",
+          "logprob": -8.134580612182617
+        },
+        {
+          "token": " faire",
+          "logprob": -8.759580612182617
+        }
+      ]
+    },
+    {
+      "token": "uer",
+      "logprob": -3.576278118089249e-07,
+      "top_logprobs": [
+        {
+          "token": "uer",
+          "logprob": -3.576278118089249e-07
+        },
+        {
+          "token": "u",
+          "logprob": -15.25
+        },
+        {
+          "token": "eur",
+          "logprob": -16.625
+        },
+        {
+          "token": "uel",
+          "logprob": -18.125
+        },
+        {
+          "token": "urer",
+          "logprob": -19.625
+        }
+      ]
+    },
+    {
+      "token": " des",
+      "logprob": -1.2397689715726301e-05,
+      "top_logprobs": [
+        {
+          "token": " des",
+          "logprob": -1.2397689715726301e-05
+        },
+        {
+          "token": " de",
+          "logprob": -12.000012397766113
+        },
+        {
+          "token": " t",
+          "logprob": -12.875012397766113
+        },
+        {
+          "token": " une",
+          "logprob": -13.375012397766113
+        },
+        {
+          "token": " pré",
+          "logprob": -13.875012397766113
+        }
+      ]
+    },
+    {
+      "token": " t",
+      "logprob": -0.6364922523498535,
+      "top_logprobs": [
+        {
+          "token": " t",
+          "logprob": -0.6364922523498535
+        },
+        {
+          "token": " pré",
+          "logprob": -0.7614922523498535
+        },
+        {
+          "token": " pr",
+          "logprob": -5.6364922523498535
+        },
+        {
+          "token": " predictions",
+          "logprob": -8.261491775512695
+        },
+        {
+          "token": " trait",
+          "logprob": -10.511491775512695
+        }
+      ]
+    },
+    {
+      "token": "â",
+      "logprob": -1.3470558769768104e-05,
+      "top_logprobs": [
+        {
+          "token": "â",
+          "logprob": -1.3470558769768104e-05
+        },
+        {
+          "token": "aches",
+          "logprob": -11.25001335144043
+        },
+        {
+          "token": "ê",
+          "logprob": -15.62501335144043
+        },
+        {
+          "token": "ches",
+          "logprob": -16.62501335144043
+        },
+        {
+          "token": "Â",
+          "logprob": -16.75001335144043
+        }
+      ]
+    },
+    {
+      "token": "ches",
+      "logprob": -4.172316494077677e-06,
+      "top_logprobs": [
+        {
+          "token": "ches",
+          "logprob": -4.172316494077677e-06
+        },
+        {
+          "token": "hes",
+          "logprob": -13.250003814697266
+        },
+        {
+          "token": "ques",
+          "logprob": -13.500003814697266
+        },
+        {
+          "token": "che",
+          "logprob": -14.625003814697266
+        },
+        {
+          "token": "ch",
+          "logprob": -14.875003814697266
+        }
+      ]
+    },
+    {
+      "token": " comme",
+      "logprob": -0.02387709729373455,
+      "top_logprobs": [
+        {
+          "token": " comme",
+          "logprob": -0.02387709729373455
+        },
+        {
+          "token": " de",
+          "logprob": -4.023877143859863
+        },
+        {
+          "token": " pré",
+          "logprob": -5.773877143859863
+        },
+        {
+          "token": " tel",
+          "logprob": -6.523877143859863
+        },
+        {
+          "token": " complexes",
+          "logprob": -7.648877143859863
+        }
+      ]
+    },
+    {
+      "token": " la",
+      "logprob": -6.246371776796877e-05,
+      "top_logprobs": [
+        {
+          "token": " la",
+          "logprob": -6.246371776796877e-05
+        },
+        {
+          "token": " classification",
+          "logprob": -10.000061988830566
+        },
+        {
+          "token": " class",
+          "logprob": -11.750061988830566
+        },
+        {
+          "token": " classifier",
+          "logprob": -12.875061988830566
+        },
+        {
+          "token": " de",
+          "logprob": -13.125061988830566
+        }
+      ]
+    },
+    {
+      "token": " classification",
+      "logprob": -0.0023853916209191084,
+      "top_logprobs": [
+        {
+          "token": " classification",
+          "logprob": -0.0023853916209191084
+        },
+        {
+          "token": " pr",
+          "logprob": -6.12738561630249
+        },
+        {
+          "token": "classification",
+          "logprob": -9.377385139465332
+        },
+        {
+          "token": " recon",
+          "logprob": -9.627385139465332
+        },
+        {
+          "token": " class",
+          "logprob": -10.627385139465332
+        }
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.014195535331964493,
+      "top_logprobs": [
+        {
+          "token": ",",
+          "logprob": -0.014195535331964493
+        },
+        {
+          "token": " ou",
+          "logprob": -4.264195442199707
+        },
+        {
+          "token": " d",
+          "logprob": -11.389195442199707
+        },
+        {
+          "token": ".",
+          "logprob": -11.764195442199707
+        },
+        {
+          "token": " de",
+          "logprob": -12.014195442199707
+        }
+      ]
+    }
+  ]
+}

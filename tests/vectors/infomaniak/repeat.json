@@ -1,0 +1,304 @@
+{
+  "name": "repeat",
+  "prompt": "Repeat exactly: The quick brown fox jumps over the lazy dog.",
+  "system": null,
+  "model": "moonshotai/Kimi-K2.6",
+  "source": "Infomaniak API, likely BF16",
+  "temperature": 0,
+  "max_tokens": 32,
+  "content": " The quick brown fox jumps over the lazy dog.",
+  "usage": {
+    "prompt_tokens": 22,
+    "total_tokens": 33,
+    "completion_tokens": 11,
+    "prompt_tokens_details": null
+  },
+  "tokens": [
+    {
+      "token": "The",
+      "logprob": -0.0008361419313587248,
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -0.0008361419313587248
+        },
+        {
+          "token": "Repeat",
+          "logprob": -8.563336372375488
+        },
+        {
+          "token": "I",
+          "logprob": -8.750836372375488
+        },
+        {
+          "token": "Exactly",
+          "logprob": -9.813336372375488
+        },
+        {
+          "token": "**",
+          "logprob": -10.000836372375488
+        }
+      ]
+    },
+    {
+      "token": " quick",
+      "logprob": -0.00036745471879839897,
+      "top_logprobs": [
+        {
+          "token": " quick",
+          "logprob": -0.00036745471879839897
+        },
+        {
+          "token": " user",
+          "logprob": -8.125367164611816
+        },
+        {
+          "token": " image",
+          "logprob": -11.125367164611816
+        },
+        {
+          "token": "quick",
+          "logprob": -11.937867164611816
+        },
+        {
+          "token": " exact",
+          "logprob": -12.250367164611816
+        }
+      ]
+    },
+    {
+      "token": " brown",
+      "logprob": -6.198863957251888e-06,
+      "top_logprobs": [
+        {
+          "token": " brown",
+          "logprob": -6.198863957251888e-06
+        },
+        {
+          "token": "brown",
+          "logprob": -12.375005722045898
+        },
+        {
+          "token": " Brown",
+          "logprob": -14.312505722045898
+        },
+        {
+          "token": "棕色",
+          "logprob": -14.625005722045898
+        },
+        {
+          "token": " brow",
+          "logprob": -15.625005722045898
+        }
+      ]
+    },
+    {
+      "token": " fox",
+      "logprob": -0.00010418349120300263,
+      "top_logprobs": [
+        {
+          "token": " fox",
+          "logprob": -0.00010418349120300263
+        },
+        {
+          "token": "fox",
+          "logprob": -9.625103950500488
+        },
+        {
+          "token": " dog",
+          "logprob": -11.250103950500488
+        },
+        {
+          "token": " frog",
+          "logprob": -12.375103950500488
+        },
+        {
+          "token": " Fox",
+          "logprob": -12.437603950500488
+        }
+      ]
+    },
+    {
+      "token": " jumps",
+      "logprob": -5.483612312673358e-06,
+      "top_logprobs": [
+        {
+          "token": " jumps",
+          "logprob": -5.483612312673358e-06
+        },
+        {
+          "token": " jumped",
+          "logprob": -13.250005722045898
+        },
+        {
+          "token": " j",
+          "logprob": -14.125005722045898
+        },
+        {
+          "token": ".",
+          "logprob": -14.437505722045898
+        },
+        {
+          "token": " jump",
+          "logprob": -15.000005722045898
+        }
+      ]
+    },
+    {
+      "token": " over",
+      "logprob": -8.106198947643861e-06,
+      "top_logprobs": [
+        {
+          "token": " over",
+          "logprob": -8.106198947643861e-06
+        },
+        {
+          "token": ".",
+          "logprob": -13.187507629394531
+        },
+        {
+          "token": "over",
+          "logprob": -13.312507629394531
+        },
+        {
+          "token": " o",
+          "logprob": -14.312507629394531
+        },
+        {
+          "token": " ",
+          "logprob": -14.312507629394531
+        }
+      ]
+    },
+    {
+      "token": " the",
+      "logprob": -2.622600959512056e-06,
+      "top_logprobs": [
+        {
+          "token": " the",
+          "logprob": -2.622600959512056e-06
+        },
+        {
+          "token": " ",
+          "logprob": -14.00000286102295
+        },
+        {
+          "token": " a",
+          "logprob": -14.50000286102295
+        },
+        {
+          "token": " lazy",
+          "logprob": -15.06250286102295
+        },
+        {
+          "token": "\n",
+          "logprob": -15.68750286102295
+        }
+      ]
+    },
+    {
+      "token": " lazy",
+      "logprob": -1.5020257706055418e-05,
+      "top_logprobs": [
+        {
+          "token": " lazy",
+          "logprob": -1.5020257706055418e-05
+        },
+        {
+          "token": "lazy",
+          "logprob": -11.437515258789062
+        },
+        {
+          "token": ".lazy",
+          "logprob": -14.125015258789062
+        },
+        {
+          "token": " dog",
+          "logprob": -14.750015258789062
+        },
+        {
+          "token": " ",
+          "logprob": -15.062515258789062
+        }
+      ]
+    },
+    {
+      "token": " dog",
+      "logprob": -7.271740287251305e-06,
+      "top_logprobs": [
+        {
+          "token": " dog",
+          "logprob": -7.271740287251305e-06
+        },
+        {
+          "token": " fox",
+          "logprob": -13.187507629394531
+        },
+        {
+          "token": " ",
+          "logprob": -13.687507629394531
+        },
+        {
+          "token": "<|im_end|>",
+          "logprob": -14.187507629394531
+        },
+        {
+          "token": "狗",
+          "logprob": -14.250007629394531
+        }
+      ]
+    },
+    {
+      "token": ".",
+      "logprob": -0.004296121187508106,
+      "top_logprobs": [
+        {
+          "token": ".",
+          "logprob": -0.004296121187508106
+        },
+        {
+          "token": "<|im_end|>",
+          "logprob": -5.50429630279541
+        },
+        {
+          "token": ".\n\n",
+          "logprob": -9.06679630279541
+        },
+        {
+          "token": ".\n",
+          "logprob": -10.50429630279541
+        },
+        {
+          "token": "。",
+          "logprob": -11.56679630279541
+        }
+      ]
+    },
+    {
+      "token": "<|im_end|>",
+      "logprob": -9.440929716220126e-05,
+      "top_logprobs": [
+        {
+          "token": "<|im_end|>",
+          "logprob": -9.440929716220126e-05
+        },
+        {
+          "token": "</think>",
+          "logprob": -10.312594413757324
+        },
+        {
+          "token": " ",
+          "logprob": -11.687594413757324
+        },
+        {
+          "token": " I",
+          "logprob": -11.937594413757324
+        },
+        {
+          "token": " The",
+          "logprob": -12.125094413757324
+        }
+      ]
+    }
+  ]
+}

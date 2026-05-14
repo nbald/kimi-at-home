@@ -1,0 +1,798 @@
+{
+  "name": "logic",
+  "prompt": "If all roses are flowers and some flowers fade quickly, can we conclude that some roses fade quickly? Answer yes or no and explain in one sentence.",
+  "system": null,
+  "model": "moonshotai/Kimi-K2.6",
+  "source": "Infomaniak API, likely BF16",
+  "temperature": 0,
+  "max_tokens": 64,
+  "content": " No, because the flowers that fade quickly might all be non-roses, so the \"some flowers\" group may not include any roses.",
+  "usage": {
+    "prompt_tokens": 39,
+    "total_tokens": 69,
+    "completion_tokens": 30,
+    "prompt_tokens_details": null
+  },
+  "tokens": [
+    {
+      "token": "No",
+      "logprob": -0.0029685499612241983,
+      "top_logprobs": [
+        {
+          "token": "No",
+          "logprob": -0.0029685499612241983
+        },
+        {
+          "token": "**",
+          "logprob": -6.127968788146973
+        },
+        {
+          "token": "\n\n",
+          "logprob": -7.877968788146973
+        },
+        {
+          "token": "Yes",
+          "logprob": -8.377968788146973
+        },
+        {
+          "token": "no",
+          "logprob": -9.252968788146973
+        }
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.02940506301820278,
+      "top_logprobs": [
+        {
+          "token": ",",
+          "logprob": -0.02940506301820278
+        },
+        {
+          "token": ";",
+          "logprob": -3.904405117034912
+        },
+        {
+          "token": " —",
+          "logprob": -5.904405117034912
+        },
+        {
+          "token": "—",
+          "logprob": -6.154405117034912
+        },
+        {
+          "token": " -",
+          "logprob": -6.279405117034912
+        }
+      ]
+    },
+    {
+      "token": " because",
+      "logprob": -0.018518881872296333,
+      "top_logprobs": [
+        {
+          "token": " because",
+          "logprob": -0.018518881872296333
+        },
+        {
+          "token": " we",
+          "logprob": -4.643518924713135
+        },
+        {
+          "token": " the",
+          "logprob": -4.768518924713135
+        },
+        {
+          "token": " \"",
+          "logprob": -9.518518447875977
+        },
+        {
+          "token": " this",
+          "logprob": -10.018518447875977
+        }
+      ]
+    },
+    {
+      "token": " the",
+      "logprob": -0.043681178241968155,
+      "top_logprobs": [
+        {
+          "token": " the",
+          "logprob": -0.043681178241968155
+        },
+        {
+          "token": " \"",
+          "logprob": -3.2936811447143555
+        },
+        {
+          "token": " even",
+          "logprob": -5.9186811447143555
+        },
+        {
+          "token": " some",
+          "logprob": -7.1686811447143555
+        },
+        {
+          "token": " roses",
+          "logprob": -7.2936811447143555
+        }
+      ]
+    },
+    {
+      "token": " flowers",
+      "logprob": -0.3929160535335541,
+      "top_logprobs": [
+        {
+          "token": " flowers",
+          "logprob": -0.3929160535335541
+        },
+        {
+          "token": " \"",
+          "logprob": -1.3929160833358765
+        },
+        {
+          "token": " middle",
+          "logprob": -3.642915964126587
+        },
+        {
+          "token": " statement",
+          "logprob": -4.392916202545166
+        },
+        {
+          "token": " premises",
+          "logprob": -4.767916202545166
+        }
+      ]
+    },
+    {
+      "token": " that",
+      "logprob": -3.4570634852570947e-06,
+      "top_logprobs": [
+        {
+          "token": " that",
+          "logprob": -3.4570634852570947e-06
+        },
+        {
+          "token": " in",
+          "logprob": -13.812503814697266
+        },
+        {
+          "token": " known",
+          "logprob": -14.375003814697266
+        },
+        {
+          "token": " fading",
+          "logprob": -14.500003814697266
+        },
+        {
+          "token": " mentioned",
+          "logprob": -14.750003814697266
+        }
+      ]
+    },
+    {
+      "token": " fade",
+      "logprob": -1.5139465176616795e-05,
+      "top_logprobs": [
+        {
+          "token": " fade",
+          "logprob": -1.5139465176616795e-05
+        },
+        {
+          "token": " happen",
+          "logprob": -11.750015258789062
+        },
+        {
+          "token": " \"",
+          "logprob": -12.250015258789062
+        },
+        {
+          "token": ".fade",
+          "logprob": -14.125015258789062
+        },
+        {
+          "token": " are",
+          "logprob": -14.250015258789062
+        }
+      ]
+    },
+    {
+      "token": " quickly",
+      "logprob": -2.0265558760002023e-06,
+      "top_logprobs": [
+        {
+          "token": " quickly",
+          "logprob": -2.0265558760002023e-06
+        },
+        {
+          "token": " might",
+          "logprob": -13.875001907348633
+        },
+        {
+          "token": "quick",
+          "logprob": -14.625001907348633
+        },
+        {
+          "token": " could",
+          "logprob": -15.500001907348633
+        },
+        {
+          "token": " are",
+          "logprob": -15.625001907348633
+        }
+      ]
+    },
+    {
+      "token": " might",
+      "logprob": -0.016471125185489655,
+      "top_logprobs": [
+        {
+          "token": " might",
+          "logprob": -0.016471125185489655
+        },
+        {
+          "token": " could",
+          "logprob": -4.766470909118652
+        },
+        {
+          "token": " may",
+          "logprob": -5.016470909118652
+        },
+        {
+          "token": " are",
+          "logprob": -6.766470909118652
+        },
+        {
+          "token": " need",
+          "logprob": -10.516470909118652
+        }
+      ]
+    },
+    {
+      "token": " all",
+      "logprob": -0.4840114712715149,
+      "top_logprobs": [
+        {
+          "token": " all",
+          "logprob": -0.4840114712715149
+        },
+        {
+          "token": " not",
+          "logprob": -1.4840114116668701
+        },
+        {
+          "token": " be",
+          "logprob": -1.8590114116668701
+        },
+        {
+          "token": " belong",
+          "logprob": -6.859011650085449
+        },
+        {
+          "token": " come",
+          "logprob": -10.35901165008545
+        }
+      ]
+    },
+    {
+      "token": " be",
+      "logprob": -0.005247865337878466,
+      "top_logprobs": [
+        {
+          "token": " be",
+          "logprob": -0.005247865337878466
+        },
+        {
+          "token": " belong",
+          "logprob": -5.380248069763184
+        },
+        {
+          "token": " come",
+          "logprob": -7.380248069763184
+        },
+        {
+          "token": " fall",
+          "logprob": -12.630248069763184
+        },
+        {
+          "token": " from",
+          "logprob": -15.380248069763184
+        }
+      ]
+    },
+    {
+      "token": " non",
+      "logprob": -0.08040107786655426,
+      "top_logprobs": [
+        {
+          "token": " non",
+          "logprob": -0.08040107786655426
+        },
+        {
+          "token": " from",
+          "logprob": -3.2054011821746826
+        },
+        {
+          "token": " among",
+          "logprob": -3.3304011821746826
+        },
+        {
+          "token": " flowers",
+          "logprob": -7.7054009437561035
+        },
+        {
+          "token": " ones",
+          "logprob": -8.580401420593262
+        }
+      ]
+    },
+    {
+      "token": "-",
+      "logprob": -0.0003137096355203539,
+      "top_logprobs": [
+        {
+          "token": "-",
+          "logprob": -0.0003137096355203539
+        },
+        {
+          "token": "-ro",
+          "logprob": -8.625313758850098
+        },
+        {
+          "token": " -",
+          "logprob": -9.000313758850098
+        },
+        {
+          "token": "-r",
+          "logprob": -12.500313758850098
+        },
+        {
+          "token": "‑",
+          "logprob": -12.875313758850098
+        }
+      ]
+    },
+    {
+      "token": "ros",
+      "logprob": -0.2015591263771057,
+      "top_logprobs": [
+        {
+          "token": "ros",
+          "logprob": -0.2015591263771057
+        },
+        {
+          "token": "rose",
+          "logprob": -1.701559066772461
+        },
+        {
+          "token": "rosa",
+          "logprob": -9.451559066772461
+        },
+        {
+          "token": " roses",
+          "logprob": -9.951559066772461
+        },
+        {
+          "token": "rosse",
+          "logprob": -12.451559066772461
+        }
+      ]
+    },
+    {
+      "token": "es",
+      "logprob": -5.006777428206988e-06,
+      "top_logprobs": [
+        {
+          "token": "es",
+          "logprob": -5.006777428206988e-06
+        },
+        {
+          "token": " flowers",
+          "logprob": -13.125004768371582
+        },
+        {
+          "token": "en",
+          "logprob": -14.187504768371582
+        },
+        {
+          "token": ",",
+          "logprob": -14.312504768371582
+        },
+        {
+          "token": "ous",
+          "logprob": -14.937504768371582
+        }
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.02510758489370346,
+      "top_logprobs": [
+        {
+          "token": ",",
+          "logprob": -0.02510758489370346
+        },
+        {
+          "token": ".",
+          "logprob": -3.7751076221466064
+        },
+        {
+          "token": " among",
+          "logprob": -7.400107383728027
+        },
+        {
+          "token": " even",
+          "logprob": -7.650107383728027
+        },
+        {
+          "token": " since",
+          "logprob": -8.150107383728027
+        }
+      ]
+    },
+    {
+      "token": " so",
+      "logprob": -0.020115191116929054,
+      "top_logprobs": [
+        {
+          "token": " so",
+          "logprob": -0.020115191116929054
+        },
+        {
+          "token": " and",
+          "logprob": -4.395115375518799
+        },
+        {
+          "token": " since",
+          "logprob": -6.020115375518799
+        },
+        {
+          "token": " leaving",
+          "logprob": -6.395115375518799
+        },
+        {
+          "token": " as",
+          "logprob": -6.895115375518799
+        }
+      ]
+    },
+    {
+      "token": " the",
+      "logprob": -0.6613902449607849,
+      "top_logprobs": [
+        {
+          "token": " the",
+          "logprob": -0.6613902449607849
+        },
+        {
+          "token": " roses",
+          "logprob": -1.4113903045654297
+        },
+        {
+          "token": " no",
+          "logprob": -1.9113903045654297
+        },
+        {
+          "token": " we",
+          "logprob": -2.4113903045654297
+        },
+        {
+          "token": " nothing",
+          "logprob": -6.66139030456543
+        }
+      ]
+    },
+    {
+      "token": " \"",
+      "logprob": -0.775773823261261,
+      "top_logprobs": [
+        {
+          "token": " \"",
+          "logprob": -0.775773823261261
+        },
+        {
+          "token": " roses",
+          "logprob": -1.4007737636566162
+        },
+        {
+          "token": " fading",
+          "logprob": -2.025773763656616
+        },
+        {
+          "token": " middle",
+          "logprob": -2.275773763656616
+        },
+        {
+          "token": " category",
+          "logprob": -4.275774002075195
+        }
+      ]
+    },
+    {
+      "token": "some",
+      "logprob": -0.00014625910262111574,
+      "top_logprobs": [
+        {
+          "token": "some",
+          "logprob": -0.00014625910262111574
+        },
+        {
+          "token": "f",
+          "logprob": -9.50014591217041
+        },
+        {
+          "token": "flowers",
+          "logprob": -10.37514591217041
+        },
+        {
+          "token": "middle",
+          "logprob": -11.62514591217041
+        },
+        {
+          "token": "ros",
+          "logprob": -11.75014591217041
+        }
+      ]
+    },
+    {
+      "token": " flowers",
+      "logprob": -0.11285120248794556,
+      "top_logprobs": [
+        {
+          "token": " flowers",
+          "logprob": -0.11285120248794556
+        },
+        {
+          "token": "\"",
+          "logprob": -2.237851142883301
+        },
+        {
+          "token": " fade",
+          "logprob": -11.3628511428833
+        },
+        {
+          "token": " roses",
+          "logprob": -11.4878511428833
+        },
+        {
+          "token": " fading",
+          "logprob": -13.1128511428833
+        }
+      ]
+    },
+    {
+      "token": "\"",
+      "logprob": -0.0069793714210391045,
+      "top_logprobs": [
+        {
+          "token": "\"",
+          "logprob": -0.0069793714210391045
+        },
+        {
+          "token": " fade",
+          "logprob": -5.006979465484619
+        },
+        {
+          "token": " that",
+          "logprob": -8.256978988647461
+        },
+        {
+          "token": "”",
+          "logprob": -13.881978988647461
+        },
+        {
+          "token": "fade",
+          "logprob": -14.631978988647461
+        }
+      ]
+    },
+    {
+      "token": " group",
+      "logprob": -0.734089195728302,
+      "top_logprobs": [
+        {
+          "token": " group",
+          "logprob": -0.734089195728302
+        },
+        {
+          "token": " that",
+          "logprob": -1.2340891361236572
+        },
+        {
+          "token": " subset",
+          "logprob": -1.9840891361236572
+        },
+        {
+          "token": " category",
+          "logprob": -3.1090891361236572
+        },
+        {
+          "token": " statement",
+          "logprob": -3.9840891361236572
+        }
+      ]
+    },
+    {
+      "token": " may",
+      "logprob": -0.5796923637390137,
+      "top_logprobs": [
+        {
+          "token": " may",
+          "logprob": -0.5796923637390137
+        },
+        {
+          "token": " need",
+          "logprob": -1.4546923637390137
+        },
+        {
+          "token": " doesn't",
+          "logprob": -2.8296923637390137
+        },
+        {
+          "token": " does",
+          "logprob": -2.8296923637390137
+        },
+        {
+          "token": " that",
+          "logprob": -2.8296923637390137
+        }
+      ]
+    },
+    {
+      "token": " not",
+      "logprob": -3.886147169396281e-05,
+      "top_logprobs": [
+        {
+          "token": " not",
+          "logprob": -3.886147169396281e-05
+        },
+        {
+          "token": " completely",
+          "logprob": -11.000039100646973
+        },
+        {
+          "token": " never",
+          "logprob": -11.750039100646973
+        },
+        {
+          "token": " overlap",
+          "logprob": -12.250039100646973
+        },
+        {
+          "token": " include",
+          "logprob": -13.000039100646973
+        }
+      ]
+    },
+    {
+      "token": " include",
+      "logprob": -0.07612703740596771,
+      "top_logprobs": [
+        {
+          "token": " include",
+          "logprob": -0.07612703740596771
+        },
+        {
+          "token": " overlap",
+          "logprob": -2.701127052307129
+        },
+        {
+          "token": " intersect",
+          "logprob": -5.326127052307129
+        },
+        {
+          "token": " necessarily",
+          "logprob": -7.201127052307129
+        },
+        {
+          "token": " contain",
+          "logprob": -8.076127052307129
+        }
+      ]
+    },
+    {
+      "token": " any",
+      "logprob": -3.933898824470816e-06,
+      "top_logprobs": [
+        {
+          "token": " any",
+          "logprob": -3.933898824470816e-06
+        },
+        {
+          "token": " roses",
+          "logprob": -12.750003814697266
+        },
+        {
+          "token": " or",
+          "logprob": -14.625003814697266
+        },
+        {
+          "token": "any",
+          "logprob": -14.875003814697266
+        },
+        {
+          "token": "任何",
+          "logprob": -15.125003814697266
+        }
+      ]
+    },
+    {
+      "token": " roses",
+      "logprob": -0.0003077510336879641,
+      "top_logprobs": [
+        {
+          "token": " roses",
+          "logprob": -0.0003077510336879641
+        },
+        {
+          "token": " of",
+          "logprob": -8.5003080368042
+        },
+        {
+          "token": " members",
+          "logprob": -9.3753080368042
+        },
+        {
+          "token": " actual",
+          "logprob": -11.1253080368042
+        },
+        {
+          "token": " rose",
+          "logprob": -13.4378080368042
+        }
+      ]
+    },
+    {
+      "token": ".",
+      "logprob": -0.04396619275212288,
+      "top_logprobs": [
+        {
+          "token": ".",
+          "logprob": -0.04396619275212288
+        },
+        {
+          "token": " at",
+          "logprob": -3.168966293334961
+        },
+        {
+          "token": " despite",
+          "logprob": -7.668966293334961
+        },
+        {
+          "token": ".\n\n",
+          "logprob": -8.543966293334961
+        },
+        {
+          "token": " even",
+          "logprob": -9.293966293334961
+        }
+      ]
+    },
+    {
+      "token": "<|im_end|>",
+      "logprob": -5.364403477869928e-06,
+      "top_logprobs": [
+        {
+          "token": "<|im_end|>",
+          "logprob": -5.364403477869928e-06
+        },
+        {
+          "token": " \n\n",
+          "logprob": -13.750005722045898
+        },
+        {
+          "token": " ",
+          "logprob": -13.812505722045898
+        },
+        {
+          "token": "</think>",
+          "logprob": -14.250005722045898
+        },
+        {
+          "token": " I",
+          "logprob": -14.625005722045898
+        }
+      ]
+    }
+  ]
+}

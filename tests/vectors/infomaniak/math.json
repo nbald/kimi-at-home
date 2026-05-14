@@ -1,0 +1,70 @@
+{
+  "name": "math",
+  "prompt": "What is 2+2? Answer with just the number.",
+  "system": null,
+  "model": "moonshotai/Kimi-K2.6",
+  "source": "Infomaniak API, likely BF16",
+  "temperature": 0,
+  "max_tokens": 8,
+  "content": " 4",
+  "usage": {
+    "prompt_tokens": 22,
+    "total_tokens": 24,
+    "completion_tokens": 2,
+    "prompt_tokens_details": null
+  },
+  "tokens": [
+    {
+      "token": "4",
+      "logprob": -0.00038413776201196015,
+      "top_logprobs": [
+        {
+          "token": "4",
+          "logprob": -0.00038413776201196015
+        },
+        {
+          "token": "2",
+          "logprob": -9.125384330749512
+        },
+        {
+          "token": "\n\n",
+          "logprob": -9.625384330749512
+        },
+        {
+          "token": "<|im_end|>",
+          "logprob": -10.000384330749512
+        },
+        {
+          "token": "The",
+          "logprob": -10.125384330749512
+        }
+      ]
+    },
+    {
+      "token": "<|im_end|>",
+      "logprob": -0.001482579275034368,
+      "top_logprobs": [
+        {
+          "token": "<|im_end|>",
+          "logprob": -0.001482579275034368
+        },
+        {
+          "token": "\n\n",
+          "logprob": -6.7514824867248535
+        },
+        {
+          "token": "\n",
+          "logprob": -8.501482963562012
+        },
+        {
+          "token": ".",
+          "logprob": -9.813982963562012
+        },
+        {
+          "token": "\n\n\n",
+          "logprob": -12.188982963562012
+        }
+      ]
+    }
+  ]
+}
