@@ -9,48 +9,34 @@ Milestone 3c: Multi-shard, routing, multi-core, shared expert — **COMPLETE**.
 All 3c sub-tasks implemented, tested, optimized, and validated on the
 real distributed cluster (9 PEs, 5 nodes, IB FDR via HPC-X).
 
-Result: **3.8 ms/layer** (OMP=16, Q4_0, 8 workers).
+Result: **2.77 ms/layer** (OMP=16, Q4_0, 8 workers, single OMP region).
 Kernel at 88% of measured STREAM read BW (53 / 60 GB/s per socket).
+
+Breakdown:
+  rmsnorm+route:     0.684 ms  (25%)
+  dispatch:          0.058 ms  ( 2%)
+  wait+merge:        1.483 ms  (53%)
+  shared expert:     0.548 ms  (20%)
 
 ## Completed work
 
-- OpenMP multi-core in worker.f90 (fused gate+up+SiLU in 1 parallel
-  region, down in another). Only worker.f90 compiled with -mp.
-  Pre-allocated module-level scratch buffers (zero malloc hot path).
-- **Merged to 1 fork/join** in worker_swiglu_expert ASM path: SiLU and
-  Q8_0 quantize of buf_hidden fused per-block in the same OMP do, then
-  down projection in the same parallel region. Eliminates 1 fork/join
-  barrier (~30 us). Q8_0 quantize is block-independent (32 elements),
-  so the fused loop is numerically identical.
-- Q8_0 dot product ASM kernel (quant_avx2.S) for shared expert.
-  Verified against ggml upstream (same sign trick).
-- Q8_0 matvec + SwiGLU wrappers (quant.f90, worker.f90).
-- RMSNorm in moe.f90. Verified against ggml upstream.
-- Uneven expert partition in moe.f90 (384 / n_workers non-divisible).
-- bench_moe_real phase 2: model.f90 multi-shard loader, RMSNorm before
-  router, shared expert Q8_0 on PE 0, per-component timing breakdown,
-  expert weights copied to local RAM (NFS fix), shmem_quiet (HPC-X fix).
-- Tests: Q8_0 dot + stride, RMSNorm (4 cases), all pass both compilers.
-- Reference logprob vectors committed (50 files, 8 MB).
-- BIOS tuning guide (README.bios.md) for APBDIS + NPS4 + DF C-states.
-
-Measured DRAM BW: 91 GB/s STREAM triad per socket (8 ch DDR4-3200,
-all populated, 1DPC). Doc 14 corrected from "150 GB/s" to measured values.
-
-## Optimization dead ends (all tested on real cluster)
-
-4-accumulator FMA (+47%), Q8_0 experts (+16%), packed gate+up+down
-(+36%), schedule(dynamic) (+33%), schedule(guided) (+28%),
-multi-row 2x GEMV (0%), hugepages madvise (0%), gpu-5 as worker
-(unstable). See learnings.md for details.
+- 1-fork/join merge in worker_swiglu_expert ASM path: SiLU + Q8_0
+  quantize fused per-block in same OMP do, then down projection
+  without leaving the parallel region. 3.8 → 2.77 ms/layer (−27%).
+  Main gain is cache locality, not just barrier elimination.
+- Q4_0 weight repack: tested per-row (stride 16) and multi-row dot4
+  (4 rows sharing activation). Both give zero measurable benefit on
+  real K2.6 weights. Kernel is DRAM-bound at 10 GB/s single-core;
+  prefetcher handles stride-18 fine. See learnings.md.
+- OpenMP multi-core, Q8_0 shared expert, RMSNorm, multi-shard loader,
+  reference logprob vectors, BIOS tuning guide. See previous state.
 
 ## Verification status
 
-- `make clean && make` (gfortran): zero errors.
 - `make clean && make FC=nvfortran`: zero errors.
-- All 7 tests PASS with both compilers.
-- Numerical values identical to pre-merge baseline.
-- Cluster bench pending (requires oshrun on 5 nodes).
+- All 7 tests PASS.
+- Cluster bench: 2.77 ms/layer distributed (HPC-X, 5 nodes, OMP=16).
+- L2 norm 0.1521 (stable, matches all previous configs).
 
 ## Known issues
 
@@ -61,18 +47,7 @@ multi-row 2x GEMV (0%), hugepages madvise (0%), gpu-5 as worker
 
 ## Next exact step
 
-One remaining micro-optimization before milestone 3d:
+Milestone 3d: Validation. test_moe_dispatch.f90: distributed vs
+single-PE, bit-exact. Update learnings.md, runbook.md with results.
 
-1. **Q4_0 weight repack** (block_q4_0x4 style): separate scales from
-   nibbles, group 4 blocks so nibble data fills exact cache lines (64B).
-   Repack at startup in copy_expert_region. New ASM kernel reads the
-   repacked format. Eliminates 18-byte stride overhead (~7%).
-   Reference: ggml repack.cpp:2742-3478, repack.h:36-41.
-
-After testing: milestone 3d (bit-exact validation), then milestone 4 (GPU).
-
-Approach for repack: start by reading ggml's `make_block_q4_0x4` and
-`ggml_gemv_q4_0_4x4_q8_0` in detail before coding. The repack format
-stores scales contiguously then nibbles interleaved for 4 rows. The
-new ASM kernel loads 1 activation block + 4 rows of nibbles from a
-single 64-byte cache line.
+After 3d: milestone 4 (MLA attention on GPU).
