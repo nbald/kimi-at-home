@@ -5,6 +5,7 @@ module moe
 
   public :: moe_router
   public :: moe_partition_routes
+  public :: rmsnorm
 
 contains
 
@@ -102,22 +103,47 @@ contains
     integer, intent(out) :: worker_local_ids(:,:)
     real(real32), intent(out) :: worker_wts(:,:)
 
-    integer :: k, eid, w, experts_per_worker, local_id, ns
+    integer :: k, eid, w, base, rem, local_id, ns, adjusted
 
-    experts_per_worker = n_expert / n_workers
+    base = n_expert / n_workers
+    rem = mod(n_expert, n_workers)
     worker_nsel = 0
     worker_local_ids = 0
     worker_wts = 0.0_real32
 
     do k = 1, n_used
       eid = selected_ids(k) - 1
-      w = eid / experts_per_worker + 1
+      if (eid < rem * (base + 1)) then
+        w = eid / (base + 1) + 1
+        local_id = mod(eid, base + 1)
+      else
+        adjusted = eid - rem * (base + 1)
+        w = rem + adjusted / base + 1
+        local_id = mod(adjusted, base)
+      end if
       if (w > n_workers) w = n_workers
-      local_id = mod(eid, experts_per_worker)
       ns = worker_nsel(w) + 1
       worker_nsel(w) = ns
       worker_local_ids(ns, w) = local_id
       worker_wts(ns, w) = selected_weights(k)
+    end do
+  end subroutine
+
+  subroutine rmsnorm(x, w, n, eps, y)
+    real(real32), intent(in) :: x(:), w(:)
+    integer, intent(in) :: n
+    real(real32), intent(in) :: eps
+    real(real32), intent(out) :: y(:)
+    real(real32) :: ss
+    integer :: i
+
+    ss = 0.0_real32
+    do i = 1, n
+      ss = ss + x(i) * x(i)
+    end do
+    ss = 1.0_real32 / sqrt(ss / real(n, real32) + eps)
+    do i = 1, n
+      y(i) = x(i) * w(i) * ss
     end do
   end subroutine
 

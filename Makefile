@@ -26,6 +26,12 @@ endif
 
 CFLAGS   := -O2 -Wall -fPIC
 
+ifeq ($(FC),nvfortran)
+  OMPFLAG := -mp
+else
+  OMPFLAG := -fopenmp
+endif
+
 OSHFLAGS := $(shell $(OSHFORT) --showme:compile 2>/dev/null)
 OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
@@ -62,7 +68,7 @@ $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o | dirs
-	$(FC) $(FFLAGS) -c $< -o $@
+	$(FC) $(FFLAGS) $(OMPFLAG) -c $< -o $@
 
 $(BUILDDIR)/quant_avx2.o: $(SRCDIR)/quant_avx2.S | dirs
 	gcc -c $< -o $@
@@ -95,13 +101,13 @@ $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_worker.f90 | dirs
-	$(FC) $(FFLAGS) $^ -o $@
+	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@
 
 $(BUILDDIR)/test_swiglu: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_swiglu.f90 | dirs
-	$(FC) $(FFLAGS) $^ -o $@
+	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@
 
 $(BUILDDIR)/test_model: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
@@ -119,11 +125,12 @@ $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/bench_moe_real: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                            $(BUILDDIR)/model.o \
                             $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                             $(BUILDDIR)/quant_avx2.o $(BUILDDIR)/worker.o \
                             $(BUILDDIR)/moe.o \
                             $(TESTDIR)/bench_moe_real.f90 | dirs
-	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
+	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
 
 # === test / bench ===
 

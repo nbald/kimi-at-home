@@ -16,3 +16,6 @@ work/
 docs/
 *.mod
 models/
+tests/vectors/
+tests/*.py
+tests/*.sh

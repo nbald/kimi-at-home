@@ -13,10 +13,11 @@ module quant
   public :: fp16_to_real32_bits
   public :: q4_0_row_bytes, q4_0_dequant_block, q4_0_dequant_row
   public :: q4_0_dot_f32, q4_0_matvec_f32
-  public :: q8_0_quantize_row
+  public :: q8_0_quantize_row, q8_0_row_bytes
   public :: q4_0_dot_q8_0_int, q4_0_matvec_q8_0_int
   public :: q4_0_dot_q8_0_asm, q4_0_matvec_q8_0_asm
   public :: q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq
+  public :: q8_0_matvec_asm_preq
 
   interface
     real(c_float) function q4_0_dot_q8_0_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -31,6 +32,12 @@ module quant
       type(c_ptr), value :: q4_row, out
       integer(c_int), value :: nb
     end subroutine
+    real(c_float) function q8_0_dot_q8_0_avx2(q8_row, q8_qs, q8_d, nb) &
+        bind(C, name="q8_0_dot_q8_0_avx2")
+      import :: c_ptr, c_float, c_int
+      type(c_ptr), value :: q8_row, q8_qs, q8_d
+      integer(c_int), value :: nb
+    end function
   end interface
 
 contains
@@ -441,6 +448,38 @@ contains
     end do
 
     deallocate(q4_scales)
+  end subroutine
+
+  pure function q8_0_row_bytes(n) result(nbytes)
+    integer, intent(in) :: n
+    integer :: nbytes
+    if (mod(n, Q8_0_BLOCK_SIZE) /= 0) then
+      nbytes = -1
+    else
+      nbytes = (n / Q8_0_BLOCK_SIZE) * Q8_0_BLOCK_BYTES
+    end if
+  end function
+
+  subroutine q8_0_matvec_asm_preq(blocks, q8_qs, q8_scales, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, nb, row_bytes
+
+    if (mod(n_cols, Q8_0_BLOCK_SIZE) /= 0) &
+      error stop 'q8_0_matvec_asm_preq: n_cols must be multiple of 32'
+
+    nb = n_cols / Q8_0_BLOCK_SIZE
+    row_bytes = nb * Q8_0_BLOCK_BYTES
+
+    do row = 0, n_rows - 1
+      y(row + 1) = q8_0_dot_q8_0_avx2( &
+        c_loc(blocks(row * row_bytes + 1)), &
+        c_loc(q8_qs), c_loc(q8_scales), nb)
+    end do
   end subroutine
 
 end module quant

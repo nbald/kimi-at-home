@@ -1,5 +1,5 @@
 program test_quant
-  use iso_c_binding, only: c_f_pointer
+  use iso_c_binding, only: c_f_pointer, c_loc, c_ptr
   use iso_fortran_env, only: int8, int32, real32
   use gguf
   use quant
@@ -12,6 +12,7 @@ program test_quant
   call test_synthetic_q4_0()
   call test_q8_0_quantize()
   call test_dot_backends()
+  call test_q8_0_dot()
 
   if (command_argument_count() >= 1) then
     call get_command_argument(1, path)
@@ -206,6 +207,74 @@ contains
     end if
 
     write(*, '(a)') '  dot 3-backend validation OK'
+  end subroutine
+
+  subroutine test_q8_0_dot()
+    integer, parameter :: nb = 2
+    integer, parameter :: n = nb * Q8_0_BLOCK_SIZE
+    integer(int8), target :: wblocks(nb * Q8_0_BLOCK_BYTES)
+    integer(int8), target :: act_qs(n)
+    real(real32), target :: act_sc(nb)
+    real(real32) :: y_1row(1), y_2row(2)
+    real(real32) :: expected, maxdiff
+    integer :: j
+
+    ! Block 0: weight_scale = 1.0 (FP16 0x3C00), weight_values = all 1
+    wblocks(1) = byte(0)
+    wblocks(2) = byte(int(z'3c', int32))
+    do j = 3, 34
+      wblocks(j) = 1_int8
+    end do
+
+    ! Block 1: weight_scale = 0.5 (FP16 0x3800), weight_values = all -2
+    wblocks(35) = byte(0)
+    wblocks(36) = byte(int(z'38', int32))
+    do j = 37, 68
+      wblocks(j) = -2_int8
+    end do
+
+    ! Activation: block 0 scale=1.0 values=3, block 1 scale=2.0 values=4
+    act_sc(1) = 1.0_real32
+    act_sc(2) = 2.0_real32
+    do j = 1, 32
+      act_qs(j) = 3_int8
+    end do
+    do j = 33, 64
+      act_qs(j) = 4_int8
+    end do
+
+    ! Expected per block:
+    !   block 0: w_scale(1.0) * a_scale(1.0) * sum(1 * 3, 32 times) = 96
+    !   block 1: w_scale(0.5) * a_scale(2.0) * sum(-2 * 4, 32 times) = 0.5*2.0*(-256) = -256
+    ! Total = 96 + (-256) = -160
+    expected = 1.0 * 1.0 * (1.0 * 3.0 * 32.0) + 0.5 * 2.0 * ((-2.0) * 4.0 * 32.0)
+
+    call q8_0_matvec_asm_preq(wblocks, act_qs, act_sc, n, 1, y_1row)
+
+    if (abs(y_1row(1) - expected) > 0.01_real32) then
+      write(*, '(a,f12.4,a,f12.4)') '  FAIL Q8_0 dot: actual=', y_1row(1), &
+        ' expected=', expected
+      error stop 'Q8_0 dot mismatch'
+    end if
+
+    ! 2-row test: verifies row stride (34 bytes/block) is correct.
+    ! Row 0 = same blocks as above. Row 1 = same blocks repeated.
+    ! If stride were wrong (e.g. 18 instead of 34), row 1 would read garbage.
+    block
+      integer(int8), target :: mat(2 * nb * Q8_0_BLOCK_BYTES)
+      mat(1 : nb * Q8_0_BLOCK_BYTES) = wblocks
+      mat(nb * Q8_0_BLOCK_BYTES + 1 : 2 * nb * Q8_0_BLOCK_BYTES) = wblocks
+      call q8_0_matvec_asm_preq(mat, act_qs, act_sc, n, 2, y_2row)
+    end block
+
+    maxdiff = max(abs(y_2row(1) - expected), abs(y_2row(2) - expected))
+    if (maxdiff > 0.01_real32) then
+      write(*, '(a,2f12.4)') '  FAIL Q8_0 2-row: ', y_2row(1), y_2row(2)
+      error stop 'Q8_0 matvec stride mismatch'
+    end if
+
+    write(*, '(a,f12.4)') '  Q8_0 dot = ', y_1row(1), ' (expected -160.0)'
+    write(*, '(a)') '  Q8_0 dot + matvec stride OK'
   end subroutine
 
   function find_tensor(gf, name) result(idx)

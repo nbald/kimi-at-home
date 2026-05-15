@@ -153,6 +153,75 @@ fp16_to_f32_row:
     ret
 
 # ---------------------------------------------------------------
+# q8_0_dot_q8_0_avx2
+#
+# Dot product of one Q8_0 weight row (raw blocks) with Q8_0 quantized
+# activation. Each Q8_0 block: 2 bytes FP16 scale + 32 bytes int8 = 34 bytes.
+# Uses vpabsb + vpsignb + vpmaddubsw for signed int8 × signed int8.
+#
+#   float q8_0_dot_q8_0_avx2(
+#       rdi = const void*   q8_row,  nb * 34 bytes (raw Q8_0 weight blocks)
+#       rsi = const int8_t* q8_qs,   nb * 32 bytes (activation int8 values)
+#       rdx = const float*  q8_d,    nb floats     (activation per-block scales)
+#       ecx = int nb)                number of 32-element blocks
+#   Returns: xmm0 = float dot product
+# ---------------------------------------------------------------
+    .globl  q8_0_dot_q8_0_avx2
+    .type   q8_0_dot_q8_0_avx2, @function
+    .p2align 4
+
+q8_0_dot_q8_0_avx2:
+    vxorps          %ymm0, %ymm0, %ymm0
+    testl           %ecx, %ecx
+    jle             .Lq8_hsum
+
+    xorl            %eax, %eax
+
+    .p2align 4
+.Lq8_loop:
+    prefetcht0      34(%rdi)
+
+    # Weight scale: FP16 → FP32, multiply with activation scale
+    movzwl          (%rdi), %r8d
+    vmovd           %r8d, %xmm1
+    vcvtph2ps       %xmm1, %xmm1
+    vmulss          (%rdx), %xmm1, %xmm1
+    vbroadcastss    %xmm1, %ymm1
+
+    # Load 32 int8 from weight (offset +2 in Q8_0 block)
+    vmovdqu         2(%rdi), %ymm2
+
+    # Load 32 int8 from activation
+    vmovdqu         (%rsi), %ymm3
+
+    # Sign trick for signed × signed → vpmaddubsw
+    vpabsb          %ymm2, %ymm4
+    vpsignb         %ymm2, %ymm3, %ymm3
+
+    vpmaddubsw      %ymm3, %ymm4, %ymm2
+    vpmaddwd        .Lones_i16(%rip), %ymm2, %ymm2
+    vcvtdq2ps       %ymm2, %ymm2
+
+    vfmadd231ps     %ymm1, %ymm2, %ymm0
+
+    addq            $34, %rdi
+    addq            $32, %rsi
+    addq            $4, %rdx
+    incl            %eax
+    cmpl            %ecx, %eax
+    jl              .Lq8_loop
+
+.Lq8_hsum:
+    vextractf128    $1, %ymm0, %xmm1
+    vaddps          %xmm1, %xmm0, %xmm0
+    vmovhlps        %xmm0, %xmm0, %xmm1
+    vaddps          %xmm1, %xmm0, %xmm0
+    vmovshdup       %xmm0, %xmm1
+    vaddss          %xmm1, %xmm0, %xmm0
+    vzeroupper
+    ret
+
+# ---------------------------------------------------------------
 # Read-only data
 # ---------------------------------------------------------------
     .section .rodata,"a",@progbits

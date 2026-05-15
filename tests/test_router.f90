@@ -8,6 +8,7 @@ program test_router
   character(len=512) :: path
   type(model_t) :: m
 
+  call test_rmsnorm()
   call test_synthetic_router()
 
   if (command_argument_count() >= 1) then
@@ -26,6 +27,60 @@ program test_router
   write(*, '(a)') 'PASS'
 
 contains
+
+  subroutine test_rmsnorm()
+    real(real32) :: x(4), w(4), y(4), expected(4)
+    real(real32) :: ss, scale, maxerr
+
+    ! Test 1: unit weights, eps=0
+    x = [1.0_real32, 2.0_real32, 3.0_real32, 4.0_real32]
+    w = [1.0_real32, 1.0_real32, 1.0_real32, 1.0_real32]
+    ! mean(x²) = (1+4+9+16)/4 = 7.5, scale = 1/sqrt(7.5)
+    scale = 1.0_real32 / sqrt(7.5_real32)
+    expected = x * scale
+
+    call rmsnorm(x, w, 4, 0.0_real32, y)
+    maxerr = maxval(abs(y - expected))
+    if (maxerr > 1.0e-6_real32) then
+      write(*, '(a,es10.3)') '  FAIL rmsnorm unit: maxerr=', maxerr
+      error stop
+    end if
+
+    ! Test 2: non-unit weights
+    w = [2.0_real32, 1.0_real32, 0.5_real32, 0.25_real32]
+    expected = x * w * scale
+
+    call rmsnorm(x, w, 4, 0.0_real32, y)
+    maxerr = maxval(abs(y - expected))
+    if (maxerr > 1.0e-6_real32) then
+      write(*, '(a,es10.3)') '  FAIL rmsnorm weighted: maxerr=', maxerr
+      error stop
+    end if
+
+    ! Test 3: eps matters when input is small
+    x = [1.0e-6_real32, 1.0e-6_real32, 1.0e-6_real32, 1.0e-6_real32]
+    w = [1.0_real32, 1.0_real32, 1.0_real32, 1.0_real32]
+    ss = 4.0 * 1.0e-12_real32
+    scale = 1.0_real32 / sqrt(ss / 4.0_real32 + 1.0e-5_real32)
+    expected = x * scale
+
+    call rmsnorm(x, w, 4, 1.0e-5_real32, y)
+    maxerr = maxval(abs(y - expected))
+    if (maxerr > 1.0e-6_real32) then
+      write(*, '(a,es10.3)') '  FAIL rmsnorm eps: maxerr=', maxerr
+      error stop
+    end if
+
+    ! Test 4: zero input → zero output
+    x = 0.0_real32
+    call rmsnorm(x, w, 4, 1.0e-5_real32, y)
+    if (maxval(abs(y)) > 1.0e-10_real32) then
+      write(*, '(a)') '  FAIL rmsnorm zero input should give zero output'
+      error stop
+    end if
+
+    write(*, '(a)') '  rmsnorm OK (4 tests)'
+  end subroutine
 
   subroutine test_synthetic_router()
     integer, parameter :: ne = 16, nk = 4, nd = 8
