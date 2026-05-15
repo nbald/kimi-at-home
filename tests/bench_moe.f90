@@ -96,7 +96,7 @@ program bench_moe
         do w = 1, n_workers
           call shmem_float_put_nbi(req_act, activation, act_n, w)
         end do
-        call shmem_fence()
+        call shmem_quiet()
         fbuf(1) = global_layer
         do w = 1, n_workers
           call shmem_int_put_nbi(req_flag, fbuf, 1_c_size_t, w)
@@ -155,7 +155,7 @@ program bench_moe
         roff = (me - 1) * EXP_ROWS + 1
         call shmem_float_put_nbi(resp_out(roff:roff+EXP_ROWS-1), local_out, &
                                  out_n, 0_c_int)
-        call shmem_fence()
+        call shmem_quiet()
         fbuf(1) = global_layer
         call shmem_int_put_nbi(resp_flags(me:me), fbuf, 1_c_size_t, 0_c_int)
         call shmem_quiet()
