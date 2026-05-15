@@ -33,7 +33,7 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 .PHONY: all clean test bench bench-q4_0 dirs
 
-all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 \
+all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
 
 dirs:
@@ -56,13 +56,22 @@ $(BUILDDIR)/quant.o: $(SRCDIR)/quant.f90 | dirs
 $(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
+$(BUILDDIR)/quant_avx2.o: $(SRCDIR)/quant_avx2.S | dirs
+	gcc -c $< -o $@
+
 # === tests/ ===
 
 $(BUILDDIR)/bench_shmem: $(BUILDDIR)/shmem.o $(TESTDIR)/bench_shmem.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/bench_q4_0: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
-                        $(BUILDDIR)/quant.o $(TESTDIR)/bench_q4_0.f90 | dirs
+                        $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                        $(TESTDIR)/bench_q4_0.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/bench_dot: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                       $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                       $(TESTDIR)/bench_dot.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_gguf: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
@@ -70,11 +79,13 @@ $(BUILDDIR)/test_gguf: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_quant: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
-                        $(BUILDDIR)/quant.o $(TESTDIR)/test_quant.f90 | dirs
+                        $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                        $(TESTDIR)/test_quant.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
-                         $(BUILDDIR)/quant.o $(BUILDDIR)/worker.o \
+                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                         $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_worker.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
@@ -95,6 +106,10 @@ bench: $(BUILDDIR)/bench_shmem
 
 bench-q4_0: $(BUILDDIR)/bench_q4_0
 	$(BUILDDIR)/bench_q4_0 $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
+	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
+
+bench-dot: $(BUILDDIR)/bench_dot
+	$(BUILDDIR)/bench_dot $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
 	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
 
 clean:

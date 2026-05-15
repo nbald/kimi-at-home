@@ -1,15 +1,36 @@
 module quant
-  use iso_fortran_env, only: int8, int32, real32
+  use iso_fortran_env, only: int8, int16, int32, int64, real32
+  use iso_c_binding, only: c_ptr, c_float, c_int, c_int8_t, c_loc
   use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_positive_inf, ieee_quiet_nan
   implicit none
   private
 
   integer, public, parameter :: Q4_0_BLOCK_SIZE  = 32
   integer, public, parameter :: Q4_0_BLOCK_BYTES = 18
+  integer, public, parameter :: Q8_0_BLOCK_SIZE  = 32
+  integer, public, parameter :: Q8_0_BLOCK_BYTES = 34
 
   public :: fp16_to_real32_bits
   public :: q4_0_row_bytes, q4_0_dequant_block, q4_0_dequant_row
   public :: q4_0_dot_f32, q4_0_matvec_f32
+  public :: q8_0_quantize_row
+  public :: q4_0_dot_q8_0_int, q4_0_matvec_q8_0_int
+  public :: q4_0_dot_q8_0_asm, q4_0_matvec_q8_0_asm
+
+  interface
+    real(c_float) function q4_0_dot_q8_0_avx2(q4_row, q8_qs, q8_d, nb) &
+        bind(C, name="q4_0_dot_q8_0_avx2")
+      import :: c_ptr, c_float, c_int
+      type(c_ptr), value :: q4_row, q8_qs, q8_d
+      integer(c_int), value :: nb
+    end function
+    subroutine fp16_to_f32_row_avx2(q4_row, out, nb) &
+        bind(C, name="fp16_to_f32_row")
+      import :: c_ptr, c_int
+      type(c_ptr), value :: q4_row, out
+      integer(c_int), value :: nb
+    end subroutine
+  end interface
 
 contains
 
@@ -187,5 +208,171 @@ contains
 
     v = iand(int(x, int32), 255_int32)
   end function
+
+  ! --- Q8_0 quantization: F32 activation → int8 + per-block scale ---
+
+  subroutine q8_0_quantize_row(x, n, qs, scales)
+    real(real32), intent(in) :: x(:)
+    integer, intent(in) :: n
+    integer(int8), intent(out) :: qs(:)
+    real(real32), intent(out) :: scales(:)
+    integer :: ib, j, base, nb
+    real(real32) :: amax, d, id
+
+    if (mod(n, Q8_0_BLOCK_SIZE) /= 0) error stop 'q8_0_quantize_row: n must be multiple of 32'
+    nb = n / Q8_0_BLOCK_SIZE
+
+    do ib = 0, nb - 1
+      base = ib * Q8_0_BLOCK_SIZE
+      amax = 0.0_real32
+      do j = 1, Q8_0_BLOCK_SIZE
+        amax = max(amax, abs(x(base + j)))
+      end do
+      d = amax / 127.0_real32
+      scales(ib + 1) = d
+      if (amax > 0.0_real32) then
+        id = 127.0_real32 / amax
+      else
+        id = 0.0_real32
+      end if
+      do j = 1, Q8_0_BLOCK_SIZE
+        qs(base + j) = int(nint(x(base + j) * id), int8)
+      end do
+    end do
+  end subroutine
+
+  ! --- Q4_0 x Q8_0 dot product with integer accumulation (Fortran auto-vec) ---
+  ! Dot inlined into matvec to avoid array-slice function call barrier.
+
+  function q4_0_dot_q8_0_int(q4_blocks, q8_qs, q8_scales, n) result(dot)
+    integer(int8), intent(in) :: q4_blocks(:)
+    integer(int8), intent(in) :: q8_qs(:)
+    real(real32), intent(in) :: q8_scales(:)
+    integer, intent(in) :: n
+    real(real32) :: dot
+
+    integer :: ib, j, nb, q4_off, q8_off
+    integer(int32) :: sumi, b, v0, v1
+    real(real32) :: d_q4
+
+    if (mod(n, Q4_0_BLOCK_SIZE) /= 0) error stop 'q4_0_dot_q8_0_int: n must be multiple of 32'
+    nb = n / Q4_0_BLOCK_SIZE
+    dot = 0.0_real32
+
+    do ib = 0, nb - 1
+      q4_off = ib * Q4_0_BLOCK_BYTES
+      q8_off = ib * Q4_0_BLOCK_SIZE
+
+      d_q4 = fp16_to_real32_bits(ior(u8(q4_blocks(q4_off + 1)), &
+                                     shiftl(u8(q4_blocks(q4_off + 2)), 8)))
+      sumi = 0_int32
+
+      !$omp simd reduction(+:sumi)
+      do j = 1, Q4_0_BLOCK_SIZE / 2
+        b = u8(q4_blocks(q4_off + 2 + j))
+        v0 = iand(b, 15_int32) - 8_int32
+        v1 = ishft(b, -4) - 8_int32
+        sumi = sumi + v0 * int(q8_qs(q8_off + j), int32)
+        sumi = sumi + v1 * int(q8_qs(q8_off + Q4_0_BLOCK_SIZE / 2 + j), int32)
+      end do
+
+      dot = dot + real(sumi, real32) * d_q4 * q8_scales(ib + 1)
+    end do
+  end function
+
+  subroutine q4_0_matvec_q8_0_int(blocks, x, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    real(real32), intent(in) :: x(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, ib, j, nb, row_bytes, q4_off, q8_off
+    integer(int32) :: sumi, b, v0, v1
+    real(real32) :: dot
+    integer(int8), allocatable :: q8_qs(:)
+    real(real32), allocatable :: q8_scales(:)
+    real(real32), allocatable, target :: q4_scales(:)
+
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_q8_0_int: n_cols must be multiple of 32'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+    row_bytes = q4_0_row_bytes(n_cols)
+
+    allocate(q8_qs(n_cols), q8_scales(nb), q4_scales(nb))
+    call q8_0_quantize_row(x, n_cols, q8_qs, q8_scales)
+
+    do row = 0, n_rows - 1
+      ! Batch-decode Q4_0 FP16 scales via hardware vcvtph2ps
+      call fp16_to_f32_row_avx2(c_loc(blocks(row * row_bytes + 1)), &
+                                c_loc(q4_scales), nb)
+
+      dot = 0.0_real32
+      do ib = 0, nb - 1
+        q4_off = row * row_bytes + ib * Q4_0_BLOCK_BYTES
+        q8_off = ib * Q4_0_BLOCK_SIZE
+        sumi = 0_int32
+
+        !$omp simd reduction(+:sumi)
+        do j = 1, Q4_0_BLOCK_SIZE / 2
+          b = u8(blocks(q4_off + 2 + j))
+          v0 = iand(b, 15_int32) - 8_int32
+          v1 = ishft(b, -4) - 8_int32
+          sumi = sumi + v0 * int(q8_qs(q8_off + j), int32)
+          sumi = sumi + v1 * int(q8_qs(q8_off + Q4_0_BLOCK_SIZE / 2 + j), int32)
+        end do
+
+        dot = dot + real(sumi, real32) * q4_scales(ib + 1) * q8_scales(ib + 1)
+      end do
+
+      y(row + 1) = dot
+    end do
+
+    deallocate(q8_qs, q8_scales, q4_scales)
+  end subroutine
+
+  ! --- Q4_0 x Q8_0 via ASM kernel (vpmaddubsw) ---
+  ! The ASM kernel reads raw Q4_0 blocks directly (18 bytes each:
+  ! 2-byte FP16 scale + 16 nibble bytes). No extraction overhead.
+  ! Uses vcvtph2ps for FP16 decode and vpsignb for signed nibbles.
+
+  function q4_0_dot_q8_0_asm(q4_row, q8_qs, q8_scales, nb) result(dot)
+    integer(int8), intent(in), target :: q4_row(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: nb
+    real(real32) :: dot
+
+    dot = q4_0_dot_q8_0_avx2(c_loc(q4_row), c_loc(q8_qs), &
+                              c_loc(q8_scales), nb)
+  end function
+
+  subroutine q4_0_matvec_q8_0_asm(blocks, x, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    real(real32), intent(in) :: x(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, nb, row_bytes
+    integer(int8), allocatable, target :: q8_qs(:)
+    real(real32), allocatable, target :: q8_scales(:)
+
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_q8_0_asm: n_cols must be multiple of 32'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+    row_bytes = q4_0_row_bytes(n_cols)
+
+    allocate(q8_qs(n_cols), q8_scales(nb))
+    call q8_0_quantize_row(x, n_cols, q8_qs, q8_scales)
+
+    do row = 0, n_rows - 1
+      y(row + 1) = q4_0_dot_q8_0_avx2( &
+        c_loc(blocks(row * row_bytes + 1)), &
+        c_loc(q8_qs), c_loc(q8_scales), nb)
+    end do
+
+    deallocate(q8_qs, q8_scales)
+  end subroutine
 
 end module quant

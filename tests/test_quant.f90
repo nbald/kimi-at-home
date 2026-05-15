@@ -10,6 +10,8 @@ program test_quant
 
   call test_fp16()
   call test_synthetic_q4_0()
+  call test_q8_0_quantize()
+  call test_dot_backends()
 
   if (command_argument_count() >= 1) then
     call get_command_argument(1, path)
@@ -113,6 +115,97 @@ contains
     call assert_close(dot, 0.0782711506_real32, 1.0e-6_real32, 'real K2 dot')
 
     call gguf_unload(gf)
+  end subroutine
+
+  subroutine test_q8_0_quantize()
+    integer, parameter :: n = Q4_0_BLOCK_SIZE * 2
+    real(real32) :: x(n), reconstructed(n)
+    integer(int8) :: qs(n)
+    real(real32) :: scales(n / Q4_0_BLOCK_SIZE)
+    integer :: ib, j, base
+    real(real32) :: maxerr
+
+    do j = 1, n
+      x(j) = real(mod(j * 17, 257) - 128, real32) / 128.0_real32
+    end do
+
+    call q8_0_quantize_row(x, n, qs, scales)
+
+    ! Verify scales are positive (or zero for zero blocks)
+    do ib = 1, n / Q4_0_BLOCK_SIZE
+      if (scales(ib) < 0.0_real32) error stop 'Q8_0 scale must be non-negative'
+    end do
+
+    ! Verify roundtrip: dequant should be close to original
+    maxerr = 0.0_real32
+    do ib = 0, n / Q4_0_BLOCK_SIZE - 1
+      base = ib * Q4_0_BLOCK_SIZE
+      do j = 1, Q4_0_BLOCK_SIZE
+        reconstructed(base + j) = real(qs(base + j), real32) * scales(ib + 1)
+      end do
+    end do
+
+    maxerr = maxval(abs(x - reconstructed))
+    ! Q8_0 with 127 levels should give <1% relative error for values near 1.0
+    if (maxerr > 0.02_real32) then
+      write(*, '(a,es12.4)') 'Q8_0 roundtrip max error too large: ', maxerr
+      error stop
+    end if
+    write(*, '(a,es12.4)') '  Q8_0 roundtrip max error: ', maxerr
+  end subroutine
+
+  subroutine test_dot_backends()
+    integer, parameter :: n_cols = Q4_0_BLOCK_SIZE * 4
+    integer, parameter :: n_rows = 4
+    integer(int8), target :: blocks(n_rows * Q4_0_BLOCK_BYTES * 4)
+    real(real32) :: x(n_cols)
+    real(real32) :: y_f32(n_rows), y_int(n_rows), y_asm(n_rows)
+    real(real32) :: maxdiff
+    integer :: row, ib, off, j, lo, hi, row_bytes
+
+    row_bytes = q4_0_row_bytes(n_cols)
+
+    ! Fill blocks with deterministic pattern
+    do row = 0, n_rows - 1
+      do ib = 0, n_cols / Q4_0_BLOCK_SIZE - 1
+        off = row * row_bytes + ib * Q4_0_BLOCK_BYTES
+        blocks(off + 1) = byte(0)
+        blocks(off + 2) = byte(int(z'3c', int32))
+        do j = 1, Q4_0_BLOCK_SIZE / 2
+          lo = mod(row * 7 + ib * 11 + j, 16)
+          hi = mod(row * 3 + ib * 5 + j * 13, 16)
+          blocks(off + 2 + j) = byte(lo + shiftl(hi, 4))
+        end do
+      end do
+    end do
+
+    do j = 1, n_cols
+      x(j) = real(mod(j * 17, 257) - 128, real32) / 128.0_real32
+    end do
+
+    call q4_0_matvec_f32(blocks, x, n_cols, n_rows, y_f32)
+    call q4_0_matvec_q8_0_int(blocks, x, n_cols, n_rows, y_int)
+    call q4_0_matvec_q8_0_asm(blocks, x, n_cols, n_rows, y_asm)
+
+    ! F32 vs int: Q8_0 quantization adds small error.
+    ! Synthetic test uses FP16 scale=1.0 which amplifies the error.
+    ! On real K2.6 data (scale~0.006), divergence is ~0.007.
+    maxdiff = maxval(abs(y_f32 - y_int))
+    write(*, '(a,es12.4)') '  dot backends max|f32-int|: ', maxdiff
+    if (maxdiff > 0.15_real32) then
+      write(*, '(a)') 'FAIL: f32 vs int divergence'
+      error stop
+    end if
+
+    ! int vs asm: same algorithm, different SIMD, should match closely
+    maxdiff = maxval(abs(y_int - y_asm))
+    write(*, '(a,es12.4)') '  dot backends max|int-asm|: ', maxdiff
+    if (maxdiff > 1.0e-3_real32) then
+      write(*, '(a)') 'FAIL: int vs asm divergence'
+      error stop
+    end if
+
+    write(*, '(a)') '  dot 3-backend validation OK'
   end subroutine
 
   function find_tensor(gf, name) result(idx)
