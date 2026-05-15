@@ -18,6 +18,7 @@ module quant
   public :: q4_0_dot_q8_0_asm, q4_0_matvec_q8_0_asm
   public :: q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq
   public :: q8_0_matvec_asm_preq
+  public :: q4_0_repack_row, q4_0r_dot_q8_0_asm, q4_0_matvec_q8_0_asm_preq_r
 
   interface
     real(c_float) function q4_0_dot_q8_0_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -36,6 +37,12 @@ module quant
         bind(C, name="q8_0_dot_q8_0_avx2")
       import :: c_ptr, c_float, c_int
       type(c_ptr), value :: q8_row, q8_qs, q8_d
+      integer(c_int), value :: nb
+    end function
+    real(c_float) function q4_0r_dot_q8_0_avx2(q4_repacked, q8_qs, q8_d, nb) &
+        bind(C, name="q4_0r_dot_q8_0_avx2")
+      import :: c_ptr, c_float, c_int
+      type(c_ptr), value :: q4_repacked, q8_qs, q8_d
       integer(c_int), value :: nb
     end function
   end interface
@@ -477,6 +484,62 @@ contains
 
     do row = 0, n_rows - 1
       y(row + 1) = q8_0_dot_q8_0_avx2( &
+        c_loc(blocks(row * row_bytes + 1)), &
+        c_loc(q8_qs), c_loc(q8_scales), nb)
+    end do
+  end subroutine
+
+  subroutine q4_0_repack_row(src, dst, n)
+    integer(int8), intent(in) :: src(:)
+    integer(int8), intent(out) :: dst(:)
+    integer, intent(in) :: n
+    integer :: nb, ib, s_off, d_off
+
+    if (mod(n, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_repack_row: n must be multiple of 32'
+    nb = n / Q4_0_BLOCK_SIZE
+
+    do ib = 0, nb - 1
+      s_off = ib * Q4_0_BLOCK_BYTES
+      dst(ib * 2 + 1) = src(s_off + 1)
+      dst(ib * 2 + 2) = src(s_off + 2)
+    end do
+    d_off = nb * 2
+    do ib = 0, nb - 1
+      s_off = ib * Q4_0_BLOCK_BYTES + 2
+      dst(d_off + 1 : d_off + 16) = src(s_off + 1 : s_off + 16)
+      d_off = d_off + 16
+    end do
+  end subroutine
+
+  function q4_0r_dot_q8_0_asm(q4_repacked, q8_qs, q8_scales, nb) result(dot)
+    integer(int8), intent(in), target :: q4_repacked(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: nb
+    real(real32) :: dot
+
+    dot = q4_0r_dot_q8_0_avx2(c_loc(q4_repacked), c_loc(q8_qs), &
+                                c_loc(q8_scales), nb)
+  end function
+
+  subroutine q4_0_matvec_q8_0_asm_preq_r(blocks, q8_qs, q8_scales, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, nb, row_bytes
+
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_q8_0_asm_preq_r: n_cols must be multiple of 32'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+    row_bytes = q4_0_row_bytes(n_cols)
+
+    do row = 0, n_rows - 1
+      y(row + 1) = q4_0r_dot_q8_0_avx2( &
         c_loc(blocks(row * row_bytes + 1)), &
         c_loc(q8_qs), c_loc(q8_scales), nb)
     end do
