@@ -33,7 +33,7 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 .PHONY: all clean test bench dirs
 
-all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/test_gguf
+all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -49,6 +49,9 @@ $(BUILDDIR)/shmem.o: $(SRCDIR)/shmem.f90 | dirs
 $(BUILDDIR)/gguf.o: $(SRCDIR)/gguf.f90 $(BUILDDIR)/fmmap.o | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
+$(BUILDDIR)/quant.o: $(SRCDIR)/quant.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
 # === tests/ ===
 
 $(BUILDDIR)/bench_shmem: $(BUILDDIR)/shmem.o $(TESTDIR)/bench_shmem.f90 | dirs
@@ -58,10 +61,15 @@ $(BUILDDIR)/test_gguf: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(TESTDIR)/test_gguf.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
+$(BUILDDIR)/test_quant: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                        $(BUILDDIR)/quant.o $(TESTDIR)/test_quant.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
 # === test / bench ===
 
-test: $(BUILDDIR)/test_gguf
-	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/shard.gguf))
+test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant
+	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
+	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 
 bench: $(BUILDDIR)/bench_shmem
 	@echo "=== SHMEM local (2 PEs) ==="
