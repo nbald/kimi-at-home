@@ -16,6 +16,7 @@ module quant
   public :: q8_0_quantize_row
   public :: q4_0_dot_q8_0_int, q4_0_matvec_q8_0_int
   public :: q4_0_dot_q8_0_asm, q4_0_matvec_q8_0_asm
+  public :: q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq
 
   interface
     real(c_float) function q4_0_dot_q8_0_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -373,6 +374,73 @@ contains
     end do
 
     deallocate(q8_qs, q8_scales)
+  end subroutine
+
+  subroutine q4_0_matvec_q8_0_asm_preq(blocks, q8_qs, q8_scales, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, nb, row_bytes
+
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_q8_0_asm_preq: n_cols must be multiple of 32'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+    row_bytes = q4_0_row_bytes(n_cols)
+
+    do row = 0, n_rows - 1
+      y(row + 1) = q4_0_dot_q8_0_avx2( &
+        c_loc(blocks(row * row_bytes + 1)), &
+        c_loc(q8_qs), c_loc(q8_scales), nb)
+    end do
+  end subroutine
+
+  subroutine q4_0_matvec_q8_0_int_preq(blocks, q8_qs, q8_scales, n_cols, n_rows, y)
+    integer(int8), intent(in), target :: blocks(:)
+    integer(int8), intent(in), target :: q8_qs(:)
+    real(real32), intent(in), target :: q8_scales(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+
+    integer :: row, ib, j, nb, row_bytes, q4_off, q8_off
+    integer(int32) :: sumi, b, v0, v1
+    real(real32) :: dot
+    real(real32), allocatable, target :: q4_scales(:)
+
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_q8_0_int_preq: n_cols must be multiple of 32'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+    row_bytes = q4_0_row_bytes(n_cols)
+    allocate(q4_scales(nb))
+
+    do row = 0, n_rows - 1
+      call fp16_to_f32_row_avx2(c_loc(blocks(row * row_bytes + 1)), &
+                                c_loc(q4_scales), nb)
+      dot = 0.0_real32
+      do ib = 0, nb - 1
+        q4_off = row * row_bytes + ib * Q4_0_BLOCK_BYTES
+        q8_off = ib * Q4_0_BLOCK_SIZE
+        sumi = 0_int32
+
+        !$omp simd reduction(+:sumi)
+        do j = 1, Q4_0_BLOCK_SIZE / 2
+          b = u8(blocks(q4_off + 2 + j))
+          v0 = iand(b, 15_int32) - 8_int32
+          v1 = ishft(b, -4) - 8_int32
+          sumi = sumi + v0 * int(q8_qs(q8_off + j), int32)
+          sumi = sumi + v1 * int(q8_qs(q8_off + Q4_0_BLOCK_SIZE / 2 + j), int32)
+        end do
+
+        dot = dot + real(sumi, real32) * q4_scales(ib + 1) * q8_scales(ib + 1)
+      end do
+      y(row + 1) = dot
+    end do
+
+    deallocate(q4_scales)
   end subroutine
 
 end module quant

@@ -1,7 +1,8 @@
 module worker
   use iso_fortran_env, only: int8, int64, real32
   use quant, only: q4_0_matvec_f32, q4_0_matvec_q8_0_int, q4_0_matvec_q8_0_asm, &
-                   q4_0_row_bytes
+                   q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq, &
+                   q8_0_quantize_row, q4_0_row_bytes, Q4_0_BLOCK_SIZE
   implicit none
   private
 
@@ -90,6 +91,8 @@ contains
 
     integer :: be, i
     real(real32), allocatable :: gate_out(:), up_out(:), hidden(:)
+    integer(int8), allocatable :: q8_qs(:)
+    real(real32), allocatable :: q8_sc(:)
 
     be = WORKER_BACKEND_ASM
     if (present(backend)) be = backend
@@ -108,27 +111,47 @@ contains
     allocate(gate_out(n_ff), up_out(n_ff), hidden(n_ff))
 
     select case (be)
-    case (WORKER_BACKEND_ASM)
-      call q4_0_matvec_q8_0_asm(gate_blocks, activation, n_embd, n_ff, gate_out)
-      call q4_0_matvec_q8_0_asm(up_blocks, activation, n_embd, n_ff, up_out)
-    case (WORKER_BACKEND_INT)
-      call q4_0_matvec_q8_0_int(gate_blocks, activation, n_embd, n_ff, gate_out)
-      call q4_0_matvec_q8_0_int(up_blocks, activation, n_embd, n_ff, up_out)
+    case (WORKER_BACKEND_ASM, WORKER_BACKEND_INT)
+      allocate(q8_qs(n_embd), q8_sc(n_embd / Q4_0_BLOCK_SIZE))
+      call q8_0_quantize_row(activation, n_embd, q8_qs, q8_sc)
+
+      if (be == WORKER_BACKEND_ASM) then
+        call q4_0_matvec_q8_0_asm_preq(gate_blocks, q8_qs, q8_sc, &
+                                        n_embd, n_ff, gate_out)
+        call q4_0_matvec_q8_0_asm_preq(up_blocks, q8_qs, q8_sc, &
+                                        n_embd, n_ff, up_out)
+      else
+        call q4_0_matvec_q8_0_int_preq(gate_blocks, q8_qs, q8_sc, &
+                                        n_embd, n_ff, gate_out)
+        call q4_0_matvec_q8_0_int_preq(up_blocks, q8_qs, q8_sc, &
+                                        n_embd, n_ff, up_out)
+      end if
+      deallocate(q8_qs, q8_sc)
+
+      do i = 1, n_ff
+        hidden(i) = (gate_out(i) / (1.0_real32 + exp(-gate_out(i)))) * up_out(i)
+      end do
+
+      allocate(q8_qs(n_ff), q8_sc(n_ff / Q4_0_BLOCK_SIZE))
+      call q8_0_quantize_row(hidden, n_ff, q8_qs, q8_sc)
+
+      if (be == WORKER_BACKEND_ASM) then
+        call q4_0_matvec_q8_0_asm_preq(down_blocks, q8_qs, q8_sc, &
+                                        n_ff, n_embd, output)
+      else
+        call q4_0_matvec_q8_0_int_preq(down_blocks, q8_qs, q8_sc, &
+                                        n_ff, n_embd, output)
+      end if
+      deallocate(q8_qs, q8_sc)
+
     case default
       call q4_0_matvec_f32(gate_blocks, activation, n_embd, n_ff, gate_out)
       call q4_0_matvec_f32(up_blocks, activation, n_embd, n_ff, up_out)
-    end select
 
-    do i = 1, n_ff
-      hidden(i) = (gate_out(i) / (1.0_real32 + exp(-gate_out(i)))) * up_out(i)
-    end do
+      do i = 1, n_ff
+        hidden(i) = (gate_out(i) / (1.0_real32 + exp(-gate_out(i)))) * up_out(i)
+      end do
 
-    select case (be)
-    case (WORKER_BACKEND_ASM)
-      call q4_0_matvec_q8_0_asm(down_blocks, hidden, n_ff, n_embd, output)
-    case (WORKER_BACKEND_INT)
-      call q4_0_matvec_q8_0_int(down_blocks, hidden, n_ff, n_embd, output)
-    case default
       call q4_0_matvec_f32(down_blocks, hidden, n_ff, n_embd, output)
     end select
 
