@@ -26,6 +26,9 @@ module shmem
   ! Get (non-blocking)
   public :: shmem_int_get_nbi, shmem_float_get_nbi, shmem_getmem_nbi
 
+  ! Wait
+  public :: shmem_int32_wait_until
+
   ! Pointer
   public :: shmem_ptr
 
@@ -263,6 +266,16 @@ module shmem
       type(*), intent(in)      :: source(*)
       integer(c_size_t), value :: nbytes
       integer(c_int), value    :: pe
+    end subroutine
+
+    ! -- Wait --
+
+    subroutine shmem_int32_wait_until(ivar, cmp, cmp_value) &
+        bind(C, name='shmem_int32_wait_until')
+      import :: c_int32_t, c_int
+      integer(c_int32_t), intent(inout) :: ivar
+      integer(c_int), value :: cmp
+      integer(c_int32_t), value :: cmp_value
     end subroutine
 
     ! -- Pointer --

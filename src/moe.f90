@@ -4,6 +4,7 @@ module moe
   private
 
   public :: moe_router
+  public :: moe_partition_routes
 
 contains
 
@@ -88,6 +89,35 @@ contains
       end do
       indices(i) = best_idx
       taken(best_idx) = .true.
+    end do
+  end subroutine
+
+  subroutine moe_partition_routes(selected_ids, selected_weights, n_used, &
+                                   n_expert, n_workers, &
+                                   worker_nsel, worker_local_ids, worker_wts)
+    integer, intent(in) :: selected_ids(:)
+    real(real32), intent(in) :: selected_weights(:)
+    integer, intent(in) :: n_used, n_expert, n_workers
+    integer, intent(out) :: worker_nsel(:)
+    integer, intent(out) :: worker_local_ids(:,:)
+    real(real32), intent(out) :: worker_wts(:,:)
+
+    integer :: k, eid, w, experts_per_worker, local_id, ns
+
+    experts_per_worker = n_expert / n_workers
+    worker_nsel = 0
+    worker_local_ids = 0
+    worker_wts = 0.0_real32
+
+    do k = 1, n_used
+      eid = selected_ids(k) - 1
+      w = eid / experts_per_worker + 1
+      if (w > n_workers) w = n_workers
+      local_id = mod(eid, experts_per_worker)
+      ns = worker_nsel(w) + 1
+      worker_nsel(w) = ns
+      worker_local_ids(ns, w) = local_id
+      worker_wts(ns, w) = selected_weights(k)
     end do
   end subroutine
 

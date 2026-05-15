@@ -36,7 +36,7 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
-     $(BUILDDIR)/bench_moe
+     $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -116,6 +116,13 @@ $(BUILDDIR)/test_router: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                        $(BUILDDIR)/quant_avx2.o \
                        $(TESTDIR)/bench_moe.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
+
+$(BUILDDIR)/bench_moe_real: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                            $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
+                            $(BUILDDIR)/quant_avx2.o $(BUILDDIR)/worker.o \
+                            $(BUILDDIR)/moe.o \
+                            $(TESTDIR)/bench_moe_real.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 # === test / bench ===
