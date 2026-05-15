@@ -35,7 +35,7 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
-     $(BUILDDIR)/bench_moe
+     $(BUILDDIR)/test_swiglu $(BUILDDIR)/bench_moe
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -88,6 +88,12 @@ $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_worker.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/test_swiglu: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                         $(BUILDDIR)/worker.o \
+                         $(TESTDIR)/test_swiglu.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \

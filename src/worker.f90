@@ -10,6 +10,7 @@ module worker
   integer, public, parameter :: WORKER_BACKEND_ASM = 2
 
   public :: worker_q4_0_selected_matvec
+  public :: worker_swiglu_expert
 
 contains
 
@@ -75,6 +76,63 @@ contains
                               n_cols, n_rows, outputs(1:n_rows, slot))
       end select
     end do
+  end subroutine
+
+  subroutine worker_swiglu_expert(gate_blocks, up_blocks, down_blocks, &
+                                   activation, n_embd, n_ff, output, backend)
+    integer(int8), intent(in), target :: gate_blocks(:)
+    integer(int8), intent(in), target :: up_blocks(:)
+    integer(int8), intent(in), target :: down_blocks(:)
+    real(real32), intent(in) :: activation(:)
+    integer, intent(in) :: n_embd, n_ff
+    real(real32), intent(out) :: output(:)
+    integer, intent(in), optional :: backend
+
+    integer :: be, i
+    real(real32), allocatable :: gate_out(:), up_out(:), hidden(:)
+
+    be = WORKER_BACKEND_ASM
+    if (present(backend)) be = backend
+
+    if (size(activation) < n_embd) &
+      error stop 'worker_swiglu_expert: activation too short'
+    if (size(output) < n_embd) &
+      error stop 'worker_swiglu_expert: output too short'
+    if (size(gate_blocks) < q4_0_row_bytes(n_embd) * int(n_ff, int64)) &
+      error stop 'worker_swiglu_expert: gate_blocks too short'
+    if (size(up_blocks) < q4_0_row_bytes(n_embd) * int(n_ff, int64)) &
+      error stop 'worker_swiglu_expert: up_blocks too short'
+    if (size(down_blocks) < q4_0_row_bytes(n_ff) * int(n_embd, int64)) &
+      error stop 'worker_swiglu_expert: down_blocks too short'
+
+    allocate(gate_out(n_ff), up_out(n_ff), hidden(n_ff))
+
+    select case (be)
+    case (WORKER_BACKEND_ASM)
+      call q4_0_matvec_q8_0_asm(gate_blocks, activation, n_embd, n_ff, gate_out)
+      call q4_0_matvec_q8_0_asm(up_blocks, activation, n_embd, n_ff, up_out)
+    case (WORKER_BACKEND_INT)
+      call q4_0_matvec_q8_0_int(gate_blocks, activation, n_embd, n_ff, gate_out)
+      call q4_0_matvec_q8_0_int(up_blocks, activation, n_embd, n_ff, up_out)
+    case default
+      call q4_0_matvec_f32(gate_blocks, activation, n_embd, n_ff, gate_out)
+      call q4_0_matvec_f32(up_blocks, activation, n_embd, n_ff, up_out)
+    end select
+
+    do i = 1, n_ff
+      hidden(i) = (gate_out(i) / (1.0_real32 + exp(-gate_out(i)))) * up_out(i)
+    end do
+
+    select case (be)
+    case (WORKER_BACKEND_ASM)
+      call q4_0_matvec_q8_0_asm(down_blocks, hidden, n_ff, n_embd, output)
+    case (WORKER_BACKEND_INT)
+      call q4_0_matvec_q8_0_int(down_blocks, hidden, n_ff, n_embd, output)
+    case default
+      call q4_0_matvec_f32(down_blocks, hidden, n_ff, n_embd, output)
+    end select
+
+    deallocate(gate_out, up_out, hidden)
   end subroutine
 
 end module worker
