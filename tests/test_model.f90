@@ -1,0 +1,180 @@
+program test_model
+  use iso_c_binding, only: c_associated, c_f_pointer, c_ptr
+  use iso_fortran_env, only: int8, int64, real32
+  use model
+  implicit none
+
+  character(len=512) :: path
+  type(model_t) :: m
+
+  if (command_argument_count() < 1) then
+    write(*, '(a)') 'Usage: test_model <path-to-shard-1.gguf>'
+    stop 1
+  end if
+  call get_command_argument(1, path)
+
+  m = model_load(trim(path))
+  if (.not. m%loaded) then
+    write(*, '(a)') 'FAIL: model_load failed'
+    error stop
+  end if
+
+  call check_params(m)
+  call check_tensor_lookup(m)
+  call check_tensor_data(m)
+
+  call model_unload(m)
+  if (m%loaded) then
+    write(*, '(a)') 'FAIL: model still loaded after unload'
+    error stop
+  end if
+
+  write(*, '(a)') 'PASS'
+
+contains
+
+  subroutine check_params(m)
+    type(model_t), intent(in) :: m
+
+    call assert_eq(m%params%n_embd, 7168, 'n_embd')
+    call assert_eq(m%params%n_layer, 61, 'n_layer')
+    call assert_eq(m%params%n_expert, 384, 'n_expert')
+    call assert_eq(m%params%n_expert_used, 8, 'n_expert_used')
+    call assert_eq(m%params%n_expert_shared, 1, 'n_expert_shared')
+    call assert_eq(m%params%dense_lead, 1, 'dense_lead')
+    call assert_eq(m%params%n_ff_exp, 2048, 'n_ff_exp')
+    call assert_eq(m%params%n_ff_dense, 18432, 'n_ff_dense')
+    call assert_eq(m%params%vocab_size, 163840, 'vocab_size')
+    call assert_eq(m%params%kv_lora_rank, 512, 'kv_lora_rank')
+    call assert_eq(m%params%q_lora_rank, 1536, 'q_lora_rank')
+    call assert_eq(m%params%n_head, 64, 'n_head')
+    call assert_eq(m%params%n_head_kv, 1, 'n_head_kv')
+    call assert_eq(m%params%key_length, 576, 'key_length')
+    call assert_eq(m%params%value_length, 512, 'value_length')
+
+    if (abs(m%params%rope_theta - 50000.0) > 1.0) then
+      write(*, '(a,es12.4)') 'FAIL: rope_theta = ', m%params%rope_theta
+      error stop
+    end if
+
+    write(*, '(a)') '  params OK'
+  end subroutine
+
+  subroutine check_tensor_lookup(m)
+    type(model_t), intent(in) :: m
+    integer :: idx
+    integer(int64) :: dims(4)
+
+    call assert_eq(m%n_shards, 14, 'n_shards')
+
+    if (m%n_tensors < 1090 .or. m%n_tensors > 1200) then
+      write(*, '(a,i0)') 'FAIL: unexpected n_tensors=', m%n_tensors
+      error stop
+    end if
+
+    idx = model_find_tensor(m, 'token_embd.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: token_embd.weight not found'
+      error stop
+    end if
+
+    idx = model_find_tensor(m, 'output.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: output.weight not found'
+      error stop
+    end if
+
+    idx = model_find_tensor(m, 'blk.1.ffn_gate_exps.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.1.ffn_gate_exps.weight not found'
+      error stop
+    end if
+    dims = model_tensor_dims(m, idx)
+    call assert_eq(int(dims(1)), 7168, 'gate_exps dim1')
+    call assert_eq(int(dims(2)), 2048, 'gate_exps dim2')
+    call assert_eq(int(dims(3)), 384,  'gate_exps dim3')
+
+    idx = model_find_tensor(m, 'blk.60.ffn_down_exps.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.60.ffn_down_exps.weight not found'
+      error stop
+    end if
+
+    idx = model_find_tensor(m, 'blk.1.ffn_gate_inp.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.1.ffn_gate_inp.weight not found'
+      error stop
+    end if
+    dims = model_tensor_dims(m, idx)
+    call assert_eq(int(dims(1)), 7168, 'gate_inp dim1')
+    call assert_eq(int(dims(2)), 384,  'gate_inp dim2')
+    if (model_tensor_type(m, idx) /= 0) then
+      write(*, '(a,i0)') 'FAIL: gate_inp should be F32, got type=', model_tensor_type(m, idx)
+      error stop
+    end if
+
+    idx = model_find_tensor(m, 'blk.1.exp_probs_b.bias')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.1.exp_probs_b.bias not found'
+      error stop
+    end if
+    dims = model_tensor_dims(m, idx)
+    call assert_eq(int(dims(1)), 384, 'exp_probs_b dim1')
+
+    idx = model_find_tensor(m, 'nonexistent.tensor')
+    if (idx /= 0) then
+      write(*, '(a)') 'FAIL: nonexistent tensor should return 0'
+      error stop
+    end if
+
+    write(*, '(a,i0,a)') '  tensor lookup OK (', m%n_tensors, ' tensors indexed)'
+  end subroutine
+
+  subroutine check_tensor_data(m)
+    type(model_t), intent(in) :: m
+    type(c_ptr) :: p
+    real(real32), pointer :: fp(:)
+
+    p = model_tensor_ptr(m, 'blk.1.ffn_gate_inp.weight')
+    if (.not. c_associated(p)) then
+      write(*, '(a)') 'FAIL: gate_inp tensor_ptr is null'
+      error stop
+    end if
+    call c_f_pointer(p, fp, [7168 * 384])
+    if (all(fp == 0.0_real32)) then
+      write(*, '(a)') 'FAIL: gate_inp data is all zeros'
+      error stop
+    end if
+    write(*, '(a,es12.4,a,es12.4)') '  gate_inp[1]=', fp(1), '  gate_inp[2]=', fp(2)
+
+    p = model_tensor_ptr(m, 'blk.1.exp_probs_b.bias')
+    if (.not. c_associated(p)) then
+      write(*, '(a)') 'FAIL: exp_probs_b tensor_ptr is null'
+      error stop
+    end if
+    call c_f_pointer(p, fp, [384])
+    if (all(fp == 0.0_real32)) then
+      write(*, '(a)') 'FAIL: exp_probs_b data is all zeros'
+      error stop
+    end if
+    write(*, '(a,es12.4,a,es12.4)') '  exp_probs_b[1]=', fp(1), '  exp_probs_b[2]=', fp(2)
+
+    p = model_tensor_ptr(m, 'nonexistent.tensor')
+    if (c_associated(p)) then
+      write(*, '(a)') 'FAIL: nonexistent tensor should return null ptr'
+      error stop
+    end if
+
+    write(*, '(a)') '  tensor data access OK'
+  end subroutine
+
+  subroutine assert_eq(actual, expected, label)
+    integer, intent(in) :: actual, expected
+    character(len=*), intent(in) :: label
+    if (actual /= expected) then
+      write(*, '(a,a,a,i0,a,i0)') 'FAIL: ', label, ' = ', actual, ', expected ', expected
+      error stop
+    end if
+  end subroutine
+
+end program test_model
