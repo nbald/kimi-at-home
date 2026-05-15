@@ -1,0 +1,269 @@
+{
+  "name": "short",
+  "prompt": "The capital of France is",
+  "temperature": 0,
+  "source": "llama.cpp upstream, Kimi-K2.6-UD-Q4_K_XL",
+  "generated_text": "The capital of France is **Paris**.",
+  "tokens": [
+    {
+      "token": "</think>",
+      "logprob": -21.739099502563477,
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -3.71939895558171e-05
+        },
+        {
+          "token": "This",
+          "logprob": -10.652315139770508
+        },
+        {
+          "token": "Paris",
+          "logprob": -12.556069374084473
+        },
+        {
+          "token": "We",
+          "logprob": -12.562973976135254
+        },
+        {
+          "token": "用户",
+          "logprob": -13.583968162536621
+        }
+      ]
+    },
+    {
+      "token": "The",
+      "logprob": -0.40131378173828125,
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -0.40131378173828125
+        },
+        {
+          "token": "Paris",
+          "logprob": -1.1206932067871094
+        },
+        {
+          "token": "**",
+          "logprob": -5.506471633911133
+        },
+        {
+          "token": " Paris",
+          "logprob": -9.478450775146484
+        },
+        {
+          "token": "巴黎",
+          "logprob": -9.52591609954834
+        }
+      ]
+    },
+    {
+      "token": " capital",
+      "logprob": -4.971151065547019e-05,
+      "top_logprobs": [
+        {
+          "token": " capital",
+          "logprob": -4.971151065547019e-05
+        },
+        {
+          "token": " user",
+          "logprob": -10.056758880615234
+        },
+        {
+          "token": " **",
+          "logprob": -12.499062538146973
+        },
+        {
+          "token": "capital",
+          "logprob": -14.217707633972168
+        },
+        {
+          "token": " answer",
+          "logprob": -14.96084213256836
+        }
+      ]
+    },
+    {
+      "token": " of",
+      "logprob": -1.0728841743912199e-06,
+      "top_logprobs": [
+        {
+          "token": " of",
+          "logprob": -1.0728841743912199e-06
+        },
+        {
+          "token": " and",
+          "logprob": -14.627947807312012
+        },
+        {
+          "token": " is",
+          "logprob": -15.125958442687988
+        },
+        {
+          "token": " city",
+          "logprob": -15.161599159240723
+        },
+        {
+          "token": " France",
+          "logprob": -15.846632957458496
+        }
+      ]
+    },
+    {
+      "token": " France",
+      "logprob": -4.696956239058636e-05,
+      "top_logprobs": [
+        {
+          "token": " France",
+          "logprob": -4.696956239058636e-05
+        },
+        {
+          "token": " **",
+          "logprob": -10.013245582580566
+        },
+        {
+          "token": "France",
+          "logprob": -13.864651679992676
+        },
+        {
+          "token": " Paris",
+          "logprob": -14.622562408447266
+        },
+        {
+          "token": " the",
+          "logprob": -15.284222602844238
+        }
+      ]
+    },
+    {
+      "token": " is",
+      "logprob": -4.768372718899627e-07,
+      "top_logprobs": [
+        {
+          "token": " is",
+          "logprob": -4.768372718899627e-07
+        },
+        {
+          "token": " **",
+          "logprob": -14.448810577392578
+        },
+        {
+          "token": "is",
+          "logprob": -16.7119083404541
+        },
+        {
+          "token": ",",
+          "logprob": -17.491722106933594
+        },
+        {
+          "token": " was",
+          "logprob": -17.922861099243164
+        }
+      ]
+    },
+    {
+      "token": " **",
+      "logprob": -0.001151509233750403,
+      "top_logprobs": [
+        {
+          "token": " **",
+          "logprob": -0.001151509233750403
+        },
+        {
+          "token": " Paris",
+          "logprob": -6.780496120452881
+        },
+        {
+          "token": "**",
+          "logprob": -11.441851615905762
+        },
+        {
+          "token": " *",
+          "logprob": -13.945430755615234
+        },
+        {
+          "token": "Paris",
+          "logprob": -14.45099925994873
+        }
+      ]
+    },
+    {
+      "token": "Paris",
+      "logprob": -1.1444157280493528e-05,
+      "top_logprobs": [
+        {
+          "token": "Paris",
+          "logprob": -1.1444157280493528e-05
+        },
+        {
+          "token": " Paris",
+          "logprob": -12.205934524536133
+        },
+        {
+          "token": "巴黎",
+          "logprob": -12.575583457946777
+        },
+        {
+          "token": "Par",
+          "logprob": -13.796243667602539
+        },
+        {
+          "token": "P",
+          "logprob": -14.220158576965332
+        }
+      ]
+    },
+    {
+      "token": "**.",
+      "logprob": -0.00021609017858281732,
+      "top_logprobs": [
+        {
+          "token": "**.",
+          "logprob": -0.00021609017858281732
+        },
+        {
+          "token": "**.\n\n",
+          "logprob": -9.115017890930176
+        },
+        {
+          "token": "**",
+          "logprob": -9.794386863708496
+        },
+        {
+          "token": "**。",
+          "logprob": -10.979508399963379
+        },
+        {
+          "token": "**.\n",
+          "logprob": -11.136700630187988
+        }
+      ]
+    },
+    {
+      "token": "",
+      "logprob": -0.0003351534833200276,
+      "top_logprobs": [
+        {
+          "token": "",
+          "logprob": -0.0003351534833200276
+        },
+        {
+          "token": " ",
+          "logprob": -8.612226486206055
+        },
+        {
+          "token": " It's",
+          "logprob": -9.844611167907715
+        },
+        {
+          "token": " It",
+          "logprob": -10.170637130737305
+        },
+        {
+          "token": "",
+          "logprob": -10.680720329284668
+        }
+      ]
+    }
+  ]
+}

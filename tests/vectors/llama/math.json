@@ -1,0 +1,86 @@
+{
+  "prompt": "What is 2+2? Answer with just the number.",
+  "temperature": 0,
+  "source": "llama.cpp upstream, Kimi-K2.6-UD-Q4_K_XL",
+  "generated_text": "4",
+  "tokens": [
+    {
+      "token": "</think>",
+      "logprob": -20.467695236206055,
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -0.0009252536110579967
+        },
+        {
+          "token": "We",
+          "logprob": -7.469532012939453
+        },
+        {
+          "token": "User",
+          "logprob": -8.988517761230469
+        },
+        {
+          "token": "Now",
+          "logprob": -9.77849006652832
+        },
+        {
+          "token": "4",
+          "logprob": -9.991949081420898
+        }
+      ]
+    },
+    {
+      "token": "4",
+      "logprob": -0.0003627004334703088,
+      "top_logprobs": [
+        {
+          "token": "4",
+          "logprob": -0.0003627004334703088
+        },
+        {
+          "token": "2",
+          "logprob": -8.922370910644531
+        },
+        {
+          "token": "\n\n",
+          "logprob": -9.643436431884766
+        },
+        {
+          "token": "",
+          "logprob": -10.17292594909668
+        },
+        {
+          "token": "The",
+          "logprob": -10.411155700683594
+        }
+      ]
+    },
+    {
+      "token": "",
+      "logprob": -0.0016156366327777505,
+      "top_logprobs": [
+        {
+          "token": "",
+          "logprob": -0.0016156366327777505
+        },
+        {
+          "token": "\n\n",
+          "logprob": -6.647800445556641
+        },
+        {
+          "token": "\n",
+          "logprob": -8.510530471801758
+        },
+        {
+          "token": ".",
+          "logprob": -9.552675247192383
+        },
+        {
+          "token": "",
+          "logprob": -11.916540145874023
+        }
+      ]
+    }
+  ]
+}

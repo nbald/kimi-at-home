@@ -1,0 +1,28 @@
+# Router reference vector for blk.1
+# Generated from real K2.6 GGUF weights
+# Hidden: x(i) = mod(i*17, 257) - 128) / 128.0, i=1..7168
+# Gate: blk.1.ffn_gate_inp.weight, dims=[7168, 384]
+# Bias: blk.1.exp_probs_b.bias, dims=[384]
+# routed_scaling_factor = 2.827
+# n_expert=384, n_expert_used=8
+#
+n_expert_used 8
+expert 263 0.3518096746
+expert 53 0.3523774232
+expert 27 0.3579780503
+expert 171 0.3430408052
+expert 173 0.3568867662
+expert 146 0.3510148417
+expert 220 0.3617267803
+expert 267 0.3521656585
+weight_sum 2.8270000000
+#
+# Selected logits and scores for debugging:
+# expert 263: logit=3.5536093190 score=0.9721752269 bias=0.0566174686 biased=1.0287926955
+# expert 53: logit=3.6132585155 score=0.9737441180 bias=0.0520199500 biased=1.0257640680
+# expert 27: logit=4.5192844205 score=0.9892206423 bias=0.0235797800 biased=1.0128004223
+# expert 171: logit=2.9019697448 score=0.9479437226 bias=0.0646224543 biased=1.0125661769
+# expert 173: logit=4.2695606947 score=0.9862050362 bias=0.0217132438 biased=1.0079182800
+# expert 146: logit=3.4753711354 score=0.9699788209 bias=0.0234836973 biased=0.9934625182
+# expert 220: logit=7.7741596405 score=0.9995797161 bias=-0.0110001843 biased=0.9885795317
+# expert 267: logit=3.5906144967 score=0.9731589369 bias=0.0053194561 biased=0.9784783930

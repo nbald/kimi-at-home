@@ -1,0 +1,1361 @@
+{
+  "name": "medium",
+  "prompt": "Explain in one sentence what a transformer neural network is.",
+  "temperature": 0,
+  "source": "llama.cpp upstream, Kimi-K2.6-UD-Q4_K_XL",
+  "generated_text": "A transformer neural network is a deep learning architecture that uses self-attention mechanisms to process sequential data by weighing the importance of different input elements relative to each other, enabling highly parallelizable training and state-of-the-art performance in natural language processing and beyond.",
+  "tokens": [
+    {
+      "token": "</think>",
+      "logprob": -22.936084747314453,
+      "top_logprobs": [
+        {
+          "token": "The",
+          "logprob": -0.00021680559439118952
+        },
+        {
+          "token": "A",
+          "logprob": -9.265120506286621
+        },
+        {
+          "token": "Now",
+          "logprob": -9.35303020477295
+        },
+        {
+          "token": "Okay",
+          "logprob": -10.698508262634277
+        },
+        {
+          "token": "User",
+          "logprob": -12.536084175109863
+        }
+      ]
+    },
+    {
+      "token": "A",
+      "logprob": -0.0005835805204696953,
+      "top_logprobs": [
+        {
+          "token": "A",
+          "logprob": -0.0005835805204696953
+        },
+        {
+          "token": "\n\n",
+          "logprob": -8.158858299255371
+        },
+        {
+          "token": "**",
+          "logprob": -9.549981117248535
+        },
+        {
+          "token": "I",
+          "logprob": -10.157551765441895
+        },
+        {
+          "token": "Transformer",
+          "logprob": -10.865297317504883
+        }
+      ]
+    },
+    {
+      "token": " transformer",
+      "logprob": -0.0017816789913922548,
+      "top_logprobs": [
+        {
+          "token": " transformer",
+          "logprob": -0.0017816789913922548
+        },
+        {
+          "token": " **",
+          "logprob": -6.477550506591797
+        },
+        {
+          "token": " Transformer",
+          "logprob": -8.524240493774414
+        },
+        {
+          "token": " neural",
+          "logprob": -10.408452033996582
+        },
+        {
+          "token": " transform",
+          "logprob": -12.215967178344727
+        }
+      ]
+    },
+    {
+      "token": " neural",
+      "logprob": -0.39932766556739807,
+      "top_logprobs": [
+        {
+          "token": " neural",
+          "logprob": -0.39932766556739807
+        },
+        {
+          "token": " is",
+          "logprob": -1.111191987991333
+        },
+        {
+          "token": "神经网络",
+          "logprob": -9.939591407775879
+        },
+        {
+          "token": " network",
+          "logprob": -11.834307670593262
+        },
+        {
+          "token": " Neural",
+          "logprob": -13.042109489440918
+        }
+      ]
+    },
+    {
+      "token": " network",
+      "logprob": -7.987054232216906e-06,
+      "top_logprobs": [
+        {
+          "token": " network",
+          "logprob": -7.987054232216906e-06
+        },
+        {
+          "token": " neural",
+          "logprob": -12.800146102905273
+        },
+        {
+          "token": " networks",
+          "logprob": -12.947223663330078
+        },
+        {
+          "token": "网络",
+          "logprob": -13.35529899597168
+        },
+        {
+          "token": " net",
+          "logprob": -13.708379745483398
+        }
+      ]
+    },
+    {
+      "token": " is",
+      "logprob": -1.6451016563223675e-05,
+      "top_logprobs": [
+        {
+          "token": " is",
+          "logprob": -1.6451016563223675e-05
+        },
+        {
+          "token": " processes",
+          "logprob": -11.250201225280762
+        },
+        {
+          "token": " uses",
+          "logprob": -13.306961059570312
+        },
+        {
+          "token": ",",
+          "logprob": -14.115946769714355
+        },
+        {
+          "token": "is",
+          "logprob": -14.850640296936035
+        }
+      ]
+    },
+    {
+      "token": " a",
+      "logprob": -0.005137565080076456,
+      "top_logprobs": [
+        {
+          "token": " a",
+          "logprob": -0.005137565080076456
+        },
+        {
+          "token": " an",
+          "logprob": -5.278304100036621
+        },
+        {
+          "token": " deep",
+          "logprob": -10.746773719787598
+        },
+        {
+          "token": " the",
+          "logprob": -14.424241065979004
+        },
+        {
+          "token": " **",
+          "logprob": -14.552115440368652
+        }
+      ]
+    },
+    {
+      "token": " deep",
+      "logprob": -0.0022023713681846857,
+      "top_logprobs": [
+        {
+          "token": " deep",
+          "logprob": -0.0022023713681846857
+        },
+        {
+          "token": " type",
+          "logprob": -6.176543712615967
+        },
+        {
+          "token": "深度学习",
+          "logprob": -9.735108375549316
+        },
+        {
+          "token": " machine",
+          "logprob": -10.412735939025879
+        },
+        {
+          "token": " neural",
+          "logprob": -10.870728492736816
+        }
+      ]
+    },
+    {
+      "token": " learning",
+      "logprob": -0.00017865108384285122,
+      "top_logprobs": [
+        {
+          "token": " learning",
+          "logprob": -0.00017865108384285122
+        },
+        {
+          "token": "-learning",
+          "logprob": -8.63263988494873
+        },
+        {
+          "token": "‑",
+          "logprob": -16.44517707824707
+        },
+        {
+          "token": "学习",
+          "logprob": -16.478200912475586
+        },
+        {
+          "token": "learning",
+          "logprob": -16.507055282592773
+        }
+      ]
+    },
+    {
+      "token": " architecture",
+      "logprob": -0.003033465938642621,
+      "top_logprobs": [
+        {
+          "token": " architecture",
+          "logprob": -0.003033465938642621
+        },
+        {
+          "token": " model",
+          "logprob": -5.800881385803223
+        },
+        {
+          "token": "架构",
+          "logprob": -12.676918983459473
+        },
+        {
+          "token": "architecture",
+          "logprob": -14.584271430969238
+        },
+        {
+          "token": " Architecture",
+          "logprob": -15.690495491027832
+        }
+      ]
+    },
+    {
+      "token": " that",
+      "logprob": -0.00012112397234886885,
+      "top_logprobs": [
+        {
+          "token": " that",
+          "logprob": -0.00012112397234886885
+        },
+        {
+          "token": " introduced",
+          "logprob": -10.272614479064941
+        },
+        {
+          "token": " based",
+          "logprob": -10.3237943649292
+        },
+        {
+          "token": " using",
+          "logprob": -10.59312915802002
+        },
+        {
+          "token": ",",
+          "logprob": -10.752720832824707
+        }
+      ]
+    },
+    {
+      "token": " uses",
+      "logprob": -0.6231778264045715,
+      "top_logprobs": [
+        {
+          "token": " uses",
+          "logprob": -0.6231778264045715
+        },
+        {
+          "token": " processes",
+          "logprob": -0.7699673771858215
+        },
+        {
+          "token": " relies",
+          "logprob": -8.257710456848145
+        },
+        {
+          "token": " process",
+          "logprob": -8.618874549865723
+        },
+        {
+          "token": " learns",
+          "logprob": -9.098248481750488
+        }
+      ]
+    },
+    {
+      "token": " self",
+      "logprob": -0.0040717655792832375,
+      "top_logprobs": [
+        {
+          "token": " self",
+          "logprob": -0.0040717655792832375
+        },
+        {
+          "token": " **",
+          "logprob": -5.747354030609131
+        },
+        {
+          "token": " attention",
+          "logprob": -7.143228054046631
+        },
+        {
+          "token": " \"",
+          "logprob": -10.565919876098633
+        },
+        {
+          "token": " parallel",
+          "logprob": -10.850044250488281
+        }
+      ]
+    },
+    {
+      "token": "-att",
+      "logprob": -1.0728841743912199e-06,
+      "top_logprobs": [
+        {
+          "token": "-att",
+          "logprob": -1.0728841743912199e-06
+        },
+        {
+          "token": "-me",
+          "logprob": -14.66356372833252
+        },
+        {
+          "token": " attention",
+          "logprob": -14.960476875305176
+        },
+        {
+          "token": "-",
+          "logprob": -16.371164321899414
+        },
+        {
+          "token": "‑",
+          "logprob": -16.520483016967773
+        }
+      ]
+    },
+    {
+      "token": "ention",
+      "logprob": -5.960466182841628e-07,
+      "top_logprobs": [
+        {
+          "token": "ention",
+          "logprob": -5.960466182841628e-07
+        },
+        {
+          "token": "ENTION",
+          "logprob": -15.296727180480957
+        },
+        {
+          "token": " attention",
+          "logprob": -16.22702980041504
+        },
+        {
+          "token": "ent",
+          "logprob": -16.25275230407715
+        },
+        {
+          "token": "attention",
+          "logprob": -16.325336456298828
+        }
+      ]
+    },
+    {
+      "token": " mechanisms",
+      "logprob": -0.00019295884703751653,
+      "top_logprobs": [
+        {
+          "token": " mechanisms",
+          "logprob": -0.00019295884703751653
+        },
+        {
+          "token": " mechanism",
+          "logprob": -9.241523742675781
+        },
+        {
+          "token": " to",
+          "logprob": -9.850706100463867
+        },
+        {
+          "token": "机制",
+          "logprob": -10.413860321044922
+        },
+        {
+          "token": "机制和",
+          "logprob": -12.425029754638672
+        }
+      ]
+    },
+    {
+      "token": " to",
+      "logprob": -2.1457903130794875e-05,
+      "top_logprobs": [
+        {
+          "token": " to",
+          "logprob": -2.1457903130794875e-05
+        },
+        {
+          "token": " and",
+          "logprob": -12.249532699584961
+        },
+        {
+          "token": ",",
+          "logprob": -12.398897171020508
+        },
+        {
+          "token": " process",
+          "logprob": -12.581151008605957
+        },
+        {
+          "token": " instead",
+          "logprob": -12.731446266174316
+        }
+      ]
+    },
+    {
+      "token": " process",
+      "logprob": -0.0009246569825336337,
+      "top_logprobs": [
+        {
+          "token": " process",
+          "logprob": -0.0009246569825336337
+        },
+        {
+          "token": " weigh",
+          "logprob": -7.161317348480225
+        },
+        {
+          "token": " processes",
+          "logprob": -9.935731887817383
+        },
+        {
+          "token": " analyze",
+          "logprob": -10.138077735900879
+        },
+        {
+          "token": " simultaneously",
+          "logprob": -11.501209259033203
+        }
+      ]
+    },
+    {
+      "token": " sequential",
+      "logprob": -0.19332285225391388,
+      "top_logprobs": [
+        {
+          "token": " sequential",
+          "logprob": -0.19332285225391388
+        },
+        {
+          "token": " input",
+          "logprob": -1.953000783920288
+        },
+        {
+          "token": " sequences",
+          "logprob": -4.33259916305542
+        },
+        {
+          "token": " entire",
+          "logprob": -4.5409159660339355
+        },
+        {
+          "token": " and",
+          "logprob": -4.694522857666016
+        }
+      ]
+    },
+    {
+      "token": " data",
+      "logprob": -2.2411597456084564e-05,
+      "top_logprobs": [
+        {
+          "token": " data",
+          "logprob": -2.2411597456084564e-05
+        },
+        {
+          "token": " input",
+          "logprob": -10.867823600769043
+        },
+        {
+          "token": " or",
+          "logprob": -12.923665046691895
+        },
+        {
+          "token": "数据",
+          "logprob": -14.315906524658203
+        },
+        {
+          "token": " by",
+          "logprob": -15.499696731567383
+        }
+      ]
+    },
+    {
+      "token": " by",
+      "logprob": -0.6597274541854858,
+      "top_logprobs": [
+        {
+          "token": " by",
+          "logprob": -0.6597274541854858
+        },
+        {
+          "token": " in",
+          "logprob": -0.7292311787605286
+        },
+        {
+          "token": ",",
+          "logprob": -7.706655979156494
+        },
+        {
+          "token": "—",
+          "logprob": -8.282430648803711
+        },
+        {
+          "token": "—in",
+          "logprob": -12.339374542236328
+        }
+      ]
+    },
+    {
+      "token": " weighing",
+      "logprob": -0.004610121715813875,
+      "top_logprobs": [
+        {
+          "token": " weighing",
+          "logprob": -0.004610121715813875
+        },
+        {
+          "token": " weight",
+          "logprob": -6.722858428955078
+        },
+        {
+          "token": " allowing",
+          "logprob": -7.015430450439453
+        },
+        {
+          "token": " simultaneously",
+          "logprob": -7.076866149902344
+        },
+        {
+          "token": " directly",
+          "logprob": -7.608448028564453
+        }
+      ]
+    },
+    {
+      "token": " the",
+      "logprob": -0.0001871164859039709,
+      "top_logprobs": [
+        {
+          "token": " the",
+          "logprob": -0.0001871164859039709
+        },
+        {
+          "token": " relationships",
+          "logprob": -9.017059326171875
+        },
+        {
+          "token": " input",
+          "logprob": -9.726099014282227
+        },
+        {
+          "token": " importance",
+          "logprob": -13.074361801147461
+        },
+        {
+          "token": " all",
+          "logprob": -13.236013412475586
+        }
+      ]
+    },
+    {
+      "token": " importance",
+      "logprob": -0.005572498310357332,
+      "top_logprobs": [
+        {
+          "token": " importance",
+          "logprob": -0.005572498310357332
+        },
+        {
+          "token": " relevance",
+          "logprob": -5.878800392150879
+        },
+        {
+          "token": " significance",
+          "logprob": -5.90908145904541
+        },
+        {
+          "token": " influence",
+          "logprob": -10.228007316589355
+        },
+        {
+          "token": " relative",
+          "logprob": -12.192425727844238
+        }
+      ]
+    },
+    {
+      "token": " of",
+      "logprob": -3.576279254957626e-07,
+      "top_logprobs": [
+        {
+          "token": " of",
+          "logprob": -3.576279254957626e-07
+        },
+        {
+          "token": " different",
+          "logprob": -15.287164688110352
+        },
+        {
+          "token": "of",
+          "logprob": -16.598114013671875
+        },
+        {
+          "token": " all",
+          "logprob": -17.076251983642578
+        },
+        {
+          "token": " relationships",
+          "logprob": -17.126440048217773
+        }
+      ]
+    },
+    {
+      "token": " different",
+      "logprob": -0.05304954573512077,
+      "top_logprobs": [
+        {
+          "token": " different",
+          "logprob": -0.05304954573512077
+        },
+        {
+          "token": " all",
+          "logprob": -3.008110523223877
+        },
+        {
+          "token": " each",
+          "logprob": -6.133528232574463
+        },
+        {
+          "token": " input",
+          "logprob": -9.214561462402344
+        },
+        {
+          "token": "不同",
+          "logprob": -11.86607551574707
+        }
+      ]
+    },
+    {
+      "token": " input",
+      "logprob": -0.23760849237442017,
+      "top_logprobs": [
+        {
+          "token": " input",
+          "logprob": -0.23760849237442017
+        },
+        {
+          "token": " parts",
+          "logprob": -1.765291690826416
+        },
+        {
+          "token": " elements",
+          "logprob": -3.2511143684387207
+        },
+        {
+          "token": " inputs",
+          "logprob": -7.022013187408447
+        },
+        {
+          "token": " tokens",
+          "logprob": -7.355421543121338
+        }
+      ]
+    },
+    {
+      "token": " elements",
+      "logprob": -0.0032340672332793474,
+      "top_logprobs": [
+        {
+          "token": " elements",
+          "logprob": -0.0032340672332793474
+        },
+        {
+          "token": " tokens",
+          "logprob": -5.936465263366699
+        },
+        {
+          "token": " parts",
+          "logprob": -7.475298881530762
+        },
+        {
+          "token": " positions",
+          "logprob": -11.033690452575684
+        },
+        {
+          "token": " components",
+          "logprob": -13.179041862487793
+        }
+      ]
+    },
+    {
+      "token": " relative",
+      "logprob": -0.27826231718063354,
+      "top_logprobs": [
+        {
+          "token": " relative",
+          "logprob": -0.27826231718063354
+        },
+        {
+          "token": " in",
+          "logprob": -1.527863621711731
+        },
+        {
+          "token": " simultaneously",
+          "logprob": -3.794022798538208
+        },
+        {
+          "token": ",",
+          "logprob": -5.986630439758301
+        },
+        {
+          "token": " against",
+          "logprob": -7.547307014465332
+        }
+      ]
+    },
+    {
+      "token": " to",
+      "logprob": -2.3841860752327193e-07,
+      "top_logprobs": [
+        {
+          "token": " to",
+          "logprob": -2.3841860752327193e-07
+        },
+        {
+          "token": " each",
+          "logprob": -15.787788391113281
+        },
+        {
+          "token": "to",
+          "logprob": -16.539974212646484
+        },
+        {
+          "token": "_to",
+          "logprob": -16.850154876708984
+        },
+        {
+          "token": "-to",
+          "logprob": -18.287609100341797
+        }
+      ]
+    },
+    {
+      "token": " each",
+      "logprob": -8.344684829353355e-06,
+      "top_logprobs": [
+        {
+          "token": " each",
+          "logprob": -8.344684829353355e-06
+        },
+        {
+          "token": " one",
+          "logprob": -11.969922065734863
+        },
+        {
+          "token": "each",
+          "logprob": -13.208367347717285
+        },
+        {
+          "token": " others",
+          "logprob": -15.753830909729004
+        },
+        {
+          "token": " all",
+          "logprob": -16.44052505493164
+        }
+      ]
+    },
+    {
+      "token": " other",
+      "logprob": -3.3379157684976235e-05,
+      "top_logprobs": [
+        {
+          "token": " other",
+          "logprob": -3.3379157684976235e-05
+        },
+        {
+          "token": " another",
+          "logprob": -10.50989055633545
+        },
+        {
+          "token": " position",
+          "logprob": -12.421759605407715
+        },
+        {
+          "token": ",",
+          "logprob": -13.78796672821045
+        },
+        {
+          "token": " element",
+          "logprob": -14.542251586914062
+        }
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.0009408249170519412,
+      "top_logprobs": [
+        {
+          "token": ",",
+          "logprob": -0.0009408249170519412
+        },
+        {
+          "token": " in",
+          "logprob": -7.333946704864502
+        },
+        {
+          "token": ".",
+          "logprob": -8.76001262664795
+        },
+        {
+          "token": " simultaneously",
+          "logprob": -9.42641544342041
+        },
+        {
+          "token": " rather",
+          "logprob": -9.968310356140137
+        }
+      ]
+    },
+    {
+      "token": " enabling",
+      "logprob": -0.03285372629761696,
+      "top_logprobs": [
+        {
+          "token": " enabling",
+          "logprob": -0.03285372629761696
+        },
+        {
+          "token": " rather",
+          "logprob": -3.4332520961761475
+        },
+        {
+          "token": " without",
+          "logprob": -11.399961471557617
+        },
+        {
+          "token": " instead",
+          "logprob": -11.772453308105469
+        },
+        {
+          "token": " originally",
+          "logprob": -12.01640510559082
+        }
+      ]
+    },
+    {
+      "token": " highly",
+      "logprob": -0.010897552594542503,
+      "top_logprobs": [
+        {
+          "token": " highly",
+          "logprob": -0.010897552594542503
+        },
+        {
+          "token": " efficient",
+          "logprob": -4.747313499450684
+        },
+        {
+          "token": " parallel",
+          "logprob": -6.152316093444824
+        },
+        {
+          "token": "高效",
+          "logprob": -11.266938209533691
+        },
+        {
+          "token": " it",
+          "logprob": -11.886153221130371
+        }
+      ]
+    },
+    {
+      "token": " parallel",
+      "logprob": -0.00041952586616389453,
+      "top_logprobs": [
+        {
+          "token": " parallel",
+          "logprob": -0.00041952586616389453
+        },
+        {
+          "token": " efficient",
+          "logprob": -7.8201446533203125
+        },
+        {
+          "token": "parallel",
+          "logprob": -11.794059753417969
+        },
+        {
+          "token": " scalable",
+          "logprob": -12.521865844726562
+        },
+        {
+          "token": " effective",
+          "logprob": -12.98318862915039
+        }
+      ]
+    },
+    {
+      "token": "izable",
+      "logprob": -0.01811354048550129,
+      "top_logprobs": [
+        {
+          "token": "izable",
+          "logprob": -0.01811354048550129
+        },
+        {
+          "token": " training",
+          "logprob": -4.081906795501709
+        },
+        {
+          "token": " computation",
+          "logprob": -7.301999568939209
+        },
+        {
+          "token": "ized",
+          "logprob": -8.082991600036621
+        },
+        {
+          "token": " processing",
+          "logprob": -9.779282569885254
+        }
+      ]
+    },
+    {
+      "token": " training",
+      "logprob": -0.062008194625377655,
+      "top_logprobs": [
+        {
+          "token": " training",
+          "logprob": -0.062008194625377655
+        },
+        {
+          "token": " and",
+          "logprob": -2.8114874362945557
+        },
+        {
+          "token": " computation",
+          "logprob": -12.439842224121094
+        },
+        {
+          "token": "训练",
+          "logprob": -12.62826919555664
+        },
+        {
+          "token": "training",
+          "logprob": -13.872730255126953
+        }
+      ]
+    },
+    {
+      "token": " and",
+      "logprob": -7.37932714400813e-05,
+      "top_logprobs": [
+        {
+          "token": " and",
+          "logprob": -7.37932714400813e-05
+        },
+        {
+          "token": ".",
+          "logprob": -9.715439796447754
+        },
+        {
+          "token": " that",
+          "logprob": -11.976595878601074
+        },
+        {
+          "token": " on",
+          "logprob": -12.557511329650879
+        },
+        {
+          "token": " state",
+          "logprob": -12.92839527130127
+        }
+      ]
+    },
+    {
+      "token": " state",
+      "logprob": -0.025906851515173912,
+      "top_logprobs": [
+        {
+          "token": " state",
+          "logprob": -0.025906851515173912
+        },
+        {
+          "token": " superior",
+          "logprob": -3.7632076740264893
+        },
+        {
+          "token": " capturing",
+          "logprob": -6.726326942443848
+        },
+        {
+          "token": " exceptional",
+          "logprob": -8.01573657989502
+        },
+        {
+          "token": " effective",
+          "logprob": -8.481732368469238
+        }
+      ]
+    },
+    {
+      "token": "-of",
+      "logprob": -3.254466719226912e-05,
+      "top_logprobs": [
+        {
+          "token": "-of",
+          "logprob": -3.254466719226912e-05
+        },
+        {
+          "token": "‑",
+          "logprob": -10.734411239624023
+        },
+        {
+          "token": " of",
+          "logprob": -12.526483535766602
+        },
+        {
+          "token": "-",
+          "logprob": -12.573198318481445
+        },
+        {
+          "token": "‐",
+          "logprob": -13.785177230834961
+        }
+      ]
+    },
+    {
+      "token": "-the",
+      "logprob": -1.5497220147153712e-06,
+      "top_logprobs": [
+        {
+          "token": "-the",
+          "logprob": -1.5497220147153712e-06
+        },
+        {
+          "token": "-art",
+          "logprob": -13.569263458251953
+        },
+        {
+          "token": "-",
+          "logprob": -15.735464096069336
+        },
+        {
+          "token": " the",
+          "logprob": -15.896276473999023
+        },
+        {
+          "token": "-c",
+          "logprob": -17.149269104003906
+        }
+      ]
+    },
+    {
+      "token": "-art",
+      "logprob": -2.861027041944908e-06,
+      "top_logprobs": [
+        {
+          "token": "-art",
+          "logprob": -2.861027041944908e-06
+        },
+        {
+          "token": "-",
+          "logprob": -13.293540000915527
+        },
+        {
+          "token": "art",
+          "logprob": -14.167792320251465
+        },
+        {
+          "token": " art",
+          "logprob": -14.678441047668457
+        },
+        {
+          "token": "-performance",
+          "logprob": -16.651290893554688
+        }
+      ]
+    },
+    {
+      "token": " performance",
+      "logprob": -5.602852525044e-06,
+      "top_logprobs": [
+        {
+          "token": " performance",
+          "logprob": -5.602852525044e-06
+        },
+        {
+          "token": " results",
+          "logprob": -12.540460586547852
+        },
+        {
+          "token": "性能",
+          "logprob": -14.165935516357422
+        },
+        {
+          "token": " natural",
+          "logprob": -14.276899337768555
+        },
+        {
+          "token": "performance",
+          "logprob": -14.646936416625977
+        }
+      ]
+    },
+    {
+      "token": " in",
+      "logprob": -0.02973177470266819,
+      "top_logprobs": [
+        {
+          "token": " in",
+          "logprob": -0.02973177470266819
+        },
+        {
+          "token": " across",
+          "logprob": -3.5349159240722656
+        },
+        {
+          "token": " on",
+          "logprob": -8.92793083190918
+        },
+        {
+          "token": ".",
+          "logprob": -14.933662414550781
+        },
+        {
+          "token": " for",
+          "logprob": -16.723743438720703
+        }
+      ]
+    },
+    {
+      "token": " natural",
+      "logprob": -0.29590892791748047,
+      "top_logprobs": [
+        {
+          "token": " natural",
+          "logprob": -0.29590892791748047
+        },
+        {
+          "token": " language",
+          "logprob": -1.8147058486938477
+        },
+        {
+          "token": " tasks",
+          "logprob": -2.3743181228637695
+        },
+        {
+          "token": " NLP",
+          "logprob": -8.7164888381958
+        },
+        {
+          "token": " Natural",
+          "logprob": -12.292153358459473
+        }
+      ]
+    },
+    {
+      "token": " language",
+      "logprob": -2.98023678624304e-06,
+      "top_logprobs": [
+        {
+          "token": " language",
+          "logprob": -2.98023678624304e-06
+        },
+        {
+          "token": "语言",
+          "logprob": -12.890700340270996
+        },
+        {
+          "token": " lang",
+          "logprob": -15.827147483825684
+        },
+        {
+          "token": " languages",
+          "logprob": -16.20166015625
+        },
+        {
+          "token": "-language",
+          "logprob": -16.438217163085938
+        }
+      ]
+    },
+    {
+      "token": " processing",
+      "logprob": -1.5497327694902197e-05,
+      "top_logprobs": [
+        {
+          "token": " processing",
+          "logprob": -1.5497327694902197e-05
+        },
+        {
+          "token": " understanding",
+          "logprob": -11.170127868652344
+        },
+        {
+          "token": "处理",
+          "logprob": -14.79037094116211
+        },
+        {
+          "token": "processing",
+          "logprob": -14.813068389892578
+        },
+        {
+          "token": " and",
+          "logprob": -14.938823699951172
+        }
+      ]
+    },
+    {
+      "token": " and",
+      "logprob": -0.002390617271885276,
+      "top_logprobs": [
+        {
+          "token": " and",
+          "logprob": -0.002390617271885276
+        },
+        {
+          "token": ",",
+          "logprob": -6.081116676330566
+        },
+        {
+          "token": " tasks",
+          "logprob": -9.693705558776855
+        },
+        {
+          "token": ".",
+          "logprob": -10.1176176071167
+        },
+        {
+          "token": "and",
+          "logprob": -15.643448829650879
+        }
+      ]
+    },
+    {
+      "token": " beyond",
+      "logprob": -0.05756855756044388,
+      "top_logprobs": [
+        {
+          "token": " beyond",
+          "logprob": -0.05756855756044388
+        },
+        {
+          "token": " other",
+          "logprob": -2.883723258972168
+        },
+        {
+          "token": " computer",
+          "logprob": -11.572400093078613
+        },
+        {
+          "token": " many",
+          "logprob": -12.853983879089355
+        },
+        {
+          "token": "beyond",
+          "logprob": -13.043126106262207
+        }
+      ]
+    },
+    {
+      "token": ".",
+      "logprob": -6.675942859146744e-05,
+      "top_logprobs": [
+        {
+          "token": ".",
+          "logprob": -6.675942859146744e-05
+        },
+        {
+          "token": "",
+          "logprob": -10.344715118408203
+        },
+        {
+          "token": ".\n\n",
+          "logprob": -10.48046875
+        },
+        {
+          "token": ".\n",
+          "logprob": -13.089444160461426
+        },
+        {
+          "token": "。",
+          "logprob": -13.526643753051758
+        }
+      ]
+    },
+    {
+      "token": "",
+      "logprob": -3.695494797284482e-06,
+      "top_logprobs": [
+        {
+          "token": "",
+          "logprob": -3.695494797284482e-06
+        },
+        {
+          "token": " \n\n",
+          "logprob": -13.565974235534668
+        },
+        {
+          "token": " ",
+          "logprob": -13.602853775024414
+        },
+        {
+          "token": "",
+          "logprob": -14.377294540405273
+        },
+        {
+          "token": " I",
+          "logprob": -15.06849479675293
+        }
+      ]
+    }
+  ]
+}
