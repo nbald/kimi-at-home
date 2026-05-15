@@ -9,7 +9,7 @@ module quant
 
   public :: fp16_to_real32_bits
   public :: q4_0_row_bytes, q4_0_dequant_block, q4_0_dequant_row
-  public :: q4_0_dot_f32
+  public :: q4_0_dot_f32, q4_0_matvec_f32
 
 contains
 
@@ -126,6 +126,50 @@ contains
       end do
     end do
   end function
+
+  subroutine q4_0_matvec_f32(blocks, x, n_cols, n_rows, y)
+    integer(int8), intent(in) :: blocks(:)
+    real(real32), intent(in) :: x(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+    real(real32) :: d, dot
+    integer(int32) :: b, scale_bits, lo, hi
+    integer :: row, ib, j, row_bytes, row_off, block_off, pos, nb
+
+    if (n_cols <= 0) error stop 'q4_0_matvec_f32: n_cols must be positive'
+    if (n_rows <= 0) error stop 'q4_0_matvec_f32: n_rows must be positive'
+    if (mod(n_cols, Q4_0_BLOCK_SIZE) /= 0) &
+      error stop 'q4_0_matvec_f32: n_cols must be a multiple of 32'
+    row_bytes = q4_0_row_bytes(n_cols)
+    if (int(size(blocks), 8) < int(row_bytes, 8) * int(n_rows, 8)) &
+      error stop 'q4_0_matvec_f32: not enough input bytes'
+    if (size(x) < n_cols) error stop 'q4_0_matvec_f32: input vector too short'
+    if (size(y) < n_rows) error stop 'q4_0_matvec_f32: output vector too short'
+
+    nb = n_cols / Q4_0_BLOCK_SIZE
+
+    do row = 0, n_rows - 1
+      row_off = row * row_bytes
+      dot = 0.0_real32
+
+      do ib = 0, nb - 1
+        block_off = row_off + ib * Q4_0_BLOCK_BYTES
+        scale_bits = ior(u8(blocks(block_off + 1)), shiftl(u8(blocks(block_off + 2)), 8))
+        d = fp16_to_real32_bits(scale_bits)
+
+        do j = 1, Q4_0_BLOCK_SIZE / 2
+          b = u8(blocks(block_off + 2 + j))
+          lo = iand(b, 15_int32) - 8_int32
+          hi = shiftr(b, 4) - 8_int32
+          pos = ib * Q4_0_BLOCK_SIZE + j
+          dot = dot + real(lo, real32) * d * x(pos)
+          dot = dot + real(hi, real32) * d * x(pos + Q4_0_BLOCK_SIZE / 2)
+        end do
+      end do
+
+      y(row + 1) = dot
+    end do
+  end subroutine
 
   subroutine require_valid_q4_0_args(blocks, n, y)
     integer(int8), intent(in) :: blocks(:)

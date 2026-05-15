@@ -31,9 +31,10 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 # --- Targets ---
 
-.PHONY: all clean test bench dirs
+.PHONY: all clean test bench bench-q4_0 dirs
 
-all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant
+all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 \
+     $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -57,6 +58,10 @@ $(BUILDDIR)/quant.o: $(SRCDIR)/quant.f90 | dirs
 $(BUILDDIR)/bench_shmem: $(BUILDDIR)/shmem.o $(TESTDIR)/bench_shmem.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
+$(BUILDDIR)/bench_q4_0: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                        $(BUILDDIR)/quant.o $(TESTDIR)/bench_q4_0.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
 $(BUILDDIR)/test_gguf: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(TESTDIR)/test_gguf.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
@@ -78,6 +83,10 @@ bench: $(BUILDDIR)/bench_shmem
 	@echo "=== SHMEM cross-node (h262-4 -> h262-3) ==="
 	$(OSHRUN) -np 2 --host 10.10.10.74:1,10.10.10.73:1 \
 	    --map-by :OVERSUBSCRIBE $(BUILDDIR)/bench_shmem
+
+bench-q4_0: $(BUILDDIR)/bench_q4_0
+	$(BUILDDIR)/bench_q4_0 $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
+	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
 
 clean:
 	rm -rf $(BUILDDIR)

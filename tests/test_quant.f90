@@ -32,9 +32,9 @@ contains
   end subroutine
 
   subroutine test_synthetic_q4_0()
-    integer(int8) :: block(Q4_0_BLOCK_BYTES)
+    integer(int8) :: block(Q4_0_BLOCK_BYTES), mat_blocks(2 * Q4_0_BLOCK_BYTES)
     real(real32) :: y(Q4_0_BLOCK_SIZE), row(Q4_0_BLOCK_SIZE)
-    real(real32) :: expected(Q4_0_BLOCK_SIZE), x(Q4_0_BLOCK_SIZE)
+    real(real32) :: expected(Q4_0_BLOCK_SIZE), x(Q4_0_BLOCK_SIZE), mv(2)
     real(real32) :: dot, expected_dot
     integer :: j
 
@@ -60,6 +60,12 @@ contains
     expected_dot = sum(expected * x)
     dot = q4_0_dot_f32(block, x, Q4_0_BLOCK_SIZE)
     call assert_close(dot, expected_dot, 1.0e-6_real32, 'synthetic dot')
+
+    mat_blocks(1:Q4_0_BLOCK_BYTES) = block
+    mat_blocks(Q4_0_BLOCK_BYTES + 1:2 * Q4_0_BLOCK_BYTES) = block
+    call q4_0_matvec_f32(mat_blocks, x, Q4_0_BLOCK_SIZE, 2, mv)
+    call assert_close(mv(1), expected_dot, 1.0e-6_real32, 'synthetic matvec row 1')
+    call assert_close(mv(2), expected_dot, 1.0e-6_real32, 'synthetic matvec row 2')
   end subroutine
 
   subroutine test_k2_q4_0_block(path)
