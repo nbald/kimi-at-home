@@ -31,10 +31,11 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 # --- Targets ---
 
-.PHONY: all clean test bench bench-q4_0 dirs
+.PHONY: all clean test bench bench-q4_0 bench-moe dirs
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
-     $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
+     $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
+     $(BUILDDIR)/bench_moe
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -89,6 +90,11 @@ $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(TESTDIR)/test_worker.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
+$(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
+                       $(BUILDDIR)/quant_avx2.o \
+                       $(TESTDIR)/bench_moe.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
+
 # === test / bench ===
 
 test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
@@ -111,6 +117,12 @@ bench-q4_0: $(BUILDDIR)/bench_q4_0
 bench-dot: $(BUILDDIR)/bench_dot
 	$(BUILDDIR)/bench_dot $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
 	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
+
+bench-moe: $(BUILDDIR)/bench_moe
+	$(OSHRUN) -np 9 \
+	  --host 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2 \
+	  --bind-to socket --map-by :OVERSUBSCRIBE \
+	  $(BUILDDIR)/bench_moe
 
 clean:
 	rm -rf $(BUILDDIR)
