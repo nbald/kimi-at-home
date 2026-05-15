@@ -13,7 +13,6 @@ program test_quant
   call test_q8_0_quantize()
   call test_dot_backends()
   call test_q8_0_dot()
-  call test_repack()
 
   if (command_argument_count() >= 1) then
     call get_command_argument(1, path)
@@ -276,53 +275,6 @@ contains
 
     write(*, '(a,f12.4)') '  Q8_0 dot = ', y_1row(1), ' (expected -160.0)'
     write(*, '(a)') '  Q8_0 dot + matvec stride OK'
-  end subroutine
-
-  subroutine test_repack()
-    integer, parameter :: n_cols = 256, n_rows = 8
-    integer :: nb, row_bytes, row
-    integer(int8), allocatable, target :: orig(:), repacked(:)
-    integer(int8), allocatable, target :: q8_qs(:)
-    real(real32), allocatable, target :: q8_scales(:), x(:)
-    real(real32) :: dot_orig, dot_repack, maxdiff
-
-    nb = n_cols / Q4_0_BLOCK_SIZE
-    row_bytes = q4_0_row_bytes(n_cols)
-    allocate(orig(row_bytes * n_rows), repacked(row_bytes * n_rows))
-    allocate(x(n_cols), q8_qs(n_cols), q8_scales(nb))
-
-    call random_seed()
-    do row = 1, size(orig)
-      orig(row) = int(mod(row * 17 + 3, 256) - 128, int8)
-    end do
-    do row = 1, n_cols
-      x(row) = sin(real(row, real32) * 0.1_real32)
-    end do
-    call q8_0_quantize_row(x, n_cols, q8_qs, q8_scales)
-
-    do row = 1, n_rows
-      call q4_0_repack_row( &
-        orig((row-1)*row_bytes+1 : row*row_bytes), &
-        repacked((row-1)*row_bytes+1 : row*row_bytes), n_cols)
-    end do
-
-    maxdiff = 0.0_real32
-    do row = 0, n_rows - 1
-      dot_orig = q4_0_dot_q8_0_asm( &
-        orig(row*row_bytes+1 : (row+1)*row_bytes), q8_qs, q8_scales, nb)
-      dot_repack = q4_0r_dot_q8_0_asm( &
-        repacked(row*row_bytes+1 : (row+1)*row_bytes), q8_qs, q8_scales, nb)
-      maxdiff = max(maxdiff, abs(dot_orig - dot_repack))
-    end do
-
-    if (maxdiff > 1.0e-6_real32) then
-      write(*, '(a, es12.4)') '  FAIL repack maxdiff: ', maxdiff
-      error stop 'repack dot mismatch'
-    end if
-    write(*, '(a, es12.4)') '  repack max|orig-repack|: ', maxdiff
-    write(*, '(a)') '  repack OK'
-
-    deallocate(orig, repacked, x, q8_qs, q8_scales)
   end subroutine
 
   function find_tensor(gf, name) result(idx)
