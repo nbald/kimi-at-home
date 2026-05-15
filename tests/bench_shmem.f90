@@ -1,5 +1,5 @@
 program bench_shmem
-  use shmem_f
+  use shmem
   use iso_c_binding
   implicit none
 
@@ -18,7 +18,7 @@ program bench_shmem
   integer(c_size_t) :: max_bytes
 
   integer(c_int64_t) :: t0, t1, rate
-  real(c_double) :: elapsed_us, min_us, max_us, sum_us, avg_us
+  real(c_double) :: min_us, max_us, sum_us, avg_us
   real(c_double) :: bw_mbs
   real(c_double) :: all_times(ITERS)
 

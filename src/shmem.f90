@@ -1,4 +1,4 @@
-module shmem_f
+module shmem
   use iso_c_binding
   implicit none
   private
@@ -275,4 +275,4 @@ module shmem_f
 
   end interface
 
-end module shmem_f
+end module shmem
