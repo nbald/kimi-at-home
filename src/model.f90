@@ -25,6 +25,11 @@ module model
     integer :: key_length = 0
     integer :: value_length = 0
     real(real32) :: rope_theta = 0.0
+    real(real32) :: routed_scaling_factor = 1.0
+    integer :: expert_gating_func = 0
+    integer :: expert_weights_norm = 0
+    integer :: n_expert_groups = 1
+    integer :: n_group_used = 1
   end type
 
   type, public :: tensor_entry_t
@@ -245,6 +250,11 @@ contains
     call get_u32(gf, pfx // 'attention.key_length', m%params%key_length)
     call get_u32(gf, pfx // 'attention.value_length', m%params%value_length)
     call get_f32(gf, pfx // 'rope.freq_base', m%params%rope_theta)
+    call get_f32(gf, pfx // 'expert_weights_scale', m%params%routed_scaling_factor)
+    call get_u32(gf, pfx // 'expert_gating_func', m%params%expert_gating_func)
+    call get_u32(gf, pfx // 'expert_weights_norm', m%params%expert_weights_norm)
+    call get_u32(gf, pfx // 'expert_group_count', m%params%n_expert_groups)
+    call get_u32(gf, pfx // 'expert_group_used_count', m%params%n_group_used)
 
     call infer_n_ff_exp(m)
   end subroutine

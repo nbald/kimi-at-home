@@ -35,7 +35,8 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
-     $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/bench_moe
+     $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
+     $(BUILDDIR)/bench_moe
 
 dirs:
 	@mkdir -p $(BUILDDIR) $(MODDIR)
@@ -55,6 +56,9 @@ $(BUILDDIR)/quant.o: $(SRCDIR)/quant.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/model.o: $(SRCDIR)/model.f90 $(BUILDDIR)/gguf.o | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o | dirs
@@ -102,6 +106,11 @@ $(BUILDDIR)/test_swiglu: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 $(BUILDDIR)/test_model: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
                         $(TESTDIR)/test_model.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/test_router: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/model.o $(BUILDDIR)/moe.o \
+                         $(TESTDIR)/test_router.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
