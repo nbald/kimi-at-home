@@ -37,7 +37,7 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 # CUDA (nvfortran + nvcc for PTX assembly)
 CUDAFLAGS := -cuda -gpu=cc70
-NVCC     ?= nvcc
+NVCC     ?= /home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/cuda/12.9/bin/nvcc
 NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
 
 # --- Targets ---

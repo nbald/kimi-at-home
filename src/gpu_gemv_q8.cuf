@@ -1,6 +1,6 @@
 module gpu_gemv_q8
   use cudafor
-  use iso_c_binding, only: c_float
+  use iso_c_binding, only: c_float, c_int
   implicit none
   private
 
@@ -11,7 +11,17 @@ module gpu_gemv_q8
   integer, parameter :: WS = 32
   integer, parameter :: NT = NWARPS * WS
 
+  integer, parameter :: QI  = QK / 4
+  integer, parameter :: VDR = 2
+  integer, parameter :: QI_VDR = QI / VDR
+  integer, parameter :: BPI = VDR * NWARPS * WS / QI
+
   interface
+    attributes(device) integer(c_int) function dp4a_s32(a, b, c) &
+        bind(C, name='dp4a_s32')
+      import :: c_int
+      integer(c_int), value :: a, b, c
+    end function
     attributes(device) real(c_float) function warp_reduce_sum_f32(x) &
         bind(C, name='warp_reduce_sum_f32')
       import :: c_float
@@ -22,43 +32,53 @@ module gpu_gemv_q8
       import :: c_float
       real(c_float), value :: x
     end function
+    attributes(device) real(c_float) function fp16_to_f32(bits16) &
+        bind(C, name='fp16_to_f32')
+      import :: c_float, c_int
+      integer(c_int), value :: bits16
+    end function
+    attributes(device) integer(c_int) function f32_to_fp16_bits(f) &
+        bind(C, name='f32_to_fp16_bits')
+      import :: c_float, c_int
+      real(c_float), value :: f
+    end function
   end interface
 
-  public :: q8_gemv, q8_gemv_bench
+  public :: q8_gemv, q8_gemv_bench, q8_gemv_kernel_bench
   public :: q8_1_quant_k, q8_0_q8_1_gemv_k
 
 contains
 
-  attributes(device) function fp16d(lo, hi) result(f)
-    integer(1), intent(in) :: lo, hi
-    real(4) :: f
-    integer(4) :: bits, e, mant
-    real(4) :: s
-    bits = ior(iand(int(lo, 4), 255), iand(int(hi, 4), 255) * 256)
-    s = 1.0
-    if (iand(bits, 32768) /= 0) s = -1.0
-    e = iand(bits / 1024, 31)
-    mant = iand(bits, 1023)
-    if (e == 0) then
-      f = s * real(mant, 4) * 5.9604644775390625e-8
-    else if (e == 31) then
-      f = 0.0
-    else
-      f = s * (1.0 + real(mant, 4) / 1024.0) * (2.0 ** (e - 15))
-    end if
+  attributes(device) function pack4(arr, off) result(v)
+    integer(1), intent(in) :: arr(*)
+    integer, value :: off
+    integer(4) :: v
+    v = iand(int(arr(off), 4), 255)
+    v = ior(v, ishft(iand(int(arr(off+1), 4), 255), 8))
+    v = ior(v, ishft(iand(int(arr(off+2), 4), 255), 16))
+    v = ior(v, ishft(iand(int(arr(off+3), 4), 255), 24))
   end function
 
-  ! Q8_1 quantize: F32 -> Q8_1 on GPU (1 warp = 1 block of 32 elements)
+  attributes(device) function scale16(arr, off) result(f)
+    integer(1), intent(in) :: arr(*)
+    integer, value :: off
+    real(4) :: f
+    integer(4) :: bits
+    bits = iand(int(arr(off), 4), 255)
+    bits = ior(bits, ishft(iand(int(arr(off+1), 4), 255), 8))
+    f = fp16_to_f32(bits)
+  end function
+
   attributes(global) subroutine q8_1_quant_k(x, q, nb)
     real(4),    intent(in)    :: x(*)
     integer(1), intent(inout) :: q(*)
     integer, value :: nb
 
-    integer :: ib, iqs, gid, q_off
+    real(4), shared :: sm(32)
+    integer :: ib, iqs, gid, q_off, k
     real(4) :: xi, amax, d, id, wsum
     integer(4) :: qi
     integer(1) :: qb
-    real(2) :: hd, hs
 
     ib = blockIdx%x - 1
     if (ib >= nb) return
@@ -66,8 +86,22 @@ contains
     gid = ib * QK + iqs + 1
 
     xi = x(gid)
-    amax = warp_reduce_max_f32(abs(xi))
-    wsum = warp_reduce_sum_f32(xi)
+    sm(iqs + 1) = xi
+    call syncthreads()
+
+    if (iqs == 0) then
+      amax = 0.0
+      wsum = 0.0
+      do k = 1, QK
+        wsum = wsum + sm(k)
+        if (abs(sm(k)) > amax) amax = abs(sm(k))
+      end do
+      sm(1) = amax
+      sm(2) = wsum
+    end if
+    call syncthreads()
+    amax = sm(1)
+    wsum = sm(2)
 
     if (amax > 0.0) then
       id = 127.0 / amax
@@ -83,71 +117,88 @@ contains
 
     if (iqs == 0) then
       block
-        integer(1) :: hb(2)
-        hd = real(d, 2)
-        hb = transfer(hd, hb)
-        q(q_off + 1) = hb(1)
-        q(q_off + 2) = hb(2)
-        hs = real(wsum, 2)
-        hb = transfer(hs, hb)
-        q(q_off + 3) = hb(1)
-        q(q_off + 4) = hb(2)
+        integer(4) :: dbits, sbits
+        integer(1) :: lo, hi
+        dbits = f32_to_fp16_bits(d)
+        lo = iand(dbits, 255)
+        hi = iand(ishft(dbits, -8), 255)
+        q(q_off + 1) = lo
+        q(q_off + 2) = hi
+        sbits = f32_to_fp16_bits(wsum)
+        lo = iand(sbits, 255)
+        hi = iand(ishft(sbits, -8), 255)
+        q(q_off + 3) = lo
+        q(q_off + 4) = hi
       end block
     end if
   end subroutine
 
-  ! Q8_0 x Q8_1 GEMV — scalar (no DP4A)
-  ! Each thread processes whole Q8_0 blocks, int8 x int8 accumulated
-  ! as int32 then scaled. Proven correct in standalone test.
+  ! Q8_0 x Q8_1 GEMV — ggml mmvq pattern with dp4a
+  ! Block: (32, 4) = 128 threads.  Grid: (n_rows).
+  ! 4 warps collaborate per row. Each thread processes VDR=2 int32
+  ! slices per block via dp4a. Multi-warp reduction via shared memory
+  ! + warp butterfly shuffle.
   attributes(global) subroutine q8_0_q8_1_gemv_k(w, q, y, nb, n_rows)
     integer(1), intent(in)    :: w(*)
     integer(1), intent(in)    :: q(*)
     real(4),    intent(inout) :: y(*)
     integer, value :: nb, n_rows
 
-    real(4), shared :: sh(NT)
-    integer :: row, tid, kbx, j, w_off, q_off, row_bytes
-    integer(4) :: sumi
+    real(4), shared :: sh(NWARPS - 1, WS)
+
+    integer :: row, tid, wid, lid, kbx, kqs
+    integer :: w_base, w_off, q_off, row_bytes
+    integer :: qs_w, qs_q
+    integer(4) :: v0, v1, u0, u1, sumi
     real(4) :: d_w, d_q, acc
+    integer :: j
 
     row = blockIdx%x
     if (row > n_rows) return
-    tid = (threadIdx%y - 1) * WS + threadIdx%x
+    wid = threadIdx%y - 1
+    lid = threadIdx%x - 1
+    tid = wid * WS + lid
+
+    kqs = VDR * mod(tid, QI_VDR)
     row_bytes = nb * BB0
+    w_base = (row - 1) * row_bytes
 
     acc = 0.0
-    do kbx = tid, nb, NT
-      w_off = (row - 1) * row_bytes + (kbx - 1) * BB0
-      q_off = (kbx - 1) * BB1
+    do kbx = tid / QI_VDR, nb - 1, BPI
+      w_off = w_base + kbx * BB0
+      q_off = kbx * BB1
 
-      d_w = fp16d(w(w_off + 1), w(w_off + 2))
-      d_q = fp16d(q(q_off + 1), q(q_off + 2))
+      d_w = scale16(w, w_off + 1)
+      d_q = scale16(q, q_off + 1)
 
-      sumi = 0
-      do j = 1, QK
-        sumi = sumi + int(w(w_off + 2 + j), 4) * int(q(q_off + 4 + j), 4)
-      end do
+      qs_w = w_off + 3 + kqs * 4
+      qs_q = q_off + 5 + kqs * 4
+
+      v0 = pack4(w, qs_w)
+      v1 = pack4(w, qs_w + 4)
+      u0 = pack4(q, qs_q)
+      u1 = pack4(q, qs_q + 4)
+
+      sumi = dp4a_s32(v0, u0, 0)
+      sumi = dp4a_s32(v1, u1, sumi)
+
       acc = acc + d_w * d_q * real(sumi, 4)
     end do
 
-    sh(tid) = acc
+    if (wid > 0) then
+      sh(wid, lid + 1) = acc
+    end if
     call syncthreads()
-    if (tid <= 64) sh(tid) = sh(tid) + sh(tid + 64)
-    call syncthreads()
-    if (tid <= 32) sh(tid) = sh(tid) + sh(tid + 32)
-    call syncthreads()
-    if (tid <= 16) sh(tid) = sh(tid) + sh(tid + 16)
-    call syncthreads()
-    if (tid <= 8)  sh(tid) = sh(tid) + sh(tid + 8)
-    call syncthreads()
-    if (tid <= 4)  sh(tid) = sh(tid) + sh(tid + 4)
-    call syncthreads()
-    if (tid <= 2)  sh(tid) = sh(tid) + sh(tid + 2)
-    call syncthreads()
-    if (tid == 1)  y(row) = sh(1) + sh(2)
+
+    if (wid > 0) return
+
+    do j = 1, NWARPS - 1
+      acc = acc + sh(j, lid + 1)
+    end do
+    acc = warp_reduce_sum_f32(acc)
+    if (lid == 0) y(row) = acc
   end subroutine
 
-  ! Host wrapper
   subroutine q8_gemv(d_w, d_x, d_y, n_cols, n_rows)
     integer(1), device, intent(in)    :: d_w(*)
     real(4),    device, intent(in)    :: d_x(*)
@@ -159,7 +210,6 @@ contains
     nb = n_cols / QK
     allocate(d_q(nb * BB1))
     call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
-    istat = cudaDeviceSynchronize()
     call q8_0_q8_1_gemv_k<<<n_rows, dim3(WS, NWARPS, 1)>>>(d_w, d_q, d_y, nb, n_rows)
     istat = cudaDeviceSynchronize()
     deallocate(d_q)
@@ -186,6 +236,36 @@ contains
     elapsed_ms = elapsed_ms / real(n_iters)
     istat = cudaEventDestroy(ev_start)
     istat = cudaEventDestroy(ev_stop)
+  end subroutine
+
+  subroutine q8_gemv_kernel_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
+    integer(1), device, intent(in)    :: d_w(*)
+    real(4),    device, intent(in)    :: d_x(*)
+    real(4),    device, intent(inout) :: d_y(*)
+    integer, intent(in) :: n_cols, n_rows, n_iters
+    real(4), intent(out) :: elapsed_ms
+    type(cudaEvent) :: ev_start, ev_stop
+    integer :: istat, it, nb
+    integer(1), device, allocatable :: d_q(:)
+
+    nb = n_cols / QK
+    allocate(d_q(nb * BB1))
+    call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
+    istat = cudaDeviceSynchronize()
+
+    istat = cudaEventCreate(ev_start)
+    istat = cudaEventCreate(ev_stop)
+    istat = cudaEventRecord(ev_start, 0)
+    do it = 1, n_iters
+      call q8_0_q8_1_gemv_k<<<n_rows, dim3(WS, NWARPS, 1)>>>(d_w, d_q, d_y, nb, n_rows)
+    end do
+    istat = cudaEventRecord(ev_stop, 0)
+    istat = cudaEventSynchronize(ev_stop)
+    istat = cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop)
+    elapsed_ms = elapsed_ms / real(n_iters)
+    istat = cudaEventDestroy(ev_start)
+    istat = cudaEventDestroy(ev_stop)
+    deallocate(d_q)
   end subroutine
 
 end module gpu_gemv_q8

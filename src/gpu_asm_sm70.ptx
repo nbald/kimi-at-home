@@ -24,6 +24,37 @@
     ret;
 }
 
+// f32_to_fp16_bits(f) -> convert float to FP16, return bits as int32
+.visible .func (.param .b32 retval) f32_to_fp16_bits(
+    .param .b32 f_in
+) {
+    .reg .b32 %r;
+    .reg .f32 %f;
+    .reg .b16 %h;
+    ld.param.b32 %r, [f_in];
+    mov.b32 %f, %r;
+    cvt.rn.f16.f32 %h, %f;
+    cvt.u32.u16 %r, %h;
+    st.param.b32 [retval], %r;
+    ret;
+}
+
+// fp16_to_f32(bits16) -> convert FP16 bits (low 16 of int32) to float
+// Single cvt.f32.f16 instruction, replaces ~10-op software decode
+.visible .func (.param .b32 retval) fp16_to_f32(
+    .param .b32 bits16
+) {
+    .reg .b32 %r;
+    .reg .b16 %h;
+    .reg .f32 %f;
+    ld.param.b32 %r, [bits16];
+    cvt.u16.u32 %h, %r;
+    cvt.f32.f16 %f, %h;
+    mov.b32 %r, %f;
+    st.param.b32 [retval], %r;
+    ret;
+}
+
 // warp_reduce_sum_f32(x) -> sum of x across 32 lanes
 // Uses .b32 params to match nvfortran bind(C) ABI
 .visible .func (.param .b32 retval) warp_reduce_sum_f32(

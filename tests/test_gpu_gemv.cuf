@@ -2,7 +2,8 @@ program test_gpu_gemv
   use cudafor
   use iso_fortran_env, only: int8, int32, int64, real32
   use iso_c_binding, only: c_ptr, c_f_pointer, c_associated
-  use gpu_kernels
+  use gpu_kernels, only: q8_0_matvec_gpu, q8_0_gemv_bench, q8_0_gemv_kernel_bench
+  use gpu_gemv_q8, only: q8_1_quant_k
   use quant, only: q8_0_matvec_f32, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES, &
                    fp16_to_real32_bits
   implicit none
@@ -72,9 +73,56 @@ contains
     end block
 
     call q8_0_gemv_bench(d_w, d_x, d_y, N_COLS, N_ROWS, 100, elapsed_ms)
-    write(*, '(a,f8.3,a)') '  synthetic bench: ', elapsed_ms, ' ms/iter'
-    write(*, '(a,f8.2,a)') '  bandwidth: ', &
+    write(*, '(a,f8.3,a)') '  synthetic total (quant+gemv): ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  total bandwidth: ', &
       real(total_bytes + int(N_COLS,int64)*4 + int(N_ROWS,int64)*4) / (elapsed_ms * 1.0e6), ' GB/s'
+    call q8_0_gemv_kernel_bench(d_w, d_x, d_y, N_COLS, N_ROWS, 200, elapsed_ms)
+    write(*, '(a,f8.3,a)') '  synthetic GEMV-only: ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  GEMV bandwidth: ', &
+      real(total_bytes) / (elapsed_ms * 1.0e6), ' GB/s'
+
+    block
+      real(4) :: t_single, t_loop
+      type(cudaEvent) :: e1, e2
+      integer(1), device, allocatable :: d_qtmp(:)
+      integer :: nb_tmp, kk
+      nb_tmp = N_COLS / 32
+
+      allocate(d_qtmp(nb_tmp * 36))
+      call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
+      istat = cudaDeviceSynchronize()
+
+      istat = cudaEventCreate(e1); istat = cudaEventCreate(e2)
+      istat = cudaEventRecord(e1, 0)
+      call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
+      istat = cudaEventRecord(e2, 0)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventElapsedTime(t_single, e1, e2)
+
+      istat = cudaEventRecord(e1, 0)
+      do kk = 1, 1000
+        call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
+      end do
+      istat = cudaEventRecord(e2, 0)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventElapsedTime(t_loop, e1, e2)
+
+      write(*, '(a,f8.3,a,f8.4,a)') &
+        '  Q8_1 quant: single=', t_single, ' ms, loop avg=', t_loop/1000.0, ' ms'
+
+      istat = cudaEventRecord(e1, 0)
+      do kk = 1, 1000
+        call q8_0_q8_1_gemv_k<<<1, dim3(32,4,1)>>>(d_w, d_qtmp, d_y, nb_tmp, 1)
+      end do
+      istat = cudaEventRecord(e2, 0)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventElapsedTime(t_loop, e1, e2)
+      write(*, '(a,f8.4,a)') '  GEMV 1-row avg=', t_loop/1000.0, ' ms (launch overhead ref)'
+
+      istat = cudaEventDestroy(e1); istat = cudaEventDestroy(e2)
+      deallocate(d_qtmp)
+    end block
+
     write(*, '(a)') '  synthetic PASS'
 
     deallocate(h_w, h_x, h_y_cpu, h_y_gpu, d_w, d_x, d_y)
@@ -178,9 +226,13 @@ contains
     end block
 
     call q8_0_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, 200, elapsed_ms)
-    write(*, '(a,f8.3,a)') '  real bench: ', elapsed_ms, ' ms/iter'
-    write(*, '(a,f8.2,a)') '  bandwidth: ', &
+    write(*, '(a,f8.3,a)') '  real total (quant+gemv): ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  total bandwidth: ', &
       real(total_bytes + int(n_cols,int64)*4 + int(n_rows,int64)*4) / (elapsed_ms * 1.0e6), ' GB/s'
+    call q8_0_gemv_kernel_bench(d_w, d_x, d_y, n_cols, n_rows, 500, elapsed_ms)
+    write(*, '(a,f8.3,a)') '  real GEMV-only: ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  GEMV bandwidth: ', &
+      real(total_bytes) / (elapsed_ms * 1.0e6), ' GB/s'
     write(*, '(a)') '  GGUF PASS'
 
     deallocate(h_x, h_y_cpu, h_y_gpu, d_w, d_x, d_y)
