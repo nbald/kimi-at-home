@@ -281,6 +281,18 @@ See README.bios.md.
 - Shared expert weights are Q8_0 (gate_shexp, up_shexp, down_shexp).
   Routed expert weights are Q4_0 (gate_exps, up_exps, down_exps).
 
+## Process: always micro-bench before committing optimizations
+
+The Q4_0 repack was committed (874b1c3) then reverted (9e26bfe)
+because it was coded and committed before benchmarking. A 30-minute
+bench_dot run on real weights would have shown zero benefit before
+writing 190 lines of ASM + Fortran.
+
+Rule: for any performance optimization, run the micro-benchmark on
+real data FIRST. Only write the code if the measurement confirms the
+hypothesis. The fork/join merge followed this correctly (measured on
+cluster immediately after implementation). The repack did not.
+
 ## Q4_0 weight repack: tested and rejected
 
 Tested three repack approaches on real K2.6 expert weights (bench_dot,
