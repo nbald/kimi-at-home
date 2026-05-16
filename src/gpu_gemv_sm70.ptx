@@ -166,31 +166,33 @@ L_warp0:
 }
 
 // ============================================================
-// Small-K batched Q8_0 x Q8_1 GEMV for MLA wk_b absorption.
-// 1 thread = 1 row, no warp reduce. Activation in shared memory.
-// Grid: (ceil(n_rows/32), n_heads). Block: (32).
+// Batched Q8_0 x Q8_1 GEMV -- ggml mmvq small_k pattern.
+// Block: (32, 4) = 128 threads. Grid: (ceil(n_rows/4), n_heads).
+// 4 warps collaborate per block, 4 rows per block (rows_per_cuda_block=4).
+// Same algorithm as q8_gemv_k with multi-row extension.
 // ============================================================
 .visible .entry q8_gemv_batched_k(
-    .param .b64 p_w,       // Q8_0 weights (all heads contiguous)
-    .param .b64 p_q,       // Q8_1 activation (strided per head)
-    .param .b64 p_y,       // F32 output (contiguous per head)
-    .param .b32 p_nb,      // Q8_0 blocks per row (e.g. 4 for 128 cols)
-    .param .b32 p_nrows,   // rows per head (e.g. 512)
-    .param .b32 p_sw,      // stride between heads in weight (bytes)
-    .param .b32 p_sq,      // stride between heads in Q8_1 (bytes)
-    .param .b32 p_sy       // stride between heads in output (floats)
+    .param .b64 p_w,
+    .param .b64 p_q,
+    .param .b64 p_y,
+    .param .b32 p_nb,
+    .param .b32 p_nrows,
+    .param .b32 p_sw,
+    .param .b32 p_sq,
+    .param .b32 p_sy
 ) {
-    // Shared: Q8_1 activation for this head (max 16 blocks * 36 = 576 bytes)
-    .shared .align 4 .b8 shQ[576];
+    // Shared: 3 warps x 4 rows x 32 lanes = 384 floats
+    .shared .align 4 .f32 shB[384];
 
     .reg .b64 %aw, %aq, %ay, %tw, %tq, %t64;
     .reg .b32 %nb, %nrows, %sw, %sq, %sy;
-    .reg .b32 %row, %head, %ltid, %wb, %tmp;
-    .reg .b32 %ib, %wo, %off;
+    .reg .b32 %row0, %head, %gt, %wid, %lid;
+    .reg .b32 %kqs, %kqb, %kbx, %rb, %wb0, %wo, %qo, %off, %tmp;
     .reg .b16 %hw, %hq, %lo, %hi;
-    .reg .f32 %dw, %dq, %acc, %fsi;
-    .reg .b32 %v0, %v1, %u0, %u1, %si, %sa;
-    .reg .pred %p;
+    .reg .f32 %dw, %dq, %fsi, %shv, %f1;
+    .reg .f32 %a0, %a1, %a2, %a3;
+    .reg .b32 %v0, %v1, %u0, %u1, %si, %r, %sa;
+    .reg .pred %p, %p0, %p1, %p2, %p3;
 
     ld.param.b64 %aw, [p_w];
     ld.param.b64 %aq, [p_q];
@@ -201,171 +203,228 @@ L_warp0:
     ld.param.b32 %sq, [p_sq];
     ld.param.b32 %sy, [p_sy];
 
+    // row0 = blockIdx.x * 4
+    mov.u32 %row0, %ctaid.x;
+    shl.b32 %row0, %row0, 2;
     mov.u32 %head, %ctaid.y;
-    mov.u32 %ltid, %tid.x;
+    mov.u32 %wid, %tid.y;
+    mov.u32 %lid, %tid.x;
+    shl.b32 %gt, %wid, 5;
+    add.u32 %gt, %gt, %lid;
 
-    // row = blockIdx.x * 32 + ltid
-    mov.u32 %row, %ctaid.x;
-    shl.b32 %row, %row, 5;
-    add.u32 %row, %row, %ltid;
+    and.b32 %kqs, %gt, 3;
+    shl.b32 %kqs, %kqs, 1;
+    shl.b32 %kqb, %kqs, 2;
 
-    // Load Q8_1 activation for this head into shared memory (cooperative)
-    // Each thread loads a portion: tid-th 4 bytes of the Q8_1 data
+    // rb = nb * 34 (row bytes)
+    mul.lo.u32 %rb, %nb, 34;
+    // wb0 = head * sw + row0 * rb
+    mul.lo.u32 %wb0, %head, %sw;
+    mul.lo.u32 %tmp, %rb, %row0;
+    add.u32 %wb0, %wb0, %tmp;
+
+    // Q8_1 base for this head
     mul.lo.u32 %tmp, %head, %sq;
-    cvt.u64.u32 %tq, %tmp;
-    add.u64 %tq, %aq, %tq;
-    // Total Q8_1 bytes = nb * 36. For nb=4: 144 bytes. tid 0..31 load 4 bytes each = 128 bytes.
-    // Need ceil(nb*36/4) = ceil(144/4) = 36 loads. 32 threads handle 32, remaining 4 via extra pass.
-    mul.lo.u32 %tmp, %nb, 36;
-    shr.u32 %tmp, %tmp, 2;    // n_words = nb*36/4
-    .reg .b32 %nw, %wi, %val;
-    mov.u32 %nw, %tmp;
-    mov.u32 %wi, %ltid;
-LB_load_q:
-    setp.ge.u32 %p, %wi, %nw;
-    @%p bra LB_load_done;
-    shl.b32 %tmp, %wi, 2;
     cvt.u64.u32 %t64, %tmp;
-    add.u64 %t64, %tq, %t64;
-    ld.global.b32 %val, [%t64];
-    mov.u32 %sa, shQ;
-    add.u32 %sa, %sa, %tmp;
-    st.shared.b32 [%sa], %val;
-    add.u32 %wi, %wi, 32;
-    bra LB_load_q;
-LB_load_done:
-    bar.sync 0;
+    add.u64 %aq, %aq, %t64;
 
-    // Early exit if row >= nrows
-    setp.ge.u32 %p, %row, %nrows;
-    @%p exit;
+    // row validity predicates
+    add.u32 %tmp, %row0, 0; setp.lt.u32 %p0, %tmp, %nrows;
+    add.u32 %tmp, %row0, 1; setp.lt.u32 %p1, %tmp, %nrows;
+    add.u32 %tmp, %row0, 2; setp.lt.u32 %p2, %tmp, %nrows;
+    add.u32 %tmp, %row0, 3; setp.lt.u32 %p3, %tmp, %nrows;
 
-    // w_base = head * stride_w + row * nb * 34
-    mul.lo.u32 %wb, %head, %sw;
-    mul.lo.u32 %tmp, %nb, 34;
-    mul.lo.u32 %tmp, %tmp, %row;
-    add.u32 %wb, %wb, %tmp;
+    shr.u32 %kbx, %gt, 2;
+    mov.f32 %a0, 0f00000000;
+    mov.f32 %a1, 0f00000000;
+    mov.f32 %a2, 0f00000000;
+    mov.f32 %a3, 0f00000000;
 
-    // Sequential dot product: 1 thread processes all nb blocks for its row
-    mov.f32 %acc, 0f00000000;
-    mov.u32 %ib, 0;
-LB_dot:
-    setp.ge.u32 %p, %ib, %nb;
-    @%p bra LB_store;
+LB_loop:
+    setp.ge.u32 %p, %kbx, %nb;
+    @%p bra LB_reduce;
 
-    // Q8_0 weight block
-    mul.lo.u32 %wo, %ib, 34;
-    add.u32 %wo, %wo, %wb;
+    // Q8_1 activation block (same for all rows)
+    mul.lo.u32 %qo, %kbx, 36;
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+
+    // Row 0
+    mul.lo.u32 %wo, %kbx, 34;
+    add.u32 %wo, %wo, %wb0;
     cvt.u64.u32 %tw, %wo;
     add.u64 %tw, %aw, %tw;
     ld.global.u16 %hw, [%tw];
     cvt.f32.f16 %dw, %hw;
-
-    // Q8_1 activation block from shared memory
-    mul.lo.u32 %off, %ib, 36;
-    mov.u32 %sa, shQ;
-    add.u32 %sa, %sa, %off;
-    ld.shared.u16 %hq, [%sa];
-    cvt.f32.f16 %dq, %hq;
-
-    // Load Q8_0 qs (8 int8 * 4 = 32 values via 8 dp4a)
     add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
     cvt.u64.u32 %tw, %off;
     add.u64 %tw, %aw, %tw;
-
-    mov.u32 %sa, shQ;
-    mul.lo.u32 %off, %ib, 36;
-    add.u32 %off, %off, 4;
-    add.u32 %sa, %sa, %off;
-
+    ld.global.u16 %lo, [%tw]; ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4]; ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v1, %v1, %tmp;
     mov.b32 %si, 0;
-
-    // 4 dp4a iterations = 32 int8 pairs
-    ld.global.u16 %lo, [%tw];
-    ld.global.u16 %hi, [%tw+2];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa];
     dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+4];
-    ld.global.u16 %hi, [%tw+6];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+4];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+8];
-    ld.global.u16 %hi, [%tw+10];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+8];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+12];
-    ld.global.u16 %hi, [%tw+14];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+12];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+16];
-    ld.global.u16 %hi, [%tw+18];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+16];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+20];
-    ld.global.u16 %hi, [%tw+22];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+20];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+24];
-    ld.global.u16 %hi, [%tw+26];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+24];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
-    ld.global.u16 %lo, [%tw+28];
-    ld.global.u16 %hi, [%tw+30];
-    cvt.u32.u16 %v0, %lo;
-    cvt.u32.u16 %tmp, %hi;
-    shl.b32 %tmp, %tmp, 16;
-    or.b32 %v0, %v0, %tmp;
-    ld.shared.b32 %u0, [%sa+28];
-    dp4a.s32.s32 %si, %v0, %u0, %si;
-
+    dp4a.s32.s32 %si, %v1, %u1, %si;
     cvt.rn.f32.s32 %fsi, %si;
     mul.f32 %fsi, %fsi, %dw;
-    fma.rn.f32 %acc, %fsi, %dq, %acc;
+    fma.rn.f32 %a0, %fsi, %dq, %a0;
 
-    add.u32 %ib, %ib, 1;
-    bra LB_dot;
+    // Row 1
+    add.u32 %wo, %wo, %rb;
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %lo, [%tw]; ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4]; ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v1, %v1, %tmp;
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a1, %fsi, %dq, %a1;
 
-LB_store:
+    // Row 2
+    add.u32 %wo, %wo, %rb;
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %lo, [%tw]; ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4]; ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v1, %v1, %tmp;
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a2, %fsi, %dq, %a2;
+
+    // Row 3
+    add.u32 %wo, %wo, %rb;
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %lo, [%tw]; ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4]; ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo; cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16; or.b32 %v1, %v1, %tmp;
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a3, %fsi, %dq, %a3;
+
+    add.u32 %kbx, %kbx, 32;
+    bra LB_loop;
+
+LB_reduce:
+    // Warps 1-3 write 4 accumulators to shared: sh[(w-1)*128 + row_off*32 + lid]
+    setp.eq.u32 %p, %wid, 0;
+    @%p bra LB_warp0;
+    add.u32 %tmp, %wid, -1;
+    shl.b32 %tmp, %tmp, 7;     // (w-1) * 128
+    add.u32 %tmp, %tmp, %lid;
+    shl.b32 %sa, %tmp, 2;
+    mov.u32 %tmp, shB;
+    add.u32 %sa, %tmp, %sa;
+    st.shared.f32 [%sa],      %a0;
+    st.shared.f32 [%sa+128],  %a1;
+    st.shared.f32 [%sa+256],  %a2;
+    st.shared.f32 [%sa+384],  %a3;
+    bar.sync 0;
+    exit;
+
+LB_warp0:
+    bar.sync 0;
+    // Sum warps 1-3 partials for each row
+    shl.b32 %tmp, %lid, 2;
+    mov.u32 %sa, shB;
+    add.u32 %sa, %sa, %tmp;
+
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+    add.u32 %sa, %sa, 512;
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+    add.u32 %sa, %sa, 512;
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+
+    // Butterfly reduce for all 4 rows
+    shfl.sync.bfly.b32 %f1, %a0, 16, 31, 0xFFFFFFFF; add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 16, 31, 0xFFFFFFFF; add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 16, 31, 0xFFFFFFFF; add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 16, 31, 0xFFFFFFFF; add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 8, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 8, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 8, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 8, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 4, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 4, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 4, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 4, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 2, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 2, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 2, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 2, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 1, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 1, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 1, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 1, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+
+    // Lane 0 writes 4 outputs
+    setp.ne.u32 %p, %lid, 0;
+    @%p exit;
     mul.lo.u32 %tmp, %head, %sy;
-    add.u32 %tmp, %tmp, %row;
+    add.u32 %tmp, %tmp, %row0;
     cvt.u64.u32 %t64, %tmp;
     shl.b64 %t64, %t64, 2;
     add.u64 %t64, %ay, %t64;
-    st.global.f32 [%t64], %acc;
+    @%p0 st.global.f32 [%t64],    %a0;
+    @%p1 st.global.f32 [%t64+4],  %a1;
+    @%p2 st.global.f32 [%t64+8],  %a2;
+    @%p3 st.global.f32 [%t64+12], %a3;
     exit;
 }

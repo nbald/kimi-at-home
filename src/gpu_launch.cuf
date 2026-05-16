@@ -166,7 +166,7 @@ contains
 
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_gemv_batched_k, &
-         n_rows, n_heads, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
+         (n_rows + 3) / 4, n_heads, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
   end subroutine
 
   subroutine gpu_launch_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
