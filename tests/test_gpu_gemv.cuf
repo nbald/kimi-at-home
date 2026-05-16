@@ -126,6 +126,26 @@ contains
     write(*, '(a)') '  synthetic PASS'
 
     deallocate(h_w, h_x, h_y_cpu, h_y_gpu, d_w, d_x, d_y)
+
+    block
+      integer, parameter :: BIG_COLS = 7168, BIG_ROWS = 8192
+      integer, parameter :: BIG_NB = BIG_COLS / Q8_0_BLOCK_SIZE
+      integer(int64) :: big_bytes
+      integer(1), device, allocatable :: d_bw(:)
+      real(4), device, allocatable :: d_bx(:), d_by(:)
+      real(4) :: big_ms
+
+      big_bytes = int(BIG_ROWS, int64) * int(BIG_NB * Q8_0_BLOCK_BYTES, int64)
+      allocate(d_bw(big_bytes), d_bx(BIG_COLS), d_by(BIG_ROWS))
+      d_bx = 0.01
+
+      call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 200, big_ms)
+      write(*, '(a,i0,a,i0,a,f8.3,a)') &
+        '  big [', BIG_COLS, ',', BIG_ROWS, '] GEMV-only: ', big_ms, ' ms'
+      write(*, '(a,f8.2,a)') '  big GEMV bandwidth: ', &
+        real(big_bytes) / (big_ms * 1.0e6), ' GB/s'
+      deallocate(d_bw, d_bx, d_by)
+    end block
   end subroutine
 
   subroutine test_gguf_weights()

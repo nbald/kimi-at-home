@@ -49,6 +49,13 @@ module gpu_gemv_q8
       integer(c_int), value :: w_off, q_off, kqs
       integer(1), intent(in) :: q(*)
     end function
+    attributes(device) real(c_float) function q8_accum_loop( &
+        w, q, w_base, kqs, nb, start, stride) &
+        bind(C, name='q8_accum_loop')
+      import :: c_float, c_int
+      integer(1), intent(in) :: w(*), q(*)
+      integer(c_int), value :: w_base, kqs, nb, start, stride
+    end function
   end interface
 
   public :: q8_gemv, q8_gemv_bench, q8_gemv_kernel_bench

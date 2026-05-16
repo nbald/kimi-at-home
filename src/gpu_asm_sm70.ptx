@@ -55,6 +55,95 @@
     ret;
 }
 
+// q8_accum_loop(w, q, w_base, kqs, nb, start, stride) -> float
+// Complete inner accumulation loop for Q8_0 x Q8_1 GEMV.
+// Single call replaces the entire kbx loop - zero per-iteration call overhead.
+.visible .func (.param .b32 retval) q8_accum_loop(
+    .param .b64 w_ptr,
+    .param .b64 q_ptr,
+    .param .b32 p_wb,
+    .param .b32 p_kqs,
+    .param .b32 p_nb,
+    .param .b32 p_start,
+    .param .b32 p_stride
+) {
+    .reg .b64 %aw, %aq, %t64;
+    .reg .b32 %wb, %kqs, %nb, %kbx, %stride;
+    .reg .b32 %wo, %qo, %off, %tmp, %kqb;
+    .reg .b16 %hw, %hq, %lo, %hi;
+    .reg .f32 %dw, %dq, %acc, %fsi;
+    .reg .b32 %v0, %v1, %u0, %u1, %si;
+    .reg .pred %p;
+
+    ld.param.b64 %aw, [w_ptr];
+    ld.param.b64 %aq, [q_ptr];
+    ld.param.b32 %wb, [p_wb];
+    ld.param.b32 %kqs, [p_kqs];
+    ld.param.b32 %nb, [p_nb];
+    ld.param.b32 %kbx, [p_start];
+    ld.param.b32 %stride, [p_stride];
+
+    mov.f32 %acc, 0f00000000;
+    shl.b32 %kqb, %kqs, 2;
+
+L_loop:
+    setp.ge.u32 %p, %kbx, %nb;
+    @%p bra L_done;
+
+    mul.lo.u32 %wo, %kbx, 34;
+    add.u32 %wo, %wo, %wb;
+    mul.lo.u32 %qo, %kbx, 36;
+
+    cvt.u64.u32 %t64, %wo;
+    add.u64 %t64, %aw, %t64;
+    ld.global.u16 %hw, [%t64];
+    cvt.f32.f16 %dw, %hw;
+
+    cvt.u64.u32 %t64, %qo;
+    add.u64 %t64, %aq, %t64;
+    ld.global.u16 %hq, [%t64];
+    cvt.f32.f16 %dq, %hq;
+
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %t64, %off;
+    add.u64 %t64, %aw, %t64;
+    ld.global.u16 %lo, [%t64];
+    ld.global.u16 %hi, [%t64+2];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%t64+4];
+    ld.global.u16 %hi, [%t64+6];
+    cvt.u32.u16 %v1, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v1, %v1, %tmp;
+
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %t64, %off;
+    add.u64 %t64, %aq, %t64;
+    ld.global.b32 %u0, [%t64];
+    ld.global.b32 %u1, [%t64+4];
+
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %acc, %fsi, %dq, %acc;
+
+    add.u32 %kbx, %kbx, %stride;
+    bra L_loop;
+L_done:
+    mov.b32 %tmp, %acc;
+    st.param.b32 [retval], %tmp;
+    ret;
+}
+
 // q8_vecdot(w, w_off, q, q_off, kqs) -> float
 // Complete Q8_0 x Q8_1 vecdot for VDR=2: loads scales, packs bytes
 // via ld.global.b32, does 2x dp4a, returns d_w * d_q * sumi.
