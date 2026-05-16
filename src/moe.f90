@@ -4,6 +4,7 @@ module moe
   private
 
   public :: moe_router
+  public :: moe_router_select
   public :: moe_partition_routes
   public :: rmsnorm
 
@@ -41,6 +42,34 @@ contains
     wsum = 0.0_real32
     do k = 1, n_expert_used
       selected_weights(k) = scores(selected_ids(k))
+      wsum = wsum + selected_weights(k)
+    end do
+
+    if (wsum > 1.0e-20_real32) then
+      do k = 1, n_expert_used
+        selected_weights(k) = selected_weights(k) / wsum * scaling_factor
+      end do
+    end if
+  end subroutine
+
+  subroutine moe_router_select(scores_biased, scores_raw, n_expert, &
+                               n_expert_used, scaling_factor, &
+                               selected_ids, selected_weights)
+    real(real32), intent(in) :: scores_biased(:)
+    real(real32), intent(in) :: scores_raw(:)
+    integer, intent(in) :: n_expert, n_expert_used
+    real(real32), intent(in) :: scaling_factor
+    integer, intent(out) :: selected_ids(:)
+    real(real32), intent(out) :: selected_weights(:)
+
+    real(real32) :: wsum
+    integer :: k
+
+    call topk(scores_biased, n_expert, n_expert_used, selected_ids)
+
+    wsum = 0.0_real32
+    do k = 1, n_expert_used
+      selected_weights(k) = scores_raw(selected_ids(k))
       wsum = wsum + selected_weights(k)
     end do
 

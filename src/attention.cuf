@@ -76,7 +76,7 @@ module attention
   public :: kv_cache_alloc, kv_cache_free
   public :: rms_norm_gpu, rms_norm_k, rope_neox_k
   public :: attn_q_proj, attn_forward
-  public :: extract_q_pe_k
+  public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k
   public :: vec_add_k, vec_iadd_k
 
 contains
@@ -178,6 +178,48 @@ contains
     integer :: i
     i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
     if (i <= n) a(i) = a(i) + b(i)
+  end subroutine
+
+  ! F32 GEMV for router: y[j] = sum_i(w[i + j*n_in] * x[i]), j = blockIdx.x
+  ! One block (256 threads) per output row. Grid = (n_out, 1, 1).
+  attributes(global) subroutine f32_gemv_k(w, x, y, n_in)
+    real(4), intent(in)  :: w(*), x(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n_in
+    real(4), shared :: smem(256)
+    integer :: row, tid, i, half
+    real(4) :: acc
+
+    row = blockIdx%x
+    tid = threadIdx%x
+    acc = 0.0
+    do i = tid, n_in, 256
+      acc = acc + w((row - 1) * n_in + i) * x(i)
+    end do
+    smem(tid) = acc
+    call syncthreads()
+    half = 128
+    do while (half >= 1)
+      if (tid <= half) smem(tid) = smem(tid) + smem(tid + half)
+      call syncthreads()
+      half = half / 2
+    end do
+    if (tid == 1) y(row) = smem(1)
+  end subroutine
+
+  ! Sigmoid + bias for router: scores[i] = sigmoid(x[i]), biased[i] = scores[i] + bias[i]
+  attributes(global) subroutine sigmoid_bias_k(x, bias, scores, biased, n)
+    real(4), intent(in)  :: x(*), bias(*)
+    real(4), intent(out) :: scores(*), biased(*)
+    integer, value :: n
+    integer :: i
+    real(4) :: s
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n) then
+      s = 1.0 / (1.0 + exp(-x(i)))
+      scores(i) = s
+      biased(i) = s + bias(i)
+    end if
   end subroutine
 
   ! Extract Q_pe from q_full: q_pe[h*qk_rope+i] = q[h*head_k + qk_nope + i]

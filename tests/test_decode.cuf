@@ -11,8 +11,9 @@ program test_decode
   use iso_fortran_env, only: int8, int32, int64, real32
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
   use infer, only: engine_t, engine_load, engine_free, embed_token, engine_lm_head
-  use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k
-  use moe, only: moe_router, moe_partition_routes, rmsnorm
+  use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k, &
+       f32_gemv_k, sigmoid_bias_k
+  use moe, only: moe_router, moe_router_select, moe_partition_routes, rmsnorm
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use gpu_gemv_q8, only: q8_1_quant_k, QK
@@ -221,6 +222,15 @@ contains
     real(real32), allocatable, target :: local_ffn_norm(:)
     real(real32), allocatable, target :: local_gate_inp(:)
     real(real32), allocatable, target :: local_exp_probs(:)
+    ! GPU copies for router path (eliminate D2H sync bottleneck)
+    real(4), device, allocatable :: d_ffn_norm(:)
+    real(4), device, allocatable :: d_gate_inp(:)
+    real(4), device, allocatable :: d_exp_probs(:)
+    real(4), device, allocatable :: d_router_logits(:)
+    real(4), device, allocatable :: d_router_scores(:)
+    real(4), device, allocatable :: d_router_biased(:)
+    real(4), device, allocatable :: d_norm_buf(:)
+    real(4), allocatable :: h_scores(:), h_biased(:)
 
     integer(int64) :: shexp_gu_bytes, shexp_d_bytes
     integer(int64) :: dense_gu_bytes, dense_d_bytes
@@ -344,6 +354,22 @@ contains
          real(N_EMBD*N_LAYERS*4 + N_EMBD*N_EXPERT*N_MOE_LAYERS*4 + &
               N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'
 
+    ! Upload router + FFN norm to GPU (eliminate D2H sync for router)
+    allocate(d_ffn_norm(N_EMBD * N_LAYERS))
+    allocate(d_gate_inp(N_EMBD * N_EXPERT * N_MOE_LAYERS))
+    allocate(d_exp_probs(N_EXPERT * N_MOE_LAYERS))
+    allocate(d_router_logits(N_EXPERT))
+    allocate(d_router_scores(N_EXPERT))
+    allocate(d_router_biased(N_EXPERT))
+    allocate(d_norm_buf(N_EMBD))
+    allocate(h_scores(N_EXPERT), h_biased(N_EXPERT))
+    d_ffn_norm = local_ffn_norm
+    d_gate_inp = local_gate_inp
+    d_exp_probs = local_exp_probs
+    write(*,'(a,f5.2,a)') '  router+norm uploaded to GPU: ', &
+         real(N_EMBD*N_LAYERS*4 + N_EMBD*N_EXPERT*N_MOE_LAYERS*4 + &
+              N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'
+
     ! --- Allocate host + device buffers ---
     allocate(d_hidden(N_EMBD), d_logits(n_vocab), d_moe_buf(N_EMBD))
     allocate(h_hidden(N_EMBD), h_norm(N_EMBD), h_merged(N_EMBD))
@@ -407,35 +433,45 @@ contains
 
     ! --- Layers 1-60: attention + MoE ---
     do il = 1, N_MOE_LAYERS
-      ! Attention on GPU (ping-pong) with KV cache
+      ! Attention on GPU (ping-pong) with KV cache — no sync needed
       if (cur_buf == 1) then
         call attn_forward(eng%layers(il + 1), eng%d_ping, eng%d_pong, it - 1, &
              eng%scratch, eng%stream, kv_caches(il + 1))
-        istat = cudaStreamSynchronize(eng%stream)
         cur_buf = 2
       else
         call attn_forward(eng%layers(il + 1), eng%d_pong, eng%d_ping, it - 1, &
              eng%scratch, eng%stream, kv_caches(il + 1))
-        istat = cudaStreamSynchronize(eng%stream)
         cur_buf = 1
       end if
 
-      ! D2H: copy post-attention residual to host
+      ! GPU RMSNorm + router (all on same stream, no sync until D2H)
       if (cur_buf == 1) then
-        h_hidden(1:N_EMBD) = eng%d_ping(1:N_EMBD)
+        call rms_norm_k<<<1, 256, 0, eng%stream>>>(eng%d_ping, &
+             d_ffn_norm(il*N_EMBD+1), d_norm_buf, N_EMBD)
       else
-        h_hidden(1:N_EMBD) = eng%d_pong(1:N_EMBD)
+        call rms_norm_k<<<1, 256, 0, eng%stream>>>(eng%d_pong, &
+             d_ffn_norm(il*N_EMBD+1), d_norm_buf, N_EMBD)
       end if
 
-      ! RMSNorm (CPU, pre-FFN) — local RAM, no NFS page fault
-      norm_w => local_ffn_norm(il*N_EMBD+1 : (il+1)*N_EMBD)
-      call rmsnorm(h_hidden, norm_w, N_EMBD, RMS_EPS, h_norm)
+      ! GPU router GEMV: gate_inp[7168, 384] x d_norm_buf -> d_router_logits[384]
+      call f32_gemv_k<<<N_EXPERT, 256, 0, eng%stream>>>( &
+           d_gate_inp((il-1)*N_EMBD*N_EXPERT+1), d_norm_buf, &
+           d_router_logits, N_EMBD)
 
-      ! Route — local RAM
-      gi => local_gate_inp((il-1)*N_EMBD*N_EXPERT+1 : il*N_EMBD*N_EXPERT)
-      ep => local_exp_probs((il-1)*N_EXPERT+1 : il*N_EXPERT)
-      call moe_router(h_norm, gi, ep, N_EMBD, N_EXPERT, N_USED, &
-           SCALING, sel_ids, sel_wts)
+      ! GPU sigmoid: scores (raw) + biased (for selection)
+      call sigmoid_bias_k<<<(N_EXPERT+255)/256, 256, 0, eng%stream>>>( &
+           d_router_logits, d_exp_probs((il-1)*N_EXPERT+1), &
+           d_router_scores, d_router_biased, N_EXPERT)
+
+      ! D2H: sync and copy scores + biased (3 KB) + h_norm (28 KB)
+      istat = cudaStreamSynchronize(eng%stream)
+      h_scores(1:N_EXPERT) = d_router_scores(1:N_EXPERT)
+      h_biased(1:N_EXPERT) = d_router_biased(1:N_EXPERT)
+      h_norm(1:N_EMBD) = d_norm_buf(1:N_EMBD)
+
+      ! CPU top-8 on biased scores, weights from raw scores
+      call moe_router_select(h_biased, h_scores, N_EXPERT, N_USED, SCALING, &
+           sel_ids, sel_wts)
       call moe_partition_routes(sel_ids, sel_wts, N_USED, N_EXPERT, &
            n_workers, w_nsel, w_lids, w_wts)
 
@@ -567,6 +603,9 @@ contains
     deallocate(sel_ids, sel_wts, w_nsel, w_lids, w_wts)
     deallocate(local_shexp_gate, local_shexp_up, local_shexp_down)
     deallocate(local_ffn_norm, local_gate_inp, local_exp_probs)
+    deallocate(d_ffn_norm, d_gate_inp, d_exp_probs)
+    deallocate(d_router_logits, d_router_scores, d_router_biased, d_norm_buf)
+    deallocate(h_scores, h_biased)
     deallocate(local_dense_g, local_dense_u, local_dense_d)
     call engine_free(eng)
   end subroutine run_engine
