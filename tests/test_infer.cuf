@@ -34,9 +34,17 @@ program test_infer
   allocate(d_hidden(n_embd), d_logits(n_vocab))
   allocate(h_logits(n_vocab))
 
-  ! --- Test: token 1 ("Hello" is typically in early vocab) ---
-  write(*,'(a)') '=== Attention-only decode, token_id=1 ==='
+  ! --- CUDA graph warmup (ggml pattern: 1 warmup + 1 capture) ---
+  write(*,'(a)') '=== Warmup + graph capture ==='
+  call embed_token(mdl, 1, d_hidden, n_embd)
+  call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+  write(*,'(a)') '  warmup done'
+  call embed_token(mdl, 1, d_hidden, n_embd)
+  call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+  write(*,'(a)') '  capture done'
 
+  ! --- Timed run: graph replay ---
+  write(*,'(a)') '=== Graph replay decode, token_id=1 ==='
   call embed_token(mdl, 1, d_hidden, n_embd)
 
   istat = cudaEventCreate(ev0)
