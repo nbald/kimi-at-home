@@ -49,6 +49,7 @@ module attention
     real(4), device, allocatable :: wo_out(:)
     integer(1), device, allocatable :: q8_embd(:)
     integer(1), device, allocatable :: q8_qlr(:)
+    integer(1), device, allocatable :: q8_out(:)
     logical :: ready = .false.
   end type
 
@@ -156,6 +157,7 @@ contains
     allocate(sc%wo_out(n_embd))
     allocate(sc%q8_embd((n_embd / QK) * BB1))
     allocate(sc%q8_qlr((q_lora_rank / QK) * BB1))
+    allocate(sc%q8_out((out_dim / QK) * BB1))
     sc%ready = .true.
   end subroutine
 
@@ -172,6 +174,7 @@ contains
     if (allocated(sc%wo_out))   deallocate(sc%wo_out)
     if (allocated(sc%q8_embd))  deallocate(sc%q8_embd)
     if (allocated(sc%q8_qlr))   deallocate(sc%q8_qlr)
+    if (allocated(sc%q8_out))   deallocate(sc%q8_out)
     sc%ready = .false.
   end subroutine
 
@@ -354,16 +357,13 @@ contains
            layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim)
     end block
 
-    ! --- 8. Output projection: wo GEMV ---
+    ! --- 8. Output projection: wo via PTX cubin (800 GB/s, no RDC overhead) ---
     block
+      use gpu_launch, only: gpu_launch_gemv
       integer :: nb_out
-      integer(1), device, allocatable :: q8_vout(:)
       nb_out = layer%out_dim / QK
-      allocate(q8_vout(nb_out * BB1))
-      call q8_1_quant_k<<<nb_out, 32>>>(sc%v_out, q8_vout, nb_out)
-      call q8_0_q8_1_gemv_k<<<layer%n_embd, dim3(WS, NWARPS, 1)>>>( &
-           layer%d_wo, q8_vout, sc%wo_out, nb_out, layer%n_embd)
-      deallocate(q8_vout)
+      call q8_1_quant_k<<<nb_out, 32>>>(sc%v_out, sc%q8_out, nb_out)
+      call gpu_launch_gemv(layer%d_wo, sc%q8_out, sc%wo_out, nb_out, layer%n_embd)
     end block
 
     ! --- 9. Residual + single sync at end ---

@@ -4,7 +4,8 @@ module infer
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use attention
-  use gpu_gemv_q8, only: q8_gemv
+  use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
+                          QK, BB1, NWARPS, WS
   implicit none
   private
 
@@ -46,6 +47,11 @@ contains
     if (istat /= 0) then
       write(*,'(a,i0)') 'FAIL: cublasCreate rc=', istat; return
     end if
+
+    block
+      use gpu_launch, only: gpu_launch_init
+      call gpu_launch_init('build/q8_gemv.cubin')
+    end block
 
     allocate(eng%layers(eng%n_layers))
 
@@ -154,7 +160,7 @@ contains
     integer, intent(in) :: n_embd, n_vocab
     real(4), device, intent(inout) :: d_hidden(n_embd)
     real(4), device, intent(out)   :: d_logits(n_vocab)
-    integer :: il
+    integer :: il, nb, istat
 
     do il = 1, eng%n_layers
       call attn_forward(eng%layers(il), d_hidden, eng%d_buf, 0, &
@@ -162,8 +168,16 @@ contains
       d_hidden = eng%d_buf
     end do
 
-    call rms_norm_gpu(d_hidden, eng%d_output_norm, eng%d_buf, n_embd)
-    call q8_gemv(eng%d_lm_head, eng%d_buf, d_logits, n_embd, n_vocab)
+    ! Final norm + lm_head via PTX cubin (800 GB/s, no RDC overhead)
+    block
+      use gpu_launch, only: gpu_launch_gemv
+      call rms_norm_k<<<1, 256>>>(d_hidden, eng%d_output_norm, eng%d_buf, n_embd)
+      nb = n_embd / QK
+      call q8_1_quant_k<<<nb, 32>>>(eng%d_buf, eng%scratch%q8_embd, nb)
+      istat = cudaDeviceSynchronize()
+      call gpu_launch_gemv(eng%d_lm_head, eng%scratch%q8_embd, d_logits, nb, n_vocab)
+      istat = cudaDeviceSynchronize()
+    end block
   end subroutine
 
 end module infer
