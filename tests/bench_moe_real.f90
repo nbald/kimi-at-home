@@ -62,8 +62,10 @@ program bench_moe_real
 
 
   ! Working buffers
-  real(real32), allocatable :: hidden(:), x_norm(:), merged(:)
+  real(real32), allocatable :: hidden(:), x_norm(:), merged(:), ref_merged(:)
   real(real32), allocatable :: local_out(:), partial(:), shared_out(:)
+  real(real32) :: maxdiff_ref
+  logical :: checked_ref
   integer, allocatable :: sel_ids(:), w_nsel(:), w_lids(:,:)
   real(real32), allocatable :: sel_wts(:), w_wts(:,:)
   integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
@@ -193,8 +195,9 @@ program bench_moe_real
     write(*, '(a)') '  shared expert weights copied to local RAM'
   end if
 
-  allocate(hidden(N_EMBD), x_norm(N_EMBD), merged(N_EMBD))
+  allocate(hidden(N_EMBD), x_norm(N_EMBD), merged(N_EMBD), ref_merged(N_EMBD))
   allocate(local_out(N_EMBD), partial(N_EMBD), shared_out(N_EMBD))
+  checked_ref = .false.
   allocate(sel_ids(N_USED), sel_wts(N_USED))
   allocate(w_nsel(n_workers), w_lids(N_USED, n_workers), w_wts(N_USED, n_workers))
 
@@ -295,6 +298,38 @@ program bench_moe_real
 
       call system_clock(t1)
 
+      ! Correctness check: local reference vs distributed (once)
+      if (.not. checked_ref .and. iter > WARMUP) then
+        checked_ref = .true.
+        ref_merged = 0.0_real32
+        do k = 1, N_USED
+          call get_expert_slice(gate_base, sel_ids(k) - 1, &
+                                gate_exp_bytes, g_slice)
+          call get_expert_slice(up_base, sel_ids(k) - 1, &
+                                up_exp_bytes, u_slice)
+          call get_expert_slice(down_base, sel_ids(k) - 1, &
+                                down_exp_bytes, d_slice)
+          call worker_swiglu_expert(g_slice, u_slice, d_slice, &
+                                     x_norm, N_EMBD, N_FF, local_out, &
+                                     WORKER_BACKEND_ASM)
+          do gid = 1, N_EMBD
+            ref_merged(gid) = ref_merged(gid) + sel_wts(k) * local_out(gid)
+          end do
+        end do
+        call worker_swiglu_q8_0(shexp_gate, shexp_up, shexp_down, &
+                                 x_norm, N_EMBD, N_FF, local_out)
+        do gid = 1, N_EMBD
+          ref_merged(gid) = ref_merged(gid) + local_out(gid)
+        end do
+        maxdiff_ref = maxval(abs(merged - ref_merged))
+        write(*, '(a,es12.4)') '  validation: max|dist - local| = ', maxdiff_ref
+        if (maxdiff_ref > 1.0e-4_real32) then
+          write(*, '(a)') '  FAIL: distributed output does not match local reference'
+          call shmem_finalize(); error stop
+        end if
+        write(*, '(a)') '  PASS: distributed matches local reference'
+      end if
+
       if (iter > WARMUP) then
         iter_ms = real(t1 - t0, real64) / real(trate, real64) * 1.0d3
         sum_ms = sum_ms + iter_ms
@@ -364,7 +399,7 @@ program bench_moe_real
   call model_unload(mdl)
   if (allocated(shexp_gate)) deallocate(shexp_gate, shexp_up, shexp_down)
   if (allocated(local_gate)) deallocate(local_gate, local_up, local_down)
-  deallocate(hidden, x_norm, merged, local_out, partial, shared_out)
+  deallocate(hidden, x_norm, merged, ref_merged, local_out, partial, shared_out)
   deallocate(sel_ids, sel_wts, w_nsel, w_lids, w_wts)
   call shmem_free(flag_cp)
   call shmem_free(act_cp)
