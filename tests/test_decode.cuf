@@ -18,6 +18,7 @@ program test_decode
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use gpu_gemv_q8, only: q8_1_quant_k, QK
+  use fmmap, only: mmap_t, mmap_open_populate, mmap_open_rw, mmap_close
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
@@ -27,11 +28,19 @@ program test_decode
   real(real32), parameter :: SCALING = 2.827_real32, RMS_EPS = 1.0e-5_real32
   integer, parameter :: MAX_WORKERS = 16
   integer, parameter :: SHMEM_CMP_GE = 5
+  integer, parameter :: CACHE_HEADER_SIZE = 64
+  integer, parameter :: CACHE_MAGIC = int(Z'454D494B')  ! "KIME" little-endian
+  integer, parameter :: CACHE_VERSION = 1
 
   integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
   character(len=512) :: gguf_path
   integer :: token_id
+  ! Expert placement config (CLI-overridable, defaults = our cluster)
+  integer :: cfg_experts_local = 63
+  integer :: cfg_experts_cross = 18
+  integer :: cfg_cross_per_node = 6
+  integer :: cfg_ovl_start = 33
 
   ! SHMEM symmetric heap
   type(c_ptr) :: flag_cp, act_cp, nsel_cp, ids_cp, wts_cp, layer_cp
@@ -57,18 +66,35 @@ program test_decode
   end if
 
   if (command_argument_count() < 1) then
-    if (me == 0) write(*,'(a)') 'Usage: test_decode <shard-1.gguf> [token_id]'
+    if (me == 0) write(*,'(a)') &
+      'Usage: test_decode <shard-1.gguf> [--experts-local N] [--experts-cross N] ' // &
+      '[--cross-per-node N] [--ovl-start N] [token_id]'
     call shmem_finalize(); stop
   end if
   call get_command_argument(1, gguf_path)
   token_id = 1
-  if (command_argument_count() >= 2) then
-    block
-      character(len=32) :: arg
-      call get_command_argument(2, arg)
-      read(arg, *) token_id
-    end block
-  end if
+  block
+    character(len=64) :: arg
+    integer :: i, k
+    i = 2
+    do while (i <= command_argument_count())
+      call get_command_argument(i, arg)
+      if (arg == '--experts-local') then
+        call get_command_argument(i + 1, arg); read(arg, *) cfg_experts_local; i = i + 2
+      else if (arg == '--experts-cross') then
+        call get_command_argument(i + 1, arg); read(arg, *) cfg_experts_cross; i = i + 2
+      else if (arg == '--cross-per-node') then
+        call get_command_argument(i + 1, arg); read(arg, *) cfg_cross_per_node; i = i + 2
+      else if (arg == '--ovl-start') then
+        call get_command_argument(i + 1, arg); read(arg, *) cfg_ovl_start; i = i + 2
+      else
+        read(arg, *, iostat=k) token_id; i = i + 1
+      end if
+    end do
+  end block
+  if (me == 0) write(*,'(a,i0,a,i0,a,i0,a,i0)') &
+    '  expert config: local=', cfg_experts_local, ' cross=', cfg_experts_cross, &
+    ' cross/node=', cfg_cross_per_node, ' ovl_start=', cfg_ovl_start
 
   ! --- SHMEM symmetric heap (collective) ---
   act_n = int(N_EMBD, c_size_t)
@@ -139,6 +165,22 @@ contains
     addr = transfer(base, addr) + int(offset_bytes, c_intptr_t)
     p = transfer(addr, p)
   end function
+
+  ! Config hash for cache validation (FNV-1a on integer params)
+  function expert_config_hash(n_workers, w_id, first_exp, n_local, n_cross, &
+       cross_per_node, ovl_start) result(h)
+    integer, intent(in) :: n_workers, w_id, first_exp, n_local, n_cross
+    integer, intent(in) :: cross_per_node, ovl_start
+    integer(int64) :: h
+    integer :: vals(7), i
+    vals = [n_workers, w_id, first_exp, n_local, n_cross, cross_per_node, ovl_start]
+    h = int(Z'CBF29CE484222325', int64)  ! FNV offset basis
+    do i = 1, 7
+      h = ieor(h, int(vals(i), int64))
+      h = h * int(Z'100000001B3', int64)  ! FNV prime
+    end do
+  end function
+
 
   subroutine get_expert_slice(base_ptr, local_id, expert_bytes, slice)
     use iso_c_binding, only: c_ptr, c_intptr_t, c_f_pointer
@@ -682,7 +724,7 @@ contains
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
     integer(int8), pointer :: local_gate(:), local_up(:), local_down(:)
     type(c_ptr) :: local_gate_cp, local_up_cp, local_down_cp
-    type(c_ptr) :: my_rflag_cp
+    type(c_ptr) :: my_rflag_cp, cache_pp
     integer(c_int), contiguous, pointer :: my_rflag(:)
     character(len=80) :: tname
     type(c_ptr) :: mmap_ptr
@@ -696,23 +738,18 @@ contains
     my_rflag_cp = c_ptr_add(rflag_cp, int(w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
-    ! Expert ownership: 83/worker = 63 local + 20 cross-node.
-    ! Local: node k experts [k*96..], worker 2k has [0..62], worker 2k+1 has [33..95].
-    ! Cross: 5 popular experts from each of 3 foreign nodes = 15 (+ 5 pad = 20 cross).
-    ! Total: 63 + 20 = 83 per worker. See moe.f90 get_expert_candidates.
+    ! Expert ownership: configurable via CLI (defaults: 63 local + 18 cross).
     block
-      integer, parameter :: EPN = 96, LOCAL_PER_W = 63, OVL_START = 33
-      integer, parameter :: CROSS_PER_NODE = 6
+      integer, parameter :: EPN = 96
       integer :: node_id, socket_id
       node_id = (w_id - 1) / 2        ! 0-based node
       socket_id = mod(w_id - 1, 2)    ! 0 or 1
       if (socket_id == 0) then
         my_first_expert = node_id * EPN
       else
-        my_first_expert = node_id * EPN + OVL_START
+        my_first_expert = node_id * EPN + cfg_ovl_start
       end if
-      my_n_local = LOCAL_PER_W
-      ! Note: cross-node experts loaded separately after local experts
+      my_n_local = cfg_experts_local
     end block
 
     ! Per-expert byte sizes
@@ -739,37 +776,68 @@ contains
 
     ! Load experts: try /dev/shm cache first, fall back to NFS copy
     block
-      use fmmap, only: mmap_t, mmap_open_populate, mmap_open_rw, mmap_close
       type(mmap_t) :: shm_cache
       character(len=128) :: shm_path
       integer(c_size_t) :: total_bytes
       integer(int8), pointer :: shm_ptr(:)
+      integer(int32), pointer :: hdr_i32(:)
+      integer(int64), pointer :: hdr_i64(:)
       logical :: cache_hit
       integer(c_intptr_t) :: base_addr
+      integer(int64) :: my_hash, file_hash, payload_size
+      
 
-      total_bytes = int(total_gate + total_up + total_down, c_size_t)
+      total_bytes = int(total_gate + total_up + total_down + CACHE_HEADER_SIZE, c_size_t)
+      my_hash = expert_config_hash(n_workers, w_id, my_first_expert, &
+           my_n_local, cfg_experts_cross, cfg_cross_per_node, cfg_ovl_start)
       write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', mod(w_id - 1, 2), &
            '/kimi-w', w_id - 1, '-experts.bin'
 
       shm_cache = mmap_open_populate(trim(shm_path))
-      cache_hit = (int(shm_cache%len, int64) == total_gate + total_up + total_down)
+      cache_hit = .false.
+      if (int(shm_cache%len, int64) == int(total_bytes, int64)) then
+        ! Check header magic + hash
+        call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
+        call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
+        file_hash = hdr_i64(2)  ! bytes 8-15
+        if (hdr_i32(1) == CACHE_MAGIC .and. file_hash == my_hash) then
+          cache_hit = .true.
+        end if
+      end if
 
       call system_clock(count_rate=trate_w)
       call system_clock(t_copy_0)
 
+      payload_size = total_gate + total_up + total_down
+
       if (cache_hit) then
-        ! Cache hit: mmap directly (MAP_POPULATE pre-faults pages)
-        call c_f_pointer(shm_cache%ptr, shm_ptr, [int(total_bytes, int64)])
+        ! Cache hit: payload starts after 64-byte header
+        base_addr = transfer(shm_cache%ptr, base_addr) + CACHE_HEADER_SIZE
+        cache_pp = transfer(base_addr, cache_pp)
+        call c_f_pointer(cache_pp, shm_ptr, [payload_size])
         if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
       else
-        ! Cache miss: close failed attempt, copy from NFS, write to /dev/shm
+        ! Cache miss: close failed attempt, create new file with header
         if (shm_cache%len > 0) call mmap_close(shm_cache)
         shm_cache = mmap_open_rw(trim(shm_path), total_bytes)
         if (shm_cache%len == 0) then
           write(*,'(a,i0,a)') 'PE ', me, ': failed to create shm cache'
           call shmem_finalize(); error stop
         end if
-        call c_f_pointer(shm_cache%ptr, shm_ptr, [int(total_bytes, int64)])
+        ! Write header
+        call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
+        call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
+        hdr_i32(1) = CACHE_MAGIC
+        hdr_i32(2) = CACHE_VERSION
+        hdr_i64(2) = my_hash  ! bytes 8-15
+        hdr_i32(5) = my_n_local
+        hdr_i32(6) = cfg_experts_cross
+        hdr_i32(7) = my_first_expert
+        hdr_i32(8) = N_MOE_LAYERS
+        ! Payload pointer after header
+        base_addr = transfer(shm_cache%ptr, base_addr) + CACHE_HEADER_SIZE
+        cache_pp = transfer(base_addr, cache_pp)
+        call c_f_pointer(cache_pp, shm_ptr, [payload_size])
         if (me == 1) write(*,'(a,a)') '  /dev/shm cache MISS, copying: ', trim(shm_path)
 
         do il = 1, N_MOE_LAYERS
