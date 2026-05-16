@@ -192,6 +192,19 @@ $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/q8_gemv.cubin \
                         $(TESTDIR)/test_infer.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_decode: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
+                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                         $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
+                         $(BUILDDIR)/infer.o \
+                         $(BUILDDIR)/q8_gemv.cubin \
+                         $(TESTDIR)/test_decode.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \
+	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) -lcudadevrt -lcuda
+
 # === test / bench ===
 
 test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
@@ -214,6 +227,13 @@ bench-q4_0: $(BUILDDIR)/bench_q4_0
 bench-dot: $(BUILDDIR)/bench_dot
 	$(BUILDDIR)/bench_dot $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
 	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
+
+decode: $(BUILDDIR)/test_decode
+	$(OSHRUN) -np 9 \
+	  --host 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2 \
+	  --bind-to socket --map-by :OVERSUBSCRIBE \
+	  $(BUILDDIR)/test_decode \
+	  /home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
 
 bench-moe: $(BUILDDIR)/bench_moe
 	$(OSHRUN) -np 9 \

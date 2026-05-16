@@ -29,7 +29,7 @@ module infer
   end type
 
   public :: engine_load, engine_free
-  public :: embed_token, engine_decode_attn
+  public :: embed_token, engine_decode_attn, engine_lm_head
 
 contains
 
@@ -227,6 +227,24 @@ contains
     call q8_1_quant_k<<<nb, 32, 0, eng%stream>>>(eng%scratch%normed, eng%scratch%q8_embd, nb)
     istat = cudaStreamSynchronize(eng%stream)
     call gpu_launch_gemv(eng%d_lm_head, eng%scratch%q8_embd, d_logits, nb, n_vocab)
+    istat = cudaDeviceSynchronize()
+  end subroutine
+
+  subroutine engine_lm_head(eng, d_hidden, d_logits)
+    use gpu_launch, only: gpu_launch_gemv
+    type(engine_t), intent(inout) :: eng
+    real(4), device, intent(in)  :: d_hidden(*)
+    real(4), device, intent(out) :: d_logits(*)
+    integer :: nb, istat
+
+    nb = eng%n_embd / QK
+    call rms_norm_k<<<1, 256, 0, eng%stream>>>(d_hidden, eng%d_output_norm, &
+         eng%scratch%normed, eng%n_embd)
+    call q8_1_quant_k<<<nb, 32, 0, eng%stream>>>(eng%scratch%normed, &
+         eng%scratch%q8_embd, nb)
+    istat = cudaStreamSynchronize(eng%stream)
+    call gpu_launch_gemv(eng%d_lm_head, eng%scratch%q8_embd, d_logits, &
+         nb, eng%n_vocab)
     istat = cudaDeviceSynchronize()
   end subroutine
 

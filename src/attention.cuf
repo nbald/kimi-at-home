@@ -53,8 +53,9 @@ module attention
 
   public :: attn_load_layer, attn_free_layer
   public :: attn_scratch_alloc, attn_scratch_free
-  public :: rms_norm_gpu, rope_neox_k
+  public :: rms_norm_gpu, rms_norm_k, rope_neox_k
   public :: attn_q_proj, attn_forward
+  public :: vec_add_k, vec_iadd_k
 
 contains
 
@@ -134,6 +135,16 @@ contains
     integer :: i
     i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
     if (i <= n) y(i) = a(i) + b(i)
+  end subroutine
+
+  ! --- In-place vector add kernel ---
+  attributes(global) subroutine vec_iadd_k(a, b, n)
+    real(4), intent(inout) :: a(*)
+    real(4), intent(in)    :: b(*)
+    integer, value :: n
+    integer :: i
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n) a(i) = a(i) + b(i)
   end subroutine
 
   ! --- Scratch allocation (ds4 pattern: allocate once per engine) ---
