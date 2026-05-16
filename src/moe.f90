@@ -122,6 +122,10 @@ contains
     end do
   end subroutine
 
+  ! Load-balanced dispatch: 83 experts/worker with intra-node overlap.
+  ! Node k owns experts [k*96..(k+1)*96-1]. Worker 2k has locals 0-82,
+  ! worker 2k+1 has locals 13-95. Overlap: locals 13-82 on both workers.
+  ! Greedy: assign each expert to the least-loaded candidate worker.
   subroutine moe_partition_routes(selected_ids, selected_weights, n_used, &
                                    n_expert, n_workers, &
                                    worker_nsel, worker_local_ids, worker_wts)
@@ -132,28 +136,45 @@ contains
     integer, intent(out) :: worker_local_ids(:,:)
     real(real32), intent(out) :: worker_wts(:,:)
 
-    integer :: k, eid, w, base, rem, local_id, ns, adjusted
+    integer, parameter :: EXPERTS_PER_NODE = 96, EXPERTS_PER_WORKER = 83
+    integer, parameter :: OVERLAP_START = 13  ! local offset where overlap begins
+    integer :: k, eid, node, local, w0, w1, w, lid, ns
 
-    base = n_expert / n_workers
-    rem = mod(n_expert, n_workers)
     worker_nsel = 0
     worker_local_ids = 0
     worker_wts = 0.0_real32
 
     do k = 1, n_used
-      eid = selected_ids(k) - 1
-      if (eid < rem * (base + 1)) then
-        w = eid / (base + 1) + 1
-        local_id = mod(eid, base + 1)
+      eid = selected_ids(k) - 1  ! 0-based expert id
+      node = eid / EXPERTS_PER_NODE
+      local = mod(eid, EXPERTS_PER_NODE)
+      w0 = node * 2 + 1   ! worker on socket 0 (1-based)
+      w1 = node * 2 + 2   ! worker on socket 1 (1-based)
+
+      ! Determine candidate workers and local IDs
+      if (local < OVERLAP_START) then
+        ! Exclusive to worker 0: locals 0-12
+        w = w0
+        lid = local
+      else if (local >= EXPERTS_PER_WORKER) then
+        ! Exclusive to worker 1: locals 83-95
+        w = w1
+        lid = local - OVERLAP_START
       else
-        adjusted = eid - rem * (base + 1)
-        w = rem + adjusted / base + 1
-        local_id = mod(adjusted, base)
+        ! Overlap zone (locals 13-82): pick least-loaded worker
+        if (worker_nsel(w0) <= worker_nsel(w1)) then
+          w = w0
+          lid = local
+        else
+          w = w1
+          lid = local - OVERLAP_START
+        end if
       end if
+
       if (w > n_workers) w = n_workers
       ns = worker_nsel(w) + 1
       worker_nsel(w) = ns
-      worker_local_ids(ns, w) = local_id
+      worker_local_ids(ns, w) = lid
       worker_wts(ns, w) = selected_weights(k)
     end do
   end subroutine
