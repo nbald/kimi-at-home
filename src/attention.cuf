@@ -1,6 +1,5 @@
 module attention
   use cudafor
-  use cublas
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
@@ -21,8 +20,6 @@ module attention
     real(4), device, allocatable :: d_attn_norm(:)
     real(4), device, allocatable :: d_q_a_norm(:)
     real(4), device, allocatable :: d_kv_a_norm(:)
-    ! wk_b dequantized to F32 for cuBLAS batched GEMM (ggml pattern)
-    real(4), device, allocatable :: d_wk_b_f32(:)
     integer :: n_embd       = 0
     integer :: n_head       = 0
     integer :: q_lora_rank  = 0
@@ -50,6 +47,7 @@ module attention
     integer(1), device, allocatable :: q8_embd(:)
     integer(1), device, allocatable :: q8_qlr(:)
     integer(1), device, allocatable :: q8_out(:)
+    integer(1), device, allocatable :: q8_q(:)
     logical :: ready = .false.
   end type
 
@@ -158,6 +156,7 @@ contains
     allocate(sc%q8_embd((n_embd / QK) * BB1))
     allocate(sc%q8_qlr((q_lora_rank / QK) * BB1))
     allocate(sc%q8_out((out_dim / QK) * BB1))
+    allocate(sc%q8_q((q_full / QK) * BB1))
     sc%ready = .true.
   end subroutine
 
@@ -175,6 +174,7 @@ contains
     if (allocated(sc%q8_embd))  deallocate(sc%q8_embd)
     if (allocated(sc%q8_qlr))   deallocate(sc%q8_qlr)
     if (allocated(sc%q8_out))   deallocate(sc%q8_out)
+    if (allocated(sc%q8_q))     deallocate(sc%q8_q)
     sc%ready = .false.
   end subroutine
 
@@ -235,9 +235,6 @@ contains
     call load_q8_tensor(mdl, trim(pfx)//'attn_output.weight', &
          layer%d_wo, layer%out_dim, layer%n_embd)
 
-    ! Dequantize wk_b to F32 for cuBLAS batched GEMM (ggml pattern)
-    call dequant_wk_b_f32(mdl, trim(pfx)//'attn_k_b.weight', layer)
-
     layer%loaded = .true.
   end subroutine
 
@@ -252,7 +249,6 @@ contains
     if (allocated(layer%d_attn_norm)) deallocate(layer%d_attn_norm)
     if (allocated(layer%d_q_a_norm))  deallocate(layer%d_q_a_norm)
     if (allocated(layer%d_kv_a_norm)) deallocate(layer%d_kv_a_norm)
-    if (allocated(layer%d_wk_b_f32)) deallocate(layer%d_wk_b_f32)
     layer%loaded = .false.
   end subroutine
 
@@ -277,19 +273,16 @@ contains
   ! Pattern: ds4 scratch + ggml cuBLAS batched + no intermediate sync.
   ! All kernels on default stream → execute in order without sync.
 
-  subroutine attn_forward(layer, d_hidden, d_output, pos, sc, cublas_h, stream)
-    use gpu_launch, only: gpu_launch_gemv_s
+  subroutine attn_forward(layer, d_hidden, d_output, pos, sc, stream)
+    use gpu_launch, only: gpu_launch_gemv_s, gpu_launch_gemv_batched_s
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_output(*)
     integer, intent(in) :: pos
     type(attn_scratch_t), intent(inout) :: sc
-    type(cublasHandle), intent(in) :: cublas_h
     integer(cuda_stream_kind), intent(in) :: stream
 
-    integer :: head_k, nb_embd, nb_qlr, istat
-    real(4) :: alpha, beta
-    integer(8) :: strideA, strideB, strideC
+    integer :: head_k, nb_embd, nb_qlr
 
     head_k = layer%qk_nope + layer%qk_rope
     nb_embd = layer%n_embd / QK
@@ -308,23 +301,20 @@ contains
     call rope_neox_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
          layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
 
-    ! --- 5. wk_b absorption: 1 cuBLAS call for all 64 heads ---
-    ! wk_b_f32: [128, 512, 64] stored as [128, 512*64] column-major per head
-    ! q nope:   head h at sc%q(h*head_k+1), 128 contiguous, stride head_k between heads
-    ! absorbed: [512, 64] contiguous
-    alpha = 1.0; beta = 0.0
-    strideA = int(layer%qk_nope, 8) * int(layer%kv_lora_rank, 8)
-    strideB = int(head_k, 8)
-    strideC = int(layer%kv_lora_rank, 8)
-    istat = cublasSgemmStridedBatched(cublas_h, &
-         CUBLAS_OP_T, CUBLAS_OP_N, &
-         layer%kv_lora_rank, 1, layer%qk_nope, &
-         alpha, &
-         layer%d_wk_b_f32, layer%qk_nope, strideA, &
-         sc%q, layer%qk_nope, strideB, &
-         beta, &
-         sc%absorbed, layer%kv_lora_rank, strideC, &
-         layer%n_head)
+    ! --- 5. wk_b absorption: small-K batched Q8_0 GEMV (no cuBLAS) ---
+    ! Quantize full q to Q8_1, batched kernel reads at strided offsets.
+    ! Grid: (ceil(512/32), 64) = (16, 64). 1 thread = 1 row. Q8_1 in shmem.
+    block
+      integer :: nb_q, nb_nope
+      nb_q = layer%q_full / QK
+      nb_nope = layer%qk_nope / QK
+      call q8_1_quant_k<<<nb_q, 32, 0, stream>>>(sc%q, sc%q8_q, nb_q)
+      call gpu_launch_gemv_batched_s(layer%d_wk_b, sc%q8_q, sc%absorbed, &
+           nb_nope, layer%kv_lora_rank, layer%n_head, &
+           layer%kv_lora_rank * nb_nope * BB0, &
+           head_k / QK * BB1, &
+           layer%kv_lora_rank, stream)
+    end block
 
     ! --- 6. Attention (single token: trivial, output = V) ---
     ! V = kv_cmpr for all heads (MQA). wv_b decompresses below.
@@ -351,50 +341,6 @@ contains
   end subroutine
 
   ! --- Private helpers ---
-
-  subroutine dequant_wk_b_f32(mdl, name, layer)
-    use model
-    type(model_t), intent(in) :: mdl
-    character(len=*), intent(in) :: name
-    type(attn_layer_t), intent(inout) :: layer
-    type(c_ptr) :: p
-    integer(int8), pointer :: raw(:)
-    integer :: nbytes, n_total, ib, off, k
-    real(4), allocatable :: h_f32(:)
-    integer(4) :: lo, hi, bits, s, e, m, fb
-    real(4) :: d_val
-
-    n_total = layer%kv_lora_rank * layer%n_head
-    nbytes = n_total * (layer%qk_nope / QK8) * BB8
-    p = model_tensor_ptr(mdl, name)
-    if (.not. c_associated(p)) return
-    call c_f_pointer(p, raw, [nbytes])
-
-    allocate(h_f32(layer%qk_nope * n_total))
-
-    do ib = 0, (n_total * (layer%qk_nope / QK8)) - 1
-      off = ib * BB8
-      lo = iand(int(raw(off + 1), 4), 255)
-      hi = iand(int(raw(off + 2), 4), 255)
-      bits = ior(lo, ishft(hi, 8))
-      s = iand(ishft(bits, -15), 1)
-      e = iand(ishft(bits, -10), 31)
-      m = iand(bits, 1023)
-      if (e == 0 .or. e == 31) then
-        d_val = 0.0
-      else
-        fb = ishft(s, 31) + ishft(e - 15 + 127, 23) + ishft(m, 13)
-        d_val = transfer(fb, d_val)
-      end if
-      do k = 1, QK8
-        h_f32(ib * QK8 + k) = d_val * real(raw(off + 2 + k), 4)
-      end do
-    end do
-
-    allocate(layer%d_wk_b_f32(layer%qk_nope * n_total))
-    layer%d_wk_b_f32 = h_f32
-    deallocate(h_f32)
-  end subroutine
 
   subroutine load_f32_tensor(mdl, name, d_arr, n)
     use model

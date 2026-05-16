@@ -1,9 +1,9 @@
-// gpu_gemv_sm70.ptx -- Self-contained Q8_0 x Q8_1 GEMV kernel for V100.
+// gpu_gemv_sm70.ptx -- Q8_0 x Q8_1 GEMV kernels for V100.
 // Compiled by ptxas to .cubin, loaded at runtime via CUDA driver API.
 // All logic inlined (dp4a, scale decode, warp reduce). No RDC overhead.
 //
-// Block: (32, 4) = 128 threads.  Grid: (n_rows).
-// 4 warps per row, VDR=2, multi-warp shared memory + butterfly reduce.
+// q8_gemv_k:         Grid (n_rows).          Standard GEMV.
+// q8_gemv_batched_k: Grid (n_rows, n_heads). Batched GEMV (ggml mmvq pattern).
 
 .version 7.0
 .target sm_70
@@ -159,6 +159,211 @@ L_warp0:
     setp.ne.u32 %p, %lid, 0;
     @%p exit;
     cvt.u64.u32 %t64, %row;
+    shl.b64 %t64, %t64, 2;
+    add.u64 %t64, %ay, %t64;
+    st.global.f32 [%t64], %acc;
+    exit;
+}
+
+// ============================================================
+// Small-K batched Q8_0 x Q8_1 GEMV for MLA wk_b absorption.
+// 1 thread = 1 row, no warp reduce. Activation in shared memory.
+// Grid: (ceil(n_rows/32), n_heads). Block: (32).
+// ============================================================
+.visible .entry q8_gemv_batched_k(
+    .param .b64 p_w,       // Q8_0 weights (all heads contiguous)
+    .param .b64 p_q,       // Q8_1 activation (strided per head)
+    .param .b64 p_y,       // F32 output (contiguous per head)
+    .param .b32 p_nb,      // Q8_0 blocks per row (e.g. 4 for 128 cols)
+    .param .b32 p_nrows,   // rows per head (e.g. 512)
+    .param .b32 p_sw,      // stride between heads in weight (bytes)
+    .param .b32 p_sq,      // stride between heads in Q8_1 (bytes)
+    .param .b32 p_sy       // stride between heads in output (floats)
+) {
+    // Shared: Q8_1 activation for this head (max 16 blocks * 36 = 576 bytes)
+    .shared .align 4 .b8 shQ[576];
+
+    .reg .b64 %aw, %aq, %ay, %tw, %tq, %t64;
+    .reg .b32 %nb, %nrows, %sw, %sq, %sy;
+    .reg .b32 %row, %head, %ltid, %wb, %tmp;
+    .reg .b32 %ib, %wo, %off;
+    .reg .b16 %hw, %hq, %lo, %hi;
+    .reg .f32 %dw, %dq, %acc, %fsi;
+    .reg .b32 %v0, %v1, %u0, %u1, %si, %sa;
+    .reg .pred %p;
+
+    ld.param.b64 %aw, [p_w];
+    ld.param.b64 %aq, [p_q];
+    ld.param.b64 %ay, [p_y];
+    ld.param.b32 %nb, [p_nb];
+    ld.param.b32 %nrows, [p_nrows];
+    ld.param.b32 %sw, [p_sw];
+    ld.param.b32 %sq, [p_sq];
+    ld.param.b32 %sy, [p_sy];
+
+    mov.u32 %head, %ctaid.y;
+    mov.u32 %ltid, %tid.x;
+
+    // row = blockIdx.x * 32 + ltid
+    mov.u32 %row, %ctaid.x;
+    shl.b32 %row, %row, 5;
+    add.u32 %row, %row, %ltid;
+
+    // Load Q8_1 activation for this head into shared memory (cooperative)
+    // Each thread loads a portion: tid-th 4 bytes of the Q8_1 data
+    mul.lo.u32 %tmp, %head, %sq;
+    cvt.u64.u32 %tq, %tmp;
+    add.u64 %tq, %aq, %tq;
+    // Total Q8_1 bytes = nb * 36. For nb=4: 144 bytes. tid 0..31 load 4 bytes each = 128 bytes.
+    // Need ceil(nb*36/4) = ceil(144/4) = 36 loads. 32 threads handle 32, remaining 4 via extra pass.
+    mul.lo.u32 %tmp, %nb, 36;
+    shr.u32 %tmp, %tmp, 2;    // n_words = nb*36/4
+    .reg .b32 %nw, %wi, %val;
+    mov.u32 %nw, %tmp;
+    mov.u32 %wi, %ltid;
+LB_load_q:
+    setp.ge.u32 %p, %wi, %nw;
+    @%p bra LB_load_done;
+    shl.b32 %tmp, %wi, 2;
+    cvt.u64.u32 %t64, %tmp;
+    add.u64 %t64, %tq, %t64;
+    ld.global.b32 %val, [%t64];
+    mov.u32 %sa, shQ;
+    add.u32 %sa, %sa, %tmp;
+    st.shared.b32 [%sa], %val;
+    add.u32 %wi, %wi, 32;
+    bra LB_load_q;
+LB_load_done:
+    bar.sync 0;
+
+    // Early exit if row >= nrows
+    setp.ge.u32 %p, %row, %nrows;
+    @%p exit;
+
+    // w_base = head * stride_w + row * nb * 34
+    mul.lo.u32 %wb, %head, %sw;
+    mul.lo.u32 %tmp, %nb, 34;
+    mul.lo.u32 %tmp, %tmp, %row;
+    add.u32 %wb, %wb, %tmp;
+
+    // Sequential dot product: 1 thread processes all nb blocks for its row
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %ib, 0;
+LB_dot:
+    setp.ge.u32 %p, %ib, %nb;
+    @%p bra LB_store;
+
+    // Q8_0 weight block
+    mul.lo.u32 %wo, %ib, 34;
+    add.u32 %wo, %wo, %wb;
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+
+    // Q8_1 activation block from shared memory
+    mul.lo.u32 %off, %ib, 36;
+    mov.u32 %sa, shQ;
+    add.u32 %sa, %sa, %off;
+    ld.shared.u16 %hq, [%sa];
+    cvt.f32.f16 %dq, %hq;
+
+    // Load Q8_0 qs (8 int8 * 4 = 32 values via 8 dp4a)
+    add.u32 %off, %wo, 2;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+
+    mov.u32 %sa, shQ;
+    mul.lo.u32 %off, %ib, 36;
+    add.u32 %off, %off, 4;
+    add.u32 %sa, %sa, %off;
+
+    mov.b32 %si, 0;
+
+    // 4 dp4a iterations = 32 int8 pairs
+    ld.global.u16 %lo, [%tw];
+    ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+4];
+    ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+4];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+8];
+    ld.global.u16 %hi, [%tw+10];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+8];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+12];
+    ld.global.u16 %hi, [%tw+14];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+12];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+16];
+    ld.global.u16 %hi, [%tw+18];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+16];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+20];
+    ld.global.u16 %hi, [%tw+22];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+20];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+24];
+    ld.global.u16 %hi, [%tw+26];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+24];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    ld.global.u16 %lo, [%tw+28];
+    ld.global.u16 %hi, [%tw+30];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.shared.b32 %u0, [%sa+28];
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %acc, %fsi, %dq, %acc;
+
+    add.u32 %ib, %ib, 1;
+    bra LB_dot;
+
+LB_store:
+    mul.lo.u32 %tmp, %head, %sy;
+    add.u32 %tmp, %tmp, %row;
+    cvt.u64.u32 %t64, %tmp;
     shl.b64 %t64, %t64, 2;
     add.u64 %t64, %ay, %t64;
     st.global.f32 [%t64], %acc;

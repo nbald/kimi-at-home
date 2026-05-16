@@ -174,8 +174,7 @@ $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                        $(BUILDDIR)/attention.o \
                        $(TESTDIR)/test_attn.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -cudalib=cublas
-
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
 $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
@@ -183,8 +182,7 @@ $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/infer.o \
                         $(BUILDDIR)/q8_gemv.cubin \
                         $(TESTDIR)/test_infer.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda -cudalib=cublas
-
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 # === test / bench ===
 
 test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker

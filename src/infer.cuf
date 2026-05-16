@@ -1,6 +1,5 @@
 module infer
   use cudafor
-  use cublas
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use attention
@@ -14,7 +13,6 @@ module infer
   type, public :: engine_t
     type(attn_layer_t), allocatable :: layers(:)
     type(attn_scratch_t) :: scratch
-    type(cublasHandle) :: cublas_h
     real(4), device, allocatable :: d_output_norm(:)
     integer(1), device, allocatable :: d_lm_head(:)
     real(4), device, allocatable :: d_ping(:), d_pong(:)
@@ -54,11 +52,6 @@ contains
     if (istat /= 0) then
       write(*,'(a,i0)') 'FAIL: cudaStreamCreate rc=', istat; return
     end if
-    istat = cublasCreate(eng%cublas_h)
-    if (istat /= 0) then
-      write(*,'(a,i0)') 'FAIL: cublasCreate rc=', istat; return
-    end if
-    istat = cublasSetStream(eng%cublas_h, eng%stream)
 
     call gpu_launch_init('build/q8_gemv.cubin')
 
@@ -125,7 +118,6 @@ contains
     if (allocated(eng%d_lm_head))    deallocate(eng%d_lm_head)
     if (allocated(eng%d_ping))       deallocate(eng%d_ping)
     if (allocated(eng%d_pong))       deallocate(eng%d_pong)
-    istat = cublasDestroy(eng%cublas_h)
     eng%loaded = .false.
   end subroutine
 
@@ -176,13 +168,13 @@ contains
     integer :: il
 
     call attn_forward(eng%layers(1), d_hidden, eng%d_ping, 0, &
-         eng%scratch, eng%cublas_h, eng%stream)
+         eng%scratch, eng%stream)
     do il = 2, eng%n_layers, 2
       call attn_forward(eng%layers(il), eng%d_ping, eng%d_pong, 0, &
-           eng%scratch, eng%cublas_h, eng%stream)
+           eng%scratch, eng%stream)
       if (il + 1 <= eng%n_layers) &
         call attn_forward(eng%layers(il + 1), eng%d_pong, eng%d_ping, 0, &
-             eng%scratch, eng%cublas_h, eng%stream)
+             eng%scratch, eng%stream)
     end do
   end subroutine
 

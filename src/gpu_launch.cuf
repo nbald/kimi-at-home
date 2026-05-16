@@ -40,10 +40,12 @@ module gpu_launch
 
   type(c_ptr) :: cu_mod = c_null_ptr
   type(c_ptr) :: cu_gemv_k = c_null_ptr
+  type(c_ptr) :: cu_gemv_batched_k = c_null_ptr
   logical :: loaded = .false.
 
-  public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s, gpu_launch_cleanup
-  public :: gpu_launch_gemv_bench
+  public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s
+  public :: gpu_launch_gemv_batched_s
+  public :: gpu_launch_cleanup, gpu_launch_gemv_bench
 
 contains
 
@@ -59,7 +61,12 @@ contains
     end if
     rc = cuModuleGetFunction(cu_gemv_k, cu_mod, 'q8_gemv_k'//c_null_char)
     if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleGetFunction failed: ', rc
+      write(*,'(a,i0)') 'cuModuleGetFunction q8_gemv_k failed: ', rc
+      error stop
+    end if
+    rc = cuModuleGetFunction(cu_gemv_batched_k, cu_mod, 'q8_gemv_batched_k'//c_null_char)
+    if (rc /= 0) then
+      write(*,'(a,i0)') 'cuModuleGetFunction q8_gemv_batched_k failed: ', rc
       error stop
     end if
     loaded = .true.
@@ -126,6 +133,40 @@ contains
 
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
+  end subroutine
+
+  ! Batched GEMV: grid (n_rows, n_heads). ggml mmvq pattern.
+  subroutine gpu_launch_gemv_batched_s(d_w, d_q, d_y, nb, n_rows, n_heads, &
+       stride_w, stride_q, stride_y, stream)
+    integer(1), device, target, intent(in)    :: d_w(*)
+    integer(1), device, target, intent(in)    :: d_q(*)
+    real(4),    device, target, intent(inout) :: d_y(*)
+    integer, intent(in) :: nb, n_rows, n_heads, stride_w, stride_q, stride_y
+    integer(cuda_stream_kind), intent(in) :: stream
+
+    type(c_devptr) :: p_w, p_q, p_y
+    integer(c_int), target :: c_nb, c_nr, c_sw, c_sq, c_sy
+    type(c_ptr), target :: cp_w, cp_q, cp_y
+    type(c_ptr) :: args(8), c_stream
+    integer(c_int) :: rc
+
+    p_w = c_devloc(d_w(1)); cp_w = transfer(p_w, cp_w)
+    p_q = c_devloc(d_q(1)); cp_q = transfer(p_q, cp_q)
+    p_y = c_devloc(d_y(1)); cp_y = transfer(p_y, cp_y)
+    c_nb = nb; c_nr = n_rows; c_sw = stride_w; c_sq = stride_q; c_sy = stride_y
+
+    args(1) = c_loc(cp_w)
+    args(2) = c_loc(cp_q)
+    args(3) = c_loc(cp_y)
+    args(4) = c_loc(c_nb)
+    args(5) = c_loc(c_nr)
+    args(6) = c_loc(c_sw)
+    args(7) = c_loc(c_sq)
+    args(8) = c_loc(c_sy)
+
+    c_stream = transfer(stream, c_stream)
+    rc = cuLaunchKernel(cu_gemv_batched_k, &
+         n_rows, n_heads, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
   end subroutine
 
   subroutine gpu_launch_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
