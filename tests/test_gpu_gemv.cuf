@@ -4,6 +4,8 @@ program test_gpu_gemv
   use iso_c_binding, only: c_ptr, c_f_pointer, c_associated
   use gpu_kernels, only: q8_0_matvec_gpu, q8_0_gemv_bench, q8_0_gemv_kernel_bench
   use gpu_gemv_q8, only: q8_1_quant_k
+  use gpu_launch, only: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_bench, &
+                        gpu_launch_cleanup
   use quant, only: q8_0_matvec_f32, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES, &
                    fp16_to_real32_bits
   implicit none
@@ -135,6 +137,41 @@ contains
       end if
       write(*, '(a)') '  Q8_1 numerical match: PASS (FP32 accumulation order diff expected)'
 
+      ! --- PTX driver API kernel correctness ---
+      block
+        real(real32), allocatable :: h_y_ptx(:)
+        real(real32) :: ne_ptx, ne_ptx_q8, worst_ptx
+        integer :: nb_ptx, ptx_row
+        integer(1), device, allocatable, target :: d_qtmp(:)
+
+        allocate(h_y_ptx(N_ROWS))
+        nb_ptx = N_COLS / 32
+        allocate(d_qtmp(nb_ptx * 36))
+        call q8_1_quant_k<<<nb_ptx, 32>>>(d_x, d_qtmp, nb_ptx)
+        istat = cudaDeviceSynchronize()
+
+        call gpu_launch_init('build/q8_gemv.cubin')
+        d_y = 0.0
+        call gpu_launch_gemv(d_w, d_qtmp, d_y, nb_ptx, N_ROWS)
+        istat = cudaDeviceSynchronize()
+        h_y_ptx = d_y
+
+        worst_ptx = maxval(abs(h_y_ptx(1:N_ROWS) - h_y_q8ref(1:N_ROWS)))
+        ne_ptx_q8 = worst_ptx / max(max_sig, 1.0e-6)
+        ne_ptx = maxval(abs(h_y_ptx(1:N_ROWS) - h_y_gpu(1:N_ROWS))) / max(max_sig, 1.0e-6)
+
+        write(*, '(a,es10.3)') '  PTX driver vs CPU Q8_1 ref:  norm_err=', ne_ptx_q8
+        write(*, '(a,es10.3)') '  PTX driver vs Fortran GEMV:  norm_err=', ne_ptx
+
+        if (ne_ptx_q8 > 1.0e-3) then
+          write(*, '(a)') 'FAIL: PTX driver API kernel correctness'
+          error stop
+        end if
+        write(*, '(a)') '  PTX driver API: PASS'
+
+        deallocate(h_y_ptx, d_qtmp)
+      end block
+
       deallocate(h_y_q8ref, q8_qs, q8_d)
     end block
 
@@ -212,10 +249,15 @@ contains
         real(big_bytes) / (big_ms * 1.0e6), ' GB/s'
 
       block
-        real(4) :: ms_2k
+        real(4) :: ms_2k, ms_ptx
         call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 2000, ms_2k)
-        write(*, '(a,f8.3,a,f8.2,a)') '  big 2000-iter:      ', ms_2k, ' ms  bw=', &
+        write(*, '(a,f8.3,a,f8.2,a)') '  big Fortran+PTXfn:  ', ms_2k, ' ms  bw=', &
           real(big_bytes) / (ms_2k * 1.0e6), ' GB/s'
+        call gpu_launch_init('build/q8_gemv.cubin')
+        call gpu_launch_gemv_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 2000, ms_ptx)
+        write(*, '(a,f8.3,a,f8.2,a)') '  big driver API PTX: ', ms_ptx, ' ms  bw=', &
+          real(big_bytes) / (ms_ptx * 1.0e6), ' GB/s'
+        call gpu_launch_cleanup()
       end block
 
       deallocate(d_bw, d_bx, d_by)

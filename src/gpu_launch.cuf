@@ -1,0 +1,137 @@
+module gpu_launch
+  use cudafor
+  use iso_c_binding
+  implicit none
+  private
+
+  interface
+    integer(c_int) function cuModuleLoad(module, fname) &
+        bind(C, name='cuModuleLoad')
+      import :: c_ptr, c_int, c_char
+      type(c_ptr), intent(out) :: module
+      character(c_char), intent(in) :: fname(*)
+    end function
+
+    integer(c_int) function cuModuleGetFunction(func, module, name) &
+        bind(C, name='cuModuleGetFunction')
+      import :: c_ptr, c_int, c_char
+      type(c_ptr), intent(out) :: func
+      type(c_ptr), value :: module
+      character(c_char), intent(in) :: name(*)
+    end function
+
+    integer(c_int) function cuLaunchKernel(func, gx, gy, gz, bx, by, bz, &
+        smem, stream, args, extra) &
+        bind(C, name='cuLaunchKernel')
+      import :: c_ptr, c_int
+      type(c_ptr), value :: func
+      integer(c_int), value :: gx, gy, gz, bx, by, bz, smem
+      type(c_ptr), value :: stream
+      type(c_ptr) :: args(*)
+      type(c_ptr), value :: extra
+    end function
+
+    integer(c_int) function cuModuleUnload(module) &
+        bind(C, name='cuModuleUnload')
+      import :: c_ptr, c_int
+      type(c_ptr), value :: module
+    end function
+  end interface
+
+  type(c_ptr) :: cu_mod = c_null_ptr
+  type(c_ptr) :: cu_gemv_k = c_null_ptr
+  logical :: loaded = .false.
+
+  public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_cleanup
+  public :: gpu_launch_gemv_bench
+
+contains
+
+  subroutine gpu_launch_init(cubin_path)
+    character(*), intent(in) :: cubin_path
+    integer(c_int) :: rc
+
+    if (loaded) return
+    rc = cuModuleLoad(cu_mod, trim(cubin_path)//c_null_char)
+    if (rc /= 0) then
+      write(*,'(a,i0)') 'cuModuleLoad failed: ', rc
+      error stop
+    end if
+    rc = cuModuleGetFunction(cu_gemv_k, cu_mod, 'q8_gemv_k'//c_null_char)
+    if (rc /= 0) then
+      write(*,'(a,i0)') 'cuModuleGetFunction failed: ', rc
+      error stop
+    end if
+    loaded = .true.
+  end subroutine
+
+  subroutine gpu_launch_gemv(d_w, d_q, d_y, nb, n_rows)
+    integer(1), device, target, intent(in)    :: d_w(*)
+    integer(1), device, target, intent(in)    :: d_q(*)
+    real(4),    device, target, intent(inout) :: d_y(*)
+    integer, intent(in) :: nb, n_rows
+
+    type(c_devptr) :: p_w, p_q, p_y
+    integer(c_int), target :: c_nb, c_nr
+    type(c_ptr), target :: cp_w, cp_q, cp_y
+    type(c_ptr) :: args(5)
+    integer(c_int) :: rc
+
+    p_w = c_devloc(d_w(1))
+    p_q = c_devloc(d_q(1))
+    p_y = c_devloc(d_y(1))
+    cp_w = transfer(p_w, cp_w)
+    cp_q = transfer(p_q, cp_q)
+    cp_y = transfer(p_y, cp_y)
+    c_nb = nb
+    c_nr = n_rows
+
+    args(1) = c_loc(cp_w)
+    args(2) = c_loc(cp_q)
+    args(3) = c_loc(cp_y)
+    args(4) = c_loc(c_nb)
+    args(5) = c_loc(c_nr)
+
+    rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_null_ptr, args, c_null_ptr)
+  end subroutine
+
+  subroutine gpu_launch_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
+    use gpu_gemv_q8, only: q8_1_quant_k
+    integer(1), device, intent(in)    :: d_w(*)
+    real(4),    device, intent(in)    :: d_x(*)
+    real(4),    device, intent(inout) :: d_y(*)
+    integer, intent(in) :: n_cols, n_rows, n_iters
+    real(4), intent(out) :: elapsed_ms
+    type(cudaEvent) :: ev_start, ev_stop
+    integer :: istat, it, nb
+    integer(1), device, allocatable, target :: d_q(:)
+
+    nb = n_cols / 32
+    allocate(d_q(nb * 36))
+    call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
+    istat = cudaDeviceSynchronize()
+
+    istat = cudaEventCreate(ev_start)
+    istat = cudaEventCreate(ev_stop)
+    istat = cudaEventRecord(ev_start, 0)
+    do it = 1, n_iters
+      call gpu_launch_gemv(d_w, d_q, d_y, nb, n_rows)
+    end do
+    istat = cudaEventRecord(ev_stop, 0)
+    istat = cudaEventSynchronize(ev_stop)
+    istat = cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop)
+    elapsed_ms = elapsed_ms / real(n_iters)
+    istat = cudaEventDestroy(ev_start)
+    istat = cudaEventDestroy(ev_stop)
+    deallocate(d_q)
+  end subroutine
+
+  subroutine gpu_launch_cleanup()
+    integer(c_int) :: rc
+    if (loaded) then
+      rc = cuModuleUnload(cu_mod)
+      loaded = .false.
+    end if
+  end subroutine
+
+end module gpu_launch

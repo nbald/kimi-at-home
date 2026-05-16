@@ -148,13 +148,20 @@ $(BUILDDIR)/gpu_gemv_q8.o: $(SRCDIR)/gpu_gemv_q8.cuf $(BUILDDIR)/gpu_asm_sm70.o 
 $(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
+$(BUILDDIR)/q8_gemv.cubin: $(SRCDIR)/gpu_gemv_sm70.ptx | dirs
+	ptxas --gpu-name sm_70 -o $@ $<
+
+$(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
                            $(BUILDDIR)/quant_avx2.o \
                            $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
-                           $(BUILDDIR)/gpu_kernels.o \
+                           $(BUILDDIR)/gpu_kernels.o $(BUILDDIR)/gpu_launch.o \
+                           $(BUILDDIR)/q8_gemv.cubin \
                            $(TESTDIR)/test_gpu_gemv.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 
 # === test / bench ===
 

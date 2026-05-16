@@ -1,0 +1,166 @@
+// gpu_gemv_sm70.ptx -- Self-contained Q8_0 x Q8_1 GEMV kernel for V100.
+// Compiled by ptxas to .cubin, loaded at runtime via CUDA driver API.
+// All logic inlined (dp4a, scale decode, warp reduce). No RDC overhead.
+//
+// Block: (32, 4) = 128 threads.  Grid: (n_rows).
+// 4 warps per row, VDR=2, multi-warp shared memory + butterfly reduce.
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry q8_gemv_k(
+    .param .b64 p_w,
+    .param .b64 p_q,
+    .param .b64 p_y,
+    .param .b32 p_nb,
+    .param .b32 p_nrows
+) {
+    .shared .align 4 .f32 sh[96];
+
+    .reg .b64 %aw, %aq, %ay, %tw, %tq, %t64;
+    .reg .b32 %nb, %nrows, %row, %gt, %wid, %lid;
+    .reg .b32 %kqs, %kqb, %kbx, %wb, %wo, %qo, %off, %tmp;
+    .reg .b16 %hw, %hq, %lo, %hi;
+    .reg .f32 %dw, %dq, %acc, %fsi, %shv, %f1;
+    .reg .b32 %v0, %v1, %u0, %u1, %si, %r, %sa;
+    .reg .pred %p;
+
+    ld.param.b64 %aw, [p_w];
+    ld.param.b64 %aq, [p_q];
+    ld.param.b64 %ay, [p_y];
+    ld.param.b32 %nb, [p_nb];
+    ld.param.b32 %nrows, [p_nrows];
+
+    mov.u32 %row, %ctaid.x;
+    setp.ge.u32 %p, %row, %nrows;
+    @%p exit;
+
+    mov.u32 %wid, %tid.y;
+    mov.u32 %lid, %tid.x;
+    shl.b32 %gt, %wid, 5;
+    add.u32 %gt, %gt, %lid;
+
+    // kqs = 2 * (tid % 4), kqb = kqs * 4
+    and.b32 %kqs, %gt, 3;
+    shl.b32 %kqs, %kqs, 1;
+    shl.b32 %kqb, %kqs, 2;
+
+    // w_base = row * nb * 34
+    mul.lo.u32 %wb, %nb, 34;
+    mul.lo.u32 %wb, %wb, %row;
+
+    // start_kbx = tid / 4
+    shr.u32 %kbx, %gt, 2;
+    mov.f32 %acc, 0f00000000;
+
+L_loop:
+    setp.ge.u32 %p, %kbx, %nb;
+    @%p bra L_reduce;
+
+    mul.lo.u32 %wo, %kbx, 34;
+    add.u32 %wo, %wo, %wb;
+    mul.lo.u32 %qo, %kbx, 36;
+
+    // Q8_0 scale: cvt.f32.f16
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+
+    // Q8_1 scale: cvt.f32.f16
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+
+    // Load Q8_0 qs (2-byte aligned: 2x u16 per int32)
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %lo, [%tw];
+    ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4];
+    ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v1, %v1, %tmp;
+
+    // Load Q8_1 qs (4-byte aligned: direct b32)
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+
+    // dp4a: 2x int8x4 dot
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+
+    // acc += dw * dq * float(sumi)
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %acc, %fsi, %dq, %acc;
+
+    add.u32 %kbx, %kbx, 32;
+    bra L_loop;
+
+L_reduce:
+    // Warps 1-3: write partial sum to shared memory
+    setp.eq.u32 %p, %wid, 0;
+    @%p bra L_warp0;
+    add.u32 %tmp, %wid, -1;
+    shl.b32 %tmp, %tmp, 5;
+    add.u32 %tmp, %tmp, %lid;
+    shl.b32 %tmp, %tmp, 2;
+    mov.u32 %sa, sh;
+    add.u32 %sa, %sa, %tmp;
+    mov.b32 %r, %acc;
+    st.shared.b32 [%sa], %r;
+    bar.sync 0;
+    exit;
+
+L_warp0:
+    bar.sync 0;
+    // Sum partials from warps 1-3
+    shl.b32 %tmp, %lid, 2;
+    mov.u32 %sa, sh;
+    add.u32 %sa, %sa, %tmp;
+    ld.shared.f32 %shv, [%sa];
+    add.f32 %acc, %acc, %shv;
+    add.u32 %sa, %sa, 128;
+    ld.shared.f32 %shv, [%sa];
+    add.f32 %acc, %acc, %shv;
+    add.u32 %sa, %sa, 128;
+    ld.shared.f32 %shv, [%sa];
+    add.f32 %acc, %acc, %shv;
+
+    // Butterfly warp reduce
+    shfl.sync.bfly.b32 %f1, %acc, 16, 31, 0xFFFFFFFF;
+    add.f32 %acc, %acc, %f1;
+    shfl.sync.bfly.b32 %f1, %acc, 8, 31, 0xFFFFFFFF;
+    add.f32 %acc, %acc, %f1;
+    shfl.sync.bfly.b32 %f1, %acc, 4, 31, 0xFFFFFFFF;
+    add.f32 %acc, %acc, %f1;
+    shfl.sync.bfly.b32 %f1, %acc, 2, 31, 0xFFFFFFFF;
+    add.f32 %acc, %acc, %f1;
+    shfl.sync.bfly.b32 %f1, %acc, 1, 31, 0xFFFFFFFF;
+    add.f32 %acc, %acc, %f1;
+
+    // Lane 0 writes output
+    setp.ne.u32 %p, %lid, 0;
+    @%p exit;
+    cvt.u64.u32 %t64, %row;
+    shl.b64 %t64, %t64, 2;
+    add.u64 %t64, %ay, %t64;
+    st.global.f32 [%t64], %acc;
+    exit;
+}
