@@ -1,0 +1,158 @@
+module infer
+  use cudafor
+  use iso_c_binding
+  use iso_fortran_env, only: int8, int64, real32
+  use attention
+  implicit none
+  private
+
+  integer, parameter :: QK8 = 32, BB8 = 34
+
+  type, public :: engine_t
+    type(attn_layer_t), allocatable :: layers(:)
+    real(4), device, allocatable :: d_output_norm(:)
+    integer(1), device, allocatable :: d_lm_head(:)
+    integer :: n_layers = 0
+    integer :: n_embd   = 0
+    integer :: n_vocab  = 0
+    logical :: loaded = .false.
+  end type
+
+  public :: engine_load, engine_free
+  public :: embed_token, engine_decode_attn
+
+contains
+
+  subroutine engine_load(eng, mdl)
+    use model
+    type(engine_t), intent(inout) :: eng
+    type(model_t), intent(in) :: mdl
+    integer :: il
+    type(c_ptr) :: p
+    real(real32), pointer :: hp_f32(:)
+    integer(int8), pointer :: hp_bytes(:)
+    integer :: nbytes
+
+    eng%n_layers = mdl%params%n_layer
+    eng%n_embd   = mdl%params%n_embd
+    eng%n_vocab  = mdl%params%vocab_size
+
+    allocate(eng%layers(eng%n_layers))
+
+    write(*,'(a,i0,a)') 'engine_load: loading ', eng%n_layers, ' attention layers...'
+    do il = 0, eng%n_layers - 1
+      call attn_load_layer(eng%layers(il + 1), mdl, il)
+      if (.not. eng%layers(il + 1)%loaded) then
+        write(*,'(a,i0)') 'FAIL: attn_load_layer blk.', il
+        return
+      end if
+      if (mod(il + 1, 10) == 0) &
+        write(*,'(a,i0,a,i0)') '  loaded ', il + 1, ' / ', eng%n_layers
+    end do
+
+    p = model_tensor_ptr(mdl, 'output_norm.weight')
+    if (.not. c_associated(p)) then
+      write(*,'(a)') 'FAIL: output_norm.weight not found'; return
+    end if
+    call c_f_pointer(p, hp_f32, [eng%n_embd])
+    allocate(eng%d_output_norm(eng%n_embd))
+    eng%d_output_norm = hp_f32
+
+    nbytes = eng%n_vocab * (eng%n_embd / QK8) * BB8
+    p = model_tensor_ptr(mdl, 'output.weight')
+    if (.not. c_associated(p)) then
+      write(*,'(a)') 'FAIL: output.weight not found'; return
+    end if
+    call c_f_pointer(p, hp_bytes, [nbytes])
+    allocate(eng%d_lm_head(nbytes))
+    eng%d_lm_head = hp_bytes
+    write(*,'(a,f5.2,a)') '  lm_head loaded: ', real(nbytes) / 1e9, ' GB'
+
+    eng%loaded = .true.
+    write(*,'(a)') 'engine_load: done'
+  end subroutine
+
+  subroutine engine_free(eng)
+    type(engine_t), intent(inout) :: eng
+    integer :: il
+    if (allocated(eng%layers)) then
+      do il = 1, eng%n_layers
+        call attn_free_layer(eng%layers(il))
+      end do
+      deallocate(eng%layers)
+    end if
+    if (allocated(eng%d_output_norm)) deallocate(eng%d_output_norm)
+    if (allocated(eng%d_lm_head))    deallocate(eng%d_lm_head)
+    eng%loaded = .false.
+  end subroutine
+
+  subroutine embed_token(mdl, token_id, d_hidden, n_embd)
+    use model
+    type(model_t), intent(in) :: mdl
+    integer, intent(in) :: token_id, n_embd
+    real(4), device, intent(out) :: d_hidden(n_embd)
+
+    type(c_ptr) :: p
+    integer(int8), pointer :: raw(:)
+    integer :: nb, row_bytes, base, ib, off, k
+    real(4) :: h_vec(n_embd), d_val
+    integer(4) :: lo, hi, bits, sign_bit, exp_bits, mant, fb
+
+    nb = n_embd / QK8
+    row_bytes = nb * BB8
+
+    p = model_tensor_ptr(mdl, 'token_embd.weight')
+    if (.not. c_associated(p)) error stop 'token_embd.weight not found'
+    call c_f_pointer(p, raw, [int(mdl%params%vocab_size, int64) * int(row_bytes, int64)])
+
+    base = token_id * row_bytes
+    do ib = 0, nb - 1
+      off = base + ib * BB8
+      lo = iand(int(raw(off + 1), 4), 255)
+      hi = iand(int(raw(off + 2), 4), 255)
+      bits = ior(lo, ishft(hi, 8))
+
+      sign_bit = iand(ishft(bits, -15), 1)
+      exp_bits = iand(ishft(bits, -10), 31)
+      mant     = iand(bits, 1023)
+      if (exp_bits == 0) then
+        d_val = 0.0
+      else if (exp_bits == 31) then
+        d_val = 0.0
+      else
+        fb = ishft(sign_bit, 31) + ishft(exp_bits - 15 + 127, 23) + ishft(mant, 13)
+        d_val = transfer(fb, d_val)
+      end if
+
+      do k = 1, QK8
+        h_vec(ib * QK8 + k) = d_val * real(raw(off + 2 + k), 4)
+      end do
+    end do
+
+    d_hidden = h_vec
+  end subroutine
+
+  subroutine engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+    use gpu_gemv_q8, only: q8_gemv
+    type(engine_t), intent(in) :: eng
+    integer, intent(in) :: n_embd, n_vocab
+    real(4), device, intent(inout) :: d_hidden(n_embd)
+    real(4), device, intent(out)   :: d_logits(n_vocab)
+    real(4), device, allocatable :: d_buf(:), d_normed(:)
+    integer :: il
+
+    allocate(d_buf(n_embd))
+
+    do il = 1, eng%n_layers
+      call attn_forward(eng%layers(il), d_hidden, d_buf, 0)
+      d_hidden = d_buf
+    end do
+
+    allocate(d_normed(n_embd))
+    call rms_norm_gpu(d_hidden, eng%d_output_norm, d_normed, n_embd)
+    call q8_gemv(eng%d_lm_head, d_normed, d_logits, n_embd, n_vocab)
+
+    deallocate(d_buf, d_normed)
+  end subroutine
+
+end module infer

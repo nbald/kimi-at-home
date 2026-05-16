@@ -157,6 +157,9 @@ $(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/gpu_gemv_q8.o | d
 $(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/model.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
+$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/model.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
                            $(BUILDDIR)/quant_avx2.o \
@@ -171,6 +174,13 @@ $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                        $(BUILDDIR)/attention.o \
                        $(TESTDIR)/test_attn.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+
+$(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                        $(BUILDDIR)/model.o \
+                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                        $(BUILDDIR)/attention.o $(BUILDDIR)/infer.o \
+                        $(TESTDIR)/test_infer.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
 
 # === test / bench ===

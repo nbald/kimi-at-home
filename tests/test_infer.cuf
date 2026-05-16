@@ -1,0 +1,105 @@
+program test_infer
+  use cudafor
+  use iso_c_binding
+  use iso_fortran_env, only: int64, real32
+  use model
+  use infer
+  implicit none
+
+  character(len=512) :: path
+  type(model_t) :: mdl
+  type(engine_t) :: eng
+  real(4), device, allocatable :: d_hidden(:), d_logits(:)
+  real(4), allocatable :: h_logits(:)
+  real(4) :: max_val, min_val, l2
+  integer :: i, argmax, n_embd, n_vocab
+  type(cudaEvent) :: ev0, ev1
+  real(4) :: ms
+  integer :: istat
+
+  if (command_argument_count() < 1) then
+    write(*,'(a)') 'Usage: test_infer <path-to-shard-1.gguf>'
+    stop 1
+  end if
+  call get_command_argument(1, path)
+
+  mdl = model_load(trim(path))
+  if (.not. mdl%loaded) error stop 'model_load failed'
+
+  call engine_load(eng, mdl)
+  if (.not. eng%loaded) error stop 'engine_load failed'
+
+  n_embd = eng%n_embd
+  n_vocab = eng%n_vocab
+  allocate(d_hidden(n_embd), d_logits(n_vocab))
+  allocate(h_logits(n_vocab))
+
+  ! --- Test: token 1 ("Hello" is typically in early vocab) ---
+  write(*,'(a)') '=== Attention-only decode, token_id=1 ==='
+
+  call embed_token(mdl, 1, d_hidden, n_embd)
+
+  istat = cudaEventCreate(ev0)
+  istat = cudaEventCreate(ev1)
+  istat = cudaEventRecord(ev0, 0)
+
+  call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+
+  istat = cudaEventRecord(ev1, 0)
+  istat = cudaEventSynchronize(ev1)
+  istat = cudaEventElapsedTime(ms, ev0, ev1)
+  istat = cudaEventDestroy(ev0)
+  istat = cudaEventDestroy(ev1)
+
+  h_logits = d_logits
+
+  ! Sanity checks
+  max_val = -1e30; min_val = 1e30; l2 = 0.0; argmax = 1
+  do i = 1, n_vocab
+    if (h_logits(i) /= h_logits(i)) then
+      write(*,'(a,i0)') 'FAIL: NaN at logit[', i, ']'
+      error stop
+    end if
+    if (h_logits(i) > max_val) then
+      max_val = h_logits(i); argmax = i
+    end if
+    if (h_logits(i) < min_val) min_val = h_logits(i)
+    l2 = l2 + h_logits(i) * h_logits(i)
+  end do
+  l2 = sqrt(l2)
+
+  write(*,'(a,f8.2,a)') '  time: ', ms, ' ms'
+  write(*,'(a,f10.4,a,f10.4,a,f10.4)') &
+    '  logits: max=', max_val, '  min=', min_val, '  L2=', l2
+  write(*,'(a,i0,a,f10.4)') '  argmax=', argmax - 1, '  val=', max_val
+
+  if (l2 < 1.0e-6) then
+    write(*,'(a)') 'FAIL: logits are all zeros'
+    error stop
+  end if
+
+  ! Second token should give different logits
+  block
+    real(4) :: h_logits2(n_vocab), diff
+    call embed_token(mdl, 100, d_hidden, n_embd)
+    call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+    h_logits2 = d_logits
+    diff = 0.0
+    do i = 1, min(1000, n_vocab)
+      diff = diff + (h_logits2(i) - h_logits(i))**2
+    end do
+    diff = sqrt(diff)
+    write(*,'(a,f10.4)') '  token 100 vs 1 diff L2(first 1000)=', diff
+    if (diff < 1.0e-6) then
+      write(*,'(a)') 'FAIL: different tokens give same logits'
+      error stop
+    end if
+  end block
+
+  write(*,'(a)') 'PASS'
+
+  deallocate(d_hidden, d_logits, h_logits)
+  call engine_free(eng)
+  call model_unload(mdl)
+
+end program test_infer
