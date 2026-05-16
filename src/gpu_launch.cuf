@@ -43,9 +43,14 @@ module gpu_launch
   type(c_ptr) :: cu_gemv_batched_k = c_null_ptr
   logical :: loaded = .false.
 
+  type(c_ptr) :: cu_attn_mod = c_null_ptr
+  type(c_ptr) :: cu_attn_vec_k = c_null_ptr
+  logical :: attn_loaded = .false.
+
   public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s
   public :: gpu_launch_gemv_batched_s
   public :: gpu_launch_cleanup, gpu_launch_gemv_bench
+  public :: gpu_launch_attn_init, gpu_launch_attn_vec
 
 contains
 
@@ -206,6 +211,67 @@ contains
       rc = cuModuleUnload(cu_mod)
       loaded = .false.
     end if
+    if (attn_loaded) then
+      rc = cuModuleUnload(cu_attn_mod)
+      attn_loaded = .false.
+    end if
+  end subroutine
+
+  subroutine gpu_launch_attn_init(cubin_path)
+    character(*), intent(in) :: cubin_path
+    integer(c_int) :: rc
+
+    if (attn_loaded) return
+    rc = cuModuleLoad(cu_attn_mod, trim(cubin_path)//c_null_char)
+    if (rc /= 0) then
+      write(*,'(a,i0)') 'cuModuleLoad (attn) failed: ', rc
+      error stop
+    end if
+    rc = cuModuleGetFunction(cu_attn_vec_k, cu_attn_mod, &
+         'mla_attn_vec_f32'//c_null_char)
+    if (rc /= 0) then
+      write(*,'(a,i0)') 'cuModuleGetFunction mla_attn_vec_f32 failed: ', rc
+      error stop
+    end if
+    attn_loaded = .true.
+  end subroutine
+
+  subroutine gpu_launch_attn_vec(d_q_abs, d_q_pe, d_kv, d_v_out, &
+       n_ctx, kv_stride, scale, n_head, stream)
+    real(4), device, target, intent(in)    :: d_q_abs(*)
+    real(4), device, target, intent(in)    :: d_q_pe(*)
+    real(4), device, target, intent(in)    :: d_kv(*)
+    real(4), device, target, intent(out)   :: d_v_out(*)
+    integer, intent(in) :: n_ctx, kv_stride, n_head
+    real(4), intent(in) :: scale
+    integer(cuda_stream_kind), intent(in) :: stream
+
+    type(c_devptr) :: p_qa, p_qp, p_kv, p_vo
+    type(c_ptr), target :: cp_qa, cp_qp, cp_kv, cp_vo
+    integer(c_int), target :: c_nctx, c_stride
+    real(c_float), target :: c_scale
+    type(c_ptr) :: args(7), c_stream
+    integer(c_int) :: rc
+
+    p_qa = c_devloc(d_q_abs(1)); cp_qa = transfer(p_qa, cp_qa)
+    p_qp = c_devloc(d_q_pe(1));  cp_qp = transfer(p_qp, cp_qp)
+    p_kv = c_devloc(d_kv(1));    cp_kv = transfer(p_kv, cp_kv)
+    p_vo = c_devloc(d_v_out(1)); cp_vo = transfer(p_vo, cp_vo)
+    c_nctx = n_ctx
+    c_stride = kv_stride
+    c_scale = scale
+
+    args(1) = c_loc(cp_qa)
+    args(2) = c_loc(cp_qp)
+    args(3) = c_loc(cp_kv)
+    args(4) = c_loc(cp_vo)
+    args(5) = c_loc(c_nctx)
+    args(6) = c_loc(c_stride)
+    args(7) = c_loc(c_scale)
+
+    c_stream = transfer(stream, c_stream)
+    rc = cuLaunchKernel(cu_attn_vec_k, n_head, 1, 1, 32, 4, 1, &
+         16, c_stream, args, c_null_ptr)
   end subroutine
 
 end module gpu_launch

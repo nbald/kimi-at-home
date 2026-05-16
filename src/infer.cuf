@@ -35,7 +35,7 @@ contains
 
   subroutine engine_load(eng, mdl)
     use model
-    use gpu_launch, only: gpu_launch_init
+    use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
     type(engine_t), intent(inout) :: eng
     type(model_t), intent(in) :: mdl
     integer :: il, istat
@@ -54,6 +54,7 @@ contains
     end if
 
     call gpu_launch_init('build/q8_gemv.cubin')
+    call gpu_launch_attn_init('build/mla_attn.cubin')
 
     allocate(eng%layers(eng%n_layers))
 

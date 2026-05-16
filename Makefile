@@ -151,6 +151,9 @@ $(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o |
 $(BUILDDIR)/q8_gemv.cubin: $(SRCDIR)/gpu_gemv_sm70.ptx | dirs
 	ptxas --gpu-name sm_70 -o $@ $<
 
+$(BUILDDIR)/mla_attn.cubin: $(SRCDIR)/gpu_attn_sm70.ptx | dirs
+	ptxas --gpu-name sm_70 -o $@ $<
+
 $(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
@@ -200,7 +203,7 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
                          $(BUILDDIR)/infer.o \
-                         $(BUILDDIR)/q8_gemv.cubin \
+                         $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
                          $(TESTDIR)/test_decode.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \
 	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) -lcudadevrt -lcuda
