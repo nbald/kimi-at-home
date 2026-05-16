@@ -35,6 +35,11 @@ endif
 OSHFLAGS := $(shell $(OSHFORT) --showme:compile 2>/dev/null)
 OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
+# CUDA (nvfortran + nvcc for PTX assembly)
+CUDAFLAGS := -cuda -gpu=cc70
+NVCC     ?= nvcc
+NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
+
 # --- Targets ---
 
 .PHONY: all clean test bench bench-q4_0 bench-moe dirs
@@ -131,6 +136,25 @@ $(BUILDDIR)/bench_moe_real: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                             $(BUILDDIR)/moe.o \
                             $(TESTDIR)/bench_moe_real.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
+
+# === GPU targets (nvfortran only) ===
+
+$(BUILDDIR)/gpu_asm_sm70.o: $(SRCDIR)/gpu_asm_sm70.ptx | dirs
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILDDIR)/gpu_gemv_q8.o: $(SRCDIR)/gpu_gemv_q8.cuf $(BUILDDIR)/gpu_asm_sm70.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
+$(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
+$(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                           $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
+                           $(BUILDDIR)/quant_avx2.o \
+                           $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                           $(BUILDDIR)/gpu_kernels.o \
+                           $(TESTDIR)/test_gpu_gemv.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
 
 # === test / bench ===
 

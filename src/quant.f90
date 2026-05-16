@@ -18,6 +18,7 @@ module quant
   public :: q4_0_dot_q8_0_asm, q4_0_matvec_q8_0_asm
   public :: q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq
   public :: q8_0_matvec_asm_preq
+  public :: q8_0_dequant_block, q8_0_matvec_f32
 
   interface
     real(c_float) function q4_0_dot_q8_0_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -479,6 +480,51 @@ contains
       y(row + 1) = q8_0_dot_q8_0_avx2( &
         c_loc(blocks(row * row_bytes + 1)), &
         c_loc(q8_qs), c_loc(q8_scales), nb)
+    end do
+  end subroutine
+
+  pure subroutine q8_0_dequant_block(block, y)
+    integer(int8), intent(in) :: block(Q8_0_BLOCK_BYTES)
+    real(real32), intent(out) :: y(Q8_0_BLOCK_SIZE)
+    real(real32) :: d
+    integer(int32) :: scale_bits
+    integer :: j
+
+    scale_bits = ior(u8(block(1)), shiftl(u8(block(2)), 8))
+    d = fp16_to_real32_bits(scale_bits)
+
+    do j = 1, Q8_0_BLOCK_SIZE
+      y(j) = real(block(2 + j), real32) * d
+    end do
+  end subroutine
+
+  subroutine q8_0_matvec_f32(blocks, x, n_cols, n_rows, y)
+    integer(int8), intent(in) :: blocks(:)
+    real(real32), intent(in) :: x(:)
+    integer, intent(in) :: n_cols, n_rows
+    real(real32), intent(out) :: y(:)
+    real(real32) :: d, dot
+    integer(int32) :: scale_bits
+    integer :: row, ib, j, nb, row_bytes, off, col
+
+    if (mod(n_cols, Q8_0_BLOCK_SIZE) /= 0) &
+      error stop 'q8_0_matvec_f32: n_cols must be multiple of 32'
+
+    nb = n_cols / Q8_0_BLOCK_SIZE
+    row_bytes = nb * Q8_0_BLOCK_BYTES
+
+    do row = 0, n_rows - 1
+      dot = 0.0_real32
+      do ib = 0, nb - 1
+        off = row * row_bytes + ib * Q8_0_BLOCK_BYTES
+        scale_bits = ior(u8(blocks(off + 1)), shiftl(u8(blocks(off + 2)), 8))
+        d = fp16_to_real32_bits(scale_bits)
+        col = ib * Q8_0_BLOCK_SIZE
+        do j = 1, Q8_0_BLOCK_SIZE
+          dot = dot + real(blocks(off + 2 + j), real32) * d * x(col + j)
+        end do
+      end do
+      y(row + 1) = dot
     end do
   end subroutine
 

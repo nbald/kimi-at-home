@@ -1,0 +1,72 @@
+// gpu_asm_sm70.ptx -- GPU intrinsics for V100 SM70 (PTX assembly)
+// Assembled by nvcc, called from CUDA Fortran via bind(C).
+// Same pattern as quant_avx2.S for CPU: assembly for instructions
+// that no compiler auto-generates.
+//
+//   dp4a.s32.s32  -- 4x int8 signed multiply-add (Q8_0 dot product)
+//   shfl.sync.bfly -- warp butterfly shuffle (reduction)
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+// dp4a_s32(a, b, c) -> c + a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]
+// where a,b are packed 4x int8 in int32
+.visible .func (.param .b32 retval) dp4a_s32(
+    .param .b32 a, .param .b32 b, .param .b32 c
+) {
+    .reg .b32 %r<5>;
+    ld.param.b32 %r1, [a];
+    ld.param.b32 %r2, [b];
+    ld.param.b32 %r3, [c];
+    dp4a.s32.s32 %r4, %r1, %r2, %r3;
+    st.param.b32 [retval], %r4;
+    ret;
+}
+
+// warp_reduce_sum_f32(x) -> sum of x across 32 lanes
+// Uses .b32 params to match nvfortran bind(C) ABI
+.visible .func (.param .b32 retval) warp_reduce_sum_f32(
+    .param .b32 x
+) {
+    .reg .f32 %f<3>;
+    .reg .b32 %t;
+    ld.param.b32 %t, [x];
+    mov.b32 %f0, %t;
+    shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 8, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f1;
+    mov.b32 %t, %f0;
+    st.param.b32 [retval], %t;
+    ret;
+}
+
+// warp_reduce_max_f32(x) -> max of x across 32 lanes
+.visible .func (.param .b32 retval) warp_reduce_max_f32(
+    .param .b32 x
+) {
+    .reg .f32 %f<3>;
+    .reg .b32 %t;
+    ld.param.b32 %t, [x];
+    mov.b32 %f0, %t;
+    shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xFFFFFFFF;
+    max.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 8, 31, 0xFFFFFFFF;
+    max.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xFFFFFFFF;
+    max.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xFFFFFFFF;
+    max.f32 %f0, %f0, %f1;
+    shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xFFFFFFFF;
+    max.f32 %f0, %f0, %f1;
+    mov.b32 %t, %f0;
+    st.param.b32 [retval], %t;
+    ret;
+}

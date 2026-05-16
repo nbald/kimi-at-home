@@ -1,0 +1,190 @@
+program test_gpu_gemv
+  use cudafor
+  use iso_fortran_env, only: int8, int32, int64, real32
+  use iso_c_binding, only: c_ptr, c_f_pointer, c_associated
+  use gpu_kernels
+  use quant, only: q8_0_matvec_f32, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES, &
+                   fp16_to_real32_bits
+  implicit none
+
+  call test_synthetic()
+  call test_gguf_weights()
+
+contains
+
+  subroutine test_synthetic()
+    integer, parameter :: N_COLS = 7168, N_ROWS = 1536
+    integer, parameter :: NB = N_COLS / Q8_0_BLOCK_SIZE
+    integer, parameter :: ROW_BYTES = NB * Q8_0_BLOCK_BYTES
+    integer(int64) :: total_bytes
+
+    integer(int8), allocatable :: h_w(:)
+    real(real32), allocatable :: h_x(:), h_y_cpu(:), h_y_gpu(:)
+    integer(1), device, allocatable :: d_w(:)
+    real(4), device, allocatable :: d_x(:), d_y(:)
+    integer :: row, ib, j, off, istat
+    real(real32) :: max_err, rel_err
+    real(4) :: elapsed_ms
+
+    total_bytes = int(N_ROWS, int64) * int(ROW_BYTES, int64)
+    allocate(h_w(total_bytes), h_x(N_COLS), h_y_cpu(N_ROWS), h_y_gpu(N_ROWS))
+
+    call random_seed()
+    call random_number(h_x)
+    h_x = h_x * 2.0 - 1.0
+
+    do row = 1, N_ROWS
+      do ib = 0, NB - 1
+        off = (row - 1) * ROW_BYTES + ib * Q8_0_BLOCK_BYTES
+        h_w(off + 1) = int(z'00', int8)
+        h_w(off + 2) = int(z'3C', int8)
+        do j = 1, Q8_0_BLOCK_SIZE
+          h_w(off + 2 + j) = int(mod(row * 7 + ib * 3 + j, 127) - 63, int8)
+        end do
+      end do
+    end do
+
+    call q8_0_matvec_f32(h_w, h_x, N_COLS, N_ROWS, h_y_cpu)
+
+    allocate(d_w(total_bytes), d_x(N_COLS), d_y(N_ROWS))
+    d_w = h_w
+    d_x = h_x
+    d_y = 0.0
+
+    call q8_0_matvec_gpu(d_w, d_x, d_y, N_COLS, N_ROWS)
+    istat = cudaDeviceSynchronize()
+    h_y_gpu = d_y
+
+    block
+      real(real32) :: max_abs_err, max_signal, norm_err
+      max_abs_err = maxval(abs(h_y_gpu(1:N_ROWS) - h_y_cpu(1:N_ROWS)))
+      max_signal = maxval(abs(h_y_cpu(1:N_ROWS)))
+      norm_err = max_abs_err / max_signal
+
+      write(*, '(a,es10.3,a,es10.3)') '  synthetic max_abs_err=', max_abs_err, &
+        '  norm_err=', norm_err
+      write(*, '(a,f12.4,a,f12.4)') '  cpu y[1]=', h_y_cpu(1), '  gpu y[1]=', h_y_gpu(1)
+
+      if (norm_err > 0.02) then
+        write(*, '(a)') 'FAIL: synthetic Q8_0 GEMV'
+        error stop
+      end if
+    end block
+
+    call q8_0_gemv_bench(d_w, d_x, d_y, N_COLS, N_ROWS, 100, elapsed_ms)
+    write(*, '(a,f8.3,a)') '  synthetic bench: ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  bandwidth: ', &
+      real(total_bytes + int(N_COLS,int64)*4 + int(N_ROWS,int64)*4) / (elapsed_ms * 1.0e6), ' GB/s'
+    write(*, '(a)') '  synthetic PASS'
+
+    deallocate(h_w, h_x, h_y_cpu, h_y_gpu, d_w, d_x, d_y)
+  end subroutine
+
+  subroutine test_gguf_weights()
+    use model
+    character(len=512) :: path
+    type(model_t) :: m
+    type(c_ptr) :: wptr
+    integer(int8), pointer :: h_w_ptr(:)
+    integer(int8), allocatable :: h_w(:)
+    real(real32), allocatable :: h_x(:), h_y_cpu(:), h_y_gpu(:)
+    integer(1), device, allocatable :: d_w(:)
+    real(4), device, allocatable :: d_x(:), d_y(:)
+    integer :: idx, n_cols, n_rows, nb, istat
+    integer(int64) :: total_bytes, dims(4)
+    real(real32) :: max_err, rel_err
+    real(4) :: elapsed_ms
+    integer :: row
+
+    path = '/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/' &
+         // 'UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf'
+
+    m = model_load(trim(path))
+    if (.not. m%loaded) then
+      write(*, '(a)') '  SKIP: GGUF not available'
+      return
+    end if
+
+    idx = model_find_tensor(m, 'blk.1.attn_q_a.weight')
+    if (idx == 0) then
+      write(*, '(a)') '  SKIP: attn_q_a not found'
+      call model_unload(m)
+      return
+    end if
+
+    dims = model_tensor_dims(m, idx)
+    n_cols = int(dims(1))
+    n_rows = int(dims(2))
+    nb = n_cols / Q8_0_BLOCK_SIZE
+    total_bytes = int(nb, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(n_rows, int64)
+
+    write(*, '(a,i0,a,i0,a,i0,a)') '  attn_q_a: [', n_cols, ',', n_rows, &
+      '] Q8_0 (', total_bytes, ' bytes)'
+
+    wptr = model_tensor_ptr(m, 'blk.1.attn_q_a.weight')
+    if (.not. c_associated(wptr)) then
+      write(*, '(a)') '  SKIP: tensor ptr null'
+      call model_unload(m)
+      return
+    end if
+    call c_f_pointer(wptr, h_w_ptr, [total_bytes])
+    allocate(h_w(total_bytes))
+    h_w = h_w_ptr
+
+    allocate(h_x(n_cols), h_y_cpu(n_rows), h_y_gpu(n_rows))
+    h_x = 1.0_real32 / sqrt(real(n_cols, real32))
+
+    call q8_0_matvec_f32(h_w, h_x, n_cols, n_rows, h_y_cpu)
+
+    allocate(d_w(total_bytes), d_x(n_cols), d_y(n_rows))
+    d_w = h_w
+    istat = cudaDeviceSynchronize()
+
+    block
+      integer(1), allocatable :: rt(:)
+      integer :: nerr, ii
+      allocate(rt(total_bytes))
+      rt = d_w
+      nerr = 0
+      do ii = 1, min(int(total_bytes), 1000)
+        if (rt(ii) /= h_w(ii)) nerr = nerr + 1
+      end do
+      write(*, '(a,i0,a)') '  roundtrip: ', nerr, '/1000 mismatches'
+      deallocate(rt)
+    end block
+
+    d_x = h_x
+    d_y = 0.0
+
+    call q8_0_matvec_gpu(d_w, d_x, d_y, n_cols, n_rows)
+    istat = cudaDeviceSynchronize()
+    h_y_gpu = d_y
+
+    block
+      real(real32) :: max_abs_err_g, max_signal_g, norm_err_g
+      max_abs_err_g = maxval(abs(h_y_gpu(1:n_rows) - h_y_cpu(1:n_rows)))
+      max_signal_g = maxval(abs(h_y_cpu(1:n_rows)))
+      norm_err_g = max_abs_err_g / max(max_signal_g, 1.0e-6)
+
+      write(*, '(a,es10.3,a,es10.3)') '  real max_abs_err=', max_abs_err_g, &
+        '  norm_err=', norm_err_g
+      write(*, '(a,f12.6,a,f12.6)') '  cpu y[1]=', h_y_cpu(1), '  gpu y[1]=', h_y_gpu(1)
+
+      if (norm_err_g > 0.02) then
+        write(*, '(a)') 'FAIL: GGUF Q8_0 GEMV'
+        call model_unload(m)
+        error stop
+      end if
+    end block
+
+    call q8_0_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, 200, elapsed_ms)
+    write(*, '(a,f8.3,a)') '  real bench: ', elapsed_ms, ' ms/iter'
+    write(*, '(a,f8.2,a)') '  bandwidth: ', &
+      real(total_bytes + int(n_cols,int64)*4 + int(n_rows,int64)*4) / (elapsed_ms * 1.0e6), ' GB/s'
+    write(*, '(a)') '  GGUF PASS'
+
+    deallocate(h_x, h_y_cpu, h_y_gpu, d_w, d_x, d_y)
+    call model_unload(m)
+  end subroutine
+
+end program test_gpu_gemv

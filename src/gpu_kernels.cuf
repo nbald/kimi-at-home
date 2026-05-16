@@ -1,0 +1,27 @@
+module gpu_kernels
+  use gpu_gemv_q8
+  implicit none
+  private
+
+  public :: q8_0_matvec_gpu, q8_0_gemv_bench
+
+contains
+
+  subroutine q8_0_matvec_gpu(d_w, d_x, d_y, n_cols, n_rows)
+    integer(1), device, intent(in)    :: d_w(*)
+    real(4),    device, intent(in)    :: d_x(*)
+    real(4),    device, intent(inout) :: d_y(*)
+    integer, intent(in) :: n_cols, n_rows
+    call q8_gemv(d_w, d_x, d_y, n_cols, n_rows)
+  end subroutine
+
+  subroutine q8_0_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
+    integer(1), device, intent(in)    :: d_w(*)
+    real(4),    device, intent(in)    :: d_x(*)
+    real(4),    device, intent(inout) :: d_y(*)
+    integer, intent(in) :: n_cols, n_rows, n_iters
+    real(4), intent(out) :: elapsed_ms
+    call q8_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
+  end subroutine
+
+end module gpu_kernels
