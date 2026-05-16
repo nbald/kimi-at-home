@@ -1,0 +1,371 @@
+// gpu_attn_sm70.ptx -- MLA attention kernel for Kimi K2.6 on V100 SM70.
+// Pattern: ggml fattn-vec (online softmax, 1 block per head, 128 threads).
+// KV cache F32, Q_absorbed F32, Q_pe F32. Ready for TQ3_0 variant later.
+//
+// Grid: (n_head, 1, 1) = (64, 1, 1)
+// Block: (32, 4, 1) = 128 threads (4 warps)
+//
+// Each block handles one attention head:
+//   score_j = (Q_absorbed . K_j[0:512] + Q_pe . K_j[512:576]) * scale
+//   Online softmax: track max, rescale V accumulator
+//   V_out = sum(softmax(scores) * V_j[0:512])
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+// Warp-level reduction: sum
+.func (.reg .f32 result) warp_reduce_sum_attn(.reg .f32 val)
+{
+    .reg .f32 tmp;
+    .reg .b32 bval, btmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 16, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    add.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 8, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    add.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 4, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    add.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 2, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    add.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 1, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    add.f32 result, val, tmp;
+    ret;
+}
+
+// Warp-level reduction: max
+.func (.reg .f32 result) warp_reduce_max_attn(.reg .f32 val)
+{
+    .reg .f32 tmp;
+    .reg .b32 bval, btmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 16, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    max.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 8, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    max.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 4, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    max.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 2, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    max.f32 val, val, tmp;
+    mov.b32 bval, val;
+    shfl.sync.bfly.b32 btmp, bval, 1, 0x1f, 0xffffffff;
+    mov.b32 tmp, btmp;
+    max.f32 result, val, tmp;
+    ret;
+}
+
+// Main kernel: MLA attention vec (F32 KV cache, 1 token decode)
+// Q_absorbed: [kv_lora_rank * n_head] F32 = [512 * 64] = 32768 floats
+// Q_pe:       [qk_rope * n_head] F32 = [64 * 64] = 4096 floats
+// KV_cache:   [kv_dim, max_ctx] F32, kv_dim=576, column-major
+// V_out:      [kv_lora_rank * n_head] F32 = [512 * 64] = 32768 floats
+// n_ctx:      number of valid KV positions (1..max_ctx)
+// kv_stride:  stride between KV columns in floats (= kv_dim = 576)
+// scale:      1/sqrt(192)
+.entry mla_attn_vec_f32(
+    .param .u64 param_q_abs,
+    .param .u64 param_q_pe,
+    .param .u64 param_kv,
+    .param .u64 param_v_out,
+    .param .u32 param_n_ctx,
+    .param .u32 param_kv_stride,
+    .param .f32 param_scale
+)
+{
+    .reg .u64 q_abs_base, q_pe_base, kv_base, v_out_base;
+    .reg .u32 n_ctx, kv_stride, head_id, tid, warp_id, lane;
+    .reg .f32 scale;
+    .reg .u32 tmp32;
+    .reg .u64 tmp64, addr;
+    .reg .f32 kq_max, kq_sum, score, old_max, rescale, exp_score;
+    .reg .f32 val, acc, qval, kval;
+    .reg .pred p;
+
+    // Load params
+    ld.param.u64 q_abs_base, [param_q_abs];
+    ld.param.u64 q_pe_base, [param_q_pe];
+    ld.param.u64 kv_base, [param_kv];
+    ld.param.u64 v_out_base, [param_v_out];
+    ld.param.u32 n_ctx, [param_n_ctx];
+    ld.param.u32 kv_stride, [param_kv_stride];
+    ld.param.f32 scale, [param_scale];
+
+    // Thread identity
+    mov.u32 head_id, %ctaid.x;       // blockIdx.x = head
+    mov.u32 tmp32, %ntid.x;          // blockDim.x = 32
+    mov.u32 warp_id, %tid.y;         // threadIdx.y = warp (0..3)
+    mov.u32 lane, %tid.x;            // threadIdx.x = lane (0..31)
+    // tid = warp_id * 32 + lane
+    mad.lo.u32 tid, warp_id, 32, lane;
+
+    // Offset Q_absorbed for this head: q_abs_base + head_id * 512 * 4
+    .reg .u64 q_abs_head, q_pe_head;
+    .reg .u32 head_off_abs, head_off_pe;
+    mul.lo.u32 head_off_abs, head_id, 2048;  // 512 * 4 bytes
+    cvt.u64.u32 tmp64, head_off_abs;
+    add.u64 q_abs_head, q_abs_base, tmp64;
+    mul.lo.u32 head_off_pe, head_id, 256;    // 64 * 4 bytes
+    cvt.u64.u32 tmp64, head_off_pe;
+    add.u64 q_pe_head, q_pe_base, tmp64;
+
+    // Initialize online softmax state
+    // kq_max = -FLT_MAX/2, kq_sum = 0
+    mov.f32 kq_max, 0fFF7FFFFF;  // -3.4e38 (approximate -FLT_MAX)
+    mov.f32 kq_sum, 0f00000000;  // 0.0
+
+    // V accumulator: 512 dims, distributed across 128 threads
+    // Each thread holds 512/128 = 4 V values
+    .reg .f32 v_acc0, v_acc1, v_acc2, v_acc3;
+    mov.f32 v_acc0, 0f00000000;
+    mov.f32 v_acc1, 0f00000000;
+    mov.f32 v_acc2, 0f00000000;
+    mov.f32 v_acc3, 0f00000000;
+
+    // Loop over KV positions: each iteration processes one KV position
+    // Each thread computes partial dot product, then warp-reduces
+    // tid handles KV positions: pos = loop_base + tid (128 threads = 128 positions/iter)
+    // But for small ctx (5 tokens), simpler: iterate 1 pos at a time per thread group
+    //
+    // Strategy: for each position j (0..n_ctx-1):
+    //   - All 128 threads collaborate on dot576
+    //   - Thread i computes partial sum over elements [i*4.5 .. (i+1)*4.5]
+    //   - Since 576/128 = 4.5 (not integer), we use: 128 threads x 5 elements = 640 > 576
+    //   - Better: 4 warps: warp 0-3 handle elements [w*144 .. (w+1)*144] of the dot
+    //   - Each warp: 32 lanes x 4-5 elements = covers 144 elements
+    //
+    // Simplification: 576 floats, 128 threads -> each thread handles 4 elements
+    // with some threads handling 5 (576 = 128*4 + 64 remainder)
+    // Or: all threads handle 5 elements, skip if idx >= 576
+    //
+    // Cleanest: 576 = 4*144 = 128*4 + 64. Let each thread handle ceil(576/128)=5 elements.
+
+    .reg .u32 j, elem_base;
+    .reg .u64 kv_col_base;
+    .reg .u32 kv_stride_bytes;
+    mul.lo.u32 kv_stride_bytes, kv_stride, 4;  // stride in bytes
+
+    mov.u32 j, 0;
+LOOP_CTX:
+    setp.ge.u32 p, j, n_ctx;
+    @p bra END_CTX;
+
+    // KV column base for position j: kv_base + j * kv_stride * 4
+    .reg .u32 col_off_u32;
+    .reg .u64 col_off;
+    mul.lo.u32 col_off_u32, j, kv_stride_bytes;
+    cvt.u64.u32 col_off, col_off_u32;
+    add.u64 kv_col_base, kv_base, col_off;
+
+    // Compute dot product: Q_absorbed[0:512] . K[0:512] + Q_pe[0:64] . K[512:576]
+    // Each thread handles elements: tid*4, tid*4+1, tid*4+2, tid*4+3 of the 512-dim part
+    // Plus some threads handle the 64-dim rope part
+    .reg .f32 partial_sum;
+    mov.f32 partial_sum, 0f00000000;
+
+    // Part 1: dot512 (Q_absorbed . K[0:512])
+    // Thread tid handles 4 elements starting at tid*4 (if tid*4 < 512)
+    .reg .u32 base_idx, byte_off;
+    mul.lo.u32 base_idx, tid, 4;  // tid * 4
+
+    // Only threads with base_idx < 512 participate in dot512
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra SKIP_DOT512;
+
+    // Load 4 Q_absorbed elements
+    .reg .f32 qa0, qa1, qa2, qa3;
+    .reg .u64 qa_addr, k_addr;
+    mul.lo.u32 byte_off, base_idx, 4;
+    cvt.u64.u32 tmp64, byte_off;
+    add.u64 qa_addr, q_abs_head, tmp64;
+    ld.global.f32 qa0, [qa_addr];
+    ld.global.f32 qa1, [qa_addr+4];
+    ld.global.f32 qa2, [qa_addr+8];
+    ld.global.f32 qa3, [qa_addr+12];
+
+    // Load 4 K elements at same offset
+    add.u64 k_addr, kv_col_base, tmp64;
+    ld.global.f32 kval, [k_addr];
+    fma.rn.f32 partial_sum, qa0, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+4];
+    fma.rn.f32 partial_sum, qa1, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+8];
+    fma.rn.f32 partial_sum, qa2, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+12];
+    fma.rn.f32 partial_sum, qa3, kval, partial_sum;
+
+SKIP_DOT512:
+
+    // Part 2: dot64 (Q_pe . K[512:576])
+    // 64 elements / 128 threads: only threads tid < 64 participate (0.5 elem/thread)
+    // Better: threads 0..63 each handle 1 element
+    // But we already used tid*4 for dot512. Use a second pass:
+    // Threads 0..63 handle the rope part (1 element each)
+    setp.lt.u32 p, tid, 64;
+    @!p bra SKIP_DOT64;
+
+    .reg .f32 qp_val, kp_val;
+    .reg .u64 qp_addr, kp_addr;
+    .reg .u32 pe_byte_off, k_pe_byte_off;
+    mul.lo.u32 pe_byte_off, tid, 4;       // tid * 4 bytes
+    cvt.u64.u32 tmp64, pe_byte_off;
+    add.u64 qp_addr, q_pe_head, tmp64;
+    ld.global.f32 qp_val, [qp_addr];
+
+    // K rope part starts at offset 512*4 = 2048 bytes into the KV column
+    add.u32 k_pe_byte_off, pe_byte_off, 2048;
+    cvt.u64.u32 tmp64, k_pe_byte_off;
+    add.u64 kp_addr, kv_col_base, tmp64;
+    ld.global.f32 kp_val, [kp_addr];
+    fma.rn.f32 partial_sum, qp_val, kp_val, partial_sum;
+
+SKIP_DOT64:
+
+    // Warp-reduce partial_sum within each warp
+    call (partial_sum), warp_reduce_sum_attn, (partial_sum);
+
+    // Cross-warp reduction: warp 0 lane 0 accumulates from warps 1-3
+    // Use shared memory for cross-warp communication
+    .shared .align 4 .f32 smem_scores[4];  // one per warp
+    // Each warp's lane 0 writes its reduced sum
+    setp.eq.u32 p, lane, 0;
+    @!p bra SKIP_WARP_WRITE;
+    // smem_scores[warp_id] = partial_sum
+    mul.lo.u32 tmp32, warp_id, 4;
+    cvt.u64.u32 tmp64, tmp32;
+    // Direct shared store
+    .reg .u32 smem_off;
+    mov.u32 smem_off, smem_scores;
+    add.u32 smem_off, smem_off, tmp32;
+    st.shared.f32 [smem_off], partial_sum;
+SKIP_WARP_WRITE:
+    bar.sync 0;
+
+    // Warp 0, lane 0 sums all 4 warp results and applies scale
+    .reg .f32 final_score;
+    mov.f32 final_score, 0f00000000;
+    setp.eq.u32 p, tid, 0;
+    @!p bra SKIP_FINAL_SUM;
+    .reg .f32 s0, s1, s2, s3;
+    ld.shared.f32 s0, [smem_scores];
+    ld.shared.f32 s1, [smem_scores+4];
+    ld.shared.f32 s2, [smem_scores+8];
+    ld.shared.f32 s3, [smem_scores+12];
+    add.f32 final_score, s0, s1;
+    add.f32 final_score, final_score, s2;
+    add.f32 final_score, final_score, s3;
+    mul.f32 final_score, final_score, scale;
+    // Broadcast score to all threads via shared memory
+    st.shared.f32 [smem_scores], final_score;
+SKIP_FINAL_SUM:
+    bar.sync 0;
+    ld.shared.f32 score, [smem_scores];
+
+    // Online softmax update (all threads do this identically)
+    mov.f32 old_max, kq_max;
+    max.f32 kq_max, kq_max, score;
+
+    // rescale = exp(old_max - new_max)
+    sub.f32 rescale, old_max, kq_max;
+    // Clamp to avoid exp underflow for very negative values
+    .reg .f32 neg_80;
+    mov.f32 neg_80, 0fC2A00000;  // -80.0
+    max.f32 rescale, rescale, neg_80;
+    ex2.approx.f32 rescale, rescale;  // exp2, need to convert: exp(x) = exp2(x/ln2)
+    // Actually: exp(x) = exp2(x * 1.4426950408) = exp2(x * log2(e))
+    // Fix: rescale = exp(old_max - kq_max)
+    sub.f32 rescale, old_max, kq_max;
+    mul.f32 rescale, rescale, 0f3FB8AA3B;  // * log2(e) = 1.4426950408
+    max.f32 rescale, rescale, neg_80;
+    ex2.approx.f32 rescale, rescale;
+
+    // exp_score = exp(score - kq_max)
+    sub.f32 exp_score, score, kq_max;
+    mul.f32 exp_score, exp_score, 0f3FB8AA3B;  // * log2(e)
+    max.f32 exp_score, exp_score, neg_80;
+    ex2.approx.f32 exp_score, exp_score;
+
+    // Update sum: kq_sum = kq_sum * rescale + exp_score
+    fma.rn.f32 kq_sum, kq_sum, rescale, exp_score;
+
+    // Rescale V accumulators
+    mul.f32 v_acc0, v_acc0, rescale;
+    mul.f32 v_acc1, v_acc1, rescale;
+    mul.f32 v_acc2, v_acc2, rescale;
+    mul.f32 v_acc3, v_acc3, rescale;
+
+    // Accumulate V: V_out += exp_score * V_j[0:512]
+    // Each thread handles 4 V elements at offset tid*4 (same as dot512 mapping)
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra SKIP_V_ACCUM;
+
+    .reg .f32 v0, v1, v2, v3;
+    .reg .u64 v_addr;
+    mul.lo.u32 byte_off, base_idx, 4;
+    cvt.u64.u32 tmp64, byte_off;
+    add.u64 v_addr, kv_col_base, tmp64;  // V = K[0:512] (same memory)
+    ld.global.f32 v0, [v_addr];
+    ld.global.f32 v1, [v_addr+4];
+    ld.global.f32 v2, [v_addr+8];
+    ld.global.f32 v3, [v_addr+12];
+
+    fma.rn.f32 v_acc0, exp_score, v0, v_acc0;
+    fma.rn.f32 v_acc1, exp_score, v1, v_acc1;
+    fma.rn.f32 v_acc2, exp_score, v2, v_acc2;
+    fma.rn.f32 v_acc3, exp_score, v3, v_acc3;
+
+SKIP_V_ACCUM:
+    bar.sync 0;
+
+    // Next position
+    add.u32 j, j, 1;
+    bra LOOP_CTX;
+
+END_CTX:
+
+    // Normalize: V_out = V_acc / kq_sum
+    // Avoid division by zero
+    .reg .f32 inv_sum;
+    .reg .pred pz;
+    setp.gt.f32 pz, kq_sum, 0f00000000;
+    @!pz mov.f32 inv_sum, 0f00000000;
+    @pz rcp.approx.f32 inv_sum, kq_sum;
+
+    mul.f32 v_acc0, v_acc0, inv_sum;
+    mul.f32 v_acc1, v_acc1, inv_sum;
+    mul.f32 v_acc2, v_acc2, inv_sum;
+    mul.f32 v_acc3, v_acc3, inv_sum;
+
+    // Store V_out: v_out_base + head_id * 512 * 4 + base_idx * 4
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra DONE;
+
+    .reg .u64 out_addr;
+    .reg .u32 out_off;
+    mul.lo.u32 out_off, head_id, 2048;  // head * 512 * 4
+    add.u32 out_off, out_off, byte_off;  // + element offset
+    cvt.u64.u32 tmp64, out_off;
+    add.u64 out_addr, v_out_base, tmp64;
+    st.global.f32 [out_addr], v_acc0;
+    st.global.f32 [out_addr+4], v_acc1;
+    st.global.f32 [out_addr+8], v_acc2;
+    st.global.f32 [out_addr+12], v_acc3;
+
+DONE:
+    ret;
+}
