@@ -71,7 +71,7 @@ contains
       type(attn_layer_t) :: l1
       l1 = eng%layers(1)
       call attn_scratch_alloc(eng%scratch, l1%n_embd, l1%q_lora_rank, &
-           l1%q_full, l1%kv_a_dim, l1%kv_lora_rank, l1%n_head, l1%out_dim)
+           l1%q_full, l1%kv_a_dim, l1%kv_lora_rank, l1%n_head, l1%out_dim, 64)
     end block
     allocate(eng%d_ping(eng%n_embd))
     allocate(eng%d_pong(eng%n_embd))
