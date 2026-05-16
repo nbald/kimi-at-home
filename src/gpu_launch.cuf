@@ -42,7 +42,7 @@ module gpu_launch
   type(c_ptr) :: cu_gemv_k = c_null_ptr
   logical :: loaded = .false.
 
-  public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_cleanup
+  public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s, gpu_launch_cleanup
   public :: gpu_launch_gemv_bench
 
 contains
@@ -93,6 +93,39 @@ contains
     args(5) = c_loc(c_nr)
 
     rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_null_ptr, args, c_null_ptr)
+  end subroutine
+
+  ! Stream-aware variant for CUDA graph capture
+  subroutine gpu_launch_gemv_s(d_w, d_q, d_y, nb, n_rows, stream)
+    integer(1), device, target, intent(in)    :: d_w(*)
+    integer(1), device, target, intent(in)    :: d_q(*)
+    real(4),    device, target, intent(inout) :: d_y(*)
+    integer, intent(in) :: nb, n_rows
+    integer(cuda_stream_kind), intent(in) :: stream
+
+    type(c_devptr) :: p_w, p_q, p_y
+    integer(c_int), target :: c_nb, c_nr
+    type(c_ptr), target :: cp_w, cp_q, cp_y
+    type(c_ptr) :: args(5), c_stream
+    integer(c_int) :: rc
+
+    p_w = c_devloc(d_w(1))
+    p_q = c_devloc(d_q(1))
+    p_y = c_devloc(d_y(1))
+    cp_w = transfer(p_w, cp_w)
+    cp_q = transfer(p_q, cp_q)
+    cp_y = transfer(p_y, cp_y)
+    c_nb = nb
+    c_nr = n_rows
+
+    args(1) = c_loc(cp_w)
+    args(2) = c_loc(cp_q)
+    args(3) = c_loc(cp_y)
+    args(4) = c_loc(c_nb)
+    args(5) = c_loc(c_nr)
+
+    c_stream = transfer(stream, c_stream)
+    rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
   end subroutine
 
   subroutine gpu_launch_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)

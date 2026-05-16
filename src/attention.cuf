@@ -278,6 +278,7 @@ contains
   ! All kernels on default stream → execute in order without sync.
 
   subroutine attn_forward(layer, d_hidden, d_output, pos, sc, cublas_h, stream)
+    use gpu_launch, only: gpu_launch_gemv_s
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_output(*)
@@ -296,14 +297,11 @@ contains
 
     call rms_norm_k<<<1, 256, 0, stream>>>(d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd)
     call q8_1_quant_k<<<nb_embd, 32, 0, stream>>>(sc%normed, sc%q8_embd, nb_embd)
-    call q8_0_q8_1_gemv_k<<<layer%q_lora_rank, dim3(WS,NWARPS,1), 0, stream>>>( &
-         layer%d_wq_a, sc%q8_embd, sc%qa, nb_embd, layer%q_lora_rank)
+    call gpu_launch_gemv_s(layer%d_wq_a, sc%q8_embd, sc%qa, nb_embd, layer%q_lora_rank, stream)
     call rms_norm_k<<<1, 256, 0, stream>>>(sc%qa, layer%d_q_a_norm, sc%qa_n, layer%q_lora_rank)
     call q8_1_quant_k<<<nb_qlr, 32, 0, stream>>>(sc%qa_n, sc%q8_qlr, nb_qlr)
-    call q8_0_q8_1_gemv_k<<<layer%q_full, dim3(WS,NWARPS,1), 0, stream>>>( &
-         layer%d_wq_b, sc%q8_qlr, sc%q, nb_qlr, layer%q_full)
-    call q8_0_q8_1_gemv_k<<<layer%kv_a_dim, dim3(WS,NWARPS,1), 0, stream>>>( &
-         layer%d_wkv_a, sc%q8_embd, sc%kv, nb_embd, layer%kv_a_dim)
+    call gpu_launch_gemv_s(layer%d_wq_b, sc%q8_qlr, sc%q, nb_qlr, layer%q_full, stream)
+    call gpu_launch_gemv_s(layer%d_wkv_a, sc%q8_embd, sc%kv, nb_embd, layer%kv_a_dim, stream)
     call rms_norm_k<<<1, 256, 0, stream>>>(sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank)
     call rope_neox_k<<<layer%n_head, 32, 0, stream>>>(sc%q(layer%qk_nope + 1), &
          layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
@@ -336,8 +334,7 @@ contains
       integer :: nb_kv
       nb_kv = layer%kv_lora_rank / QK
       call q8_1_quant_k<<<nb_kv, 32, 0, stream>>>(sc%kv_cmpr, sc%q8_qlr, nb_kv)
-      call q8_0_q8_1_gemv_k<<<layer%out_dim, dim3(WS,NWARPS,1), 0, stream>>>( &
-           layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim)
+      call gpu_launch_gemv_s(layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim, stream)
     end block
 
     ! --- 8. wo GEMV ---
@@ -345,8 +342,7 @@ contains
       integer :: nb_out
       nb_out = layer%out_dim / QK
       call q8_1_quant_k<<<nb_out, 32, 0, stream>>>(sc%v_out, sc%q8_out, nb_out)
-      call q8_0_q8_1_gemv_k<<<layer%n_embd, dim3(WS,NWARPS,1), 0, stream>>>( &
-           layer%d_wo, sc%q8_out, sc%wo_out, nb_out, layer%n_embd)
+      call gpu_launch_gemv_s(layer%d_wo, sc%q8_out, sc%wo_out, nb_out, layer%n_embd, stream)
     end block
 
     ! --- 9. Residual ---
