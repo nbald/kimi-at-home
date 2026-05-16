@@ -45,6 +45,7 @@ contains
       end do
     end do
 
+    ! CPU reference: Q8_0 x F32 (different algorithm, includes Q8_1 quant error)
     call q8_0_matvec_f32(h_w, h_x, N_COLS, N_ROWS, h_y_cpu)
 
     allocate(d_w(total_bytes), d_x(N_COLS), d_y(N_ROWS))
@@ -56,20 +57,85 @@ contains
     istat = cudaDeviceSynchronize()
     h_y_gpu = d_y
 
+    ! --- Numerical verification: CPU Q8_0 x Q8_1 reference (same algorithm as GPU) ---
     block
-      real(real32) :: max_abs_err, max_signal, norm_err
-      max_abs_err = maxval(abs(h_y_gpu(1:N_ROWS) - h_y_cpu(1:N_ROWS)))
-      max_signal = maxval(abs(h_y_cpu(1:N_ROWS)))
-      norm_err = max_abs_err / max_signal
+      real(real32), allocatable :: h_y_q8ref(:)
+      integer(int8), allocatable :: q8_qs(:)
+      real(real32), allocatable :: q8_d(:)
+      real(real32) :: amax, d, id, dot
+      integer(int32) :: sumi, scale_bits
+      integer :: brow, bib, bj, boff, bbase
+      real(real32) :: max_err_f32, max_err_q8, max_sig, ne_f32, ne_q8
+      integer :: worst_row
+      real(real32) :: worst_err
 
-      write(*, '(a,es10.3,a,es10.3)') '  synthetic max_abs_err=', max_abs_err, &
-        '  norm_err=', norm_err
-      write(*, '(a,f12.4,a,f12.4)') '  cpu y[1]=', h_y_cpu(1), '  gpu y[1]=', h_y_gpu(1)
+      allocate(h_y_q8ref(N_ROWS), q8_qs(N_COLS), q8_d(NB))
 
-      if (norm_err > 0.02) then
-        write(*, '(a)') 'FAIL: synthetic Q8_0 GEMV'
+      ! Q8_1 quantize on CPU (matches GPU q8_1_quant_k)
+      do bib = 0, NB - 1
+        bbase = bib * Q8_0_BLOCK_SIZE
+        amax = 0.0
+        do bj = 1, Q8_0_BLOCK_SIZE
+          amax = max(amax, abs(h_x(bbase + bj)))
+        end do
+        d = amax / 127.0
+        q8_d(bib + 1) = d
+        if (amax > 0.0) then
+          id = 127.0 / amax
+        else
+          id = 0.0
+        end if
+        do bj = 1, Q8_0_BLOCK_SIZE
+          q8_qs(bbase + bj) = int(nint(h_x(bbase + bj) * id), int8)
+        end do
+      end do
+
+      ! Q8_0 x Q8_1 matvec on CPU (same int8 x int8 dot as GPU dp4a)
+      do brow = 0, N_ROWS - 1
+        dot = 0.0
+        do bib = 0, NB - 1
+          boff = brow * (NB * Q8_0_BLOCK_BYTES) + bib * Q8_0_BLOCK_BYTES
+          scale_bits = ior(iand(int(h_w(boff+1), int32), 255), &
+                          ishft(iand(int(h_w(boff+2), int32), 255), 8))
+          sumi = 0
+          do bj = 1, Q8_0_BLOCK_SIZE
+            sumi = sumi + int(h_w(boff + 2 + bj), int32) * int(q8_qs(bib*Q8_0_BLOCK_SIZE + bj), int32)
+          end do
+          dot = dot + fp16_to_real32_bits(scale_bits) * q8_d(bib + 1) * real(sumi, real32)
+        end do
+        h_y_q8ref(brow + 1) = dot
+      end do
+
+      max_sig = maxval(abs(h_y_q8ref(1:N_ROWS)))
+      max_err_f32 = maxval(abs(h_y_gpu(1:N_ROWS) - h_y_cpu(1:N_ROWS)))
+      max_err_q8 = maxval(abs(h_y_gpu(1:N_ROWS) - h_y_q8ref(1:N_ROWS)))
+      ne_f32 = max_err_f32 / max_sig
+      ne_q8 = max_err_q8 / max_sig
+
+      worst_err = 0.0
+      worst_row = 1
+      do brow = 1, N_ROWS
+        if (abs(h_y_gpu(brow) - h_y_q8ref(brow)) > worst_err) then
+          worst_err = abs(h_y_gpu(brow) - h_y_q8ref(brow))
+          worst_row = brow
+        end if
+      end do
+
+      write(*, '(a)') '  --- Numerical verification ---'
+      write(*, '(a,es10.3)') '  vs F32 ref (includes Q8_1 quant err): norm_err=', ne_f32
+      write(*, '(a,es10.3)') '  vs Q8_1 ref (same algorithm):         norm_err=', ne_q8
+      write(*, '(a,es10.3,a,i0)') '  worst abs_err vs Q8_1 ref: ', worst_err, ' at row ', worst_row
+      write(*, '(a,f14.6,a,f14.6,a,f14.6)') '  row ', &
+        h_y_q8ref(worst_row), ' (cpu_q8)  ', h_y_gpu(worst_row), ' (gpu)  ', &
+        h_y_cpu(worst_row), ' (cpu_f32)'
+
+      if (ne_q8 > 1.0e-3) then
+        write(*, '(a,es10.3,a)') 'FAIL: GPU vs CPU Q8_1 norm_err=', ne_q8, ' > 1e-3'
         error stop
       end if
+      write(*, '(a)') '  Q8_1 numerical match: PASS (FP32 accumulation order diff expected)'
+
+      deallocate(h_y_q8ref, q8_qs, q8_d)
     end block
 
     call q8_0_gemv_bench(d_w, d_x, d_y, N_COLS, N_ROWS, 100, elapsed_ms)
@@ -243,6 +309,71 @@ contains
         call model_unload(m)
         error stop
       end if
+    end block
+
+    ! --- Real weights: Q8_1 reference check ---
+    block
+      real(real32), allocatable :: h_y_q8ref(:)
+      integer(int8), allocatable :: q8_qs(:)
+      real(real32), allocatable :: q8_d(:)
+      real(real32) :: amax, dd, id, dot, ne_q8, worst_err
+      integer(int32) :: sumi, sbits
+      integer :: brow, bib, bj, boff, bbase, worst_row
+
+      allocate(h_y_q8ref(n_rows), q8_qs(n_cols), q8_d(nb))
+
+      do bib = 0, nb - 1
+        bbase = bib * Q8_0_BLOCK_SIZE
+        amax = 0.0
+        do bj = 1, Q8_0_BLOCK_SIZE
+          amax = max(amax, abs(h_x(bbase + bj)))
+        end do
+        dd = amax / 127.0
+        q8_d(bib + 1) = dd
+        if (amax > 0.0) then
+          id = 127.0 / amax
+        else
+          id = 0.0
+        end if
+        do bj = 1, Q8_0_BLOCK_SIZE
+          q8_qs(bbase + bj) = int(nint(h_x(bbase + bj) * id), int8)
+        end do
+      end do
+
+      do brow = 0, n_rows - 1
+        dot = 0.0
+        do bib = 0, nb - 1
+          boff = brow * (nb * Q8_0_BLOCK_BYTES) + bib * Q8_0_BLOCK_BYTES
+          sbits = ior(iand(int(h_w(boff+1), int32), 255), &
+                      ishft(iand(int(h_w(boff+2), int32), 255), 8))
+          sumi = 0
+          do bj = 1, Q8_0_BLOCK_SIZE
+            sumi = sumi + int(h_w(boff+2+bj), int32) * int(q8_qs(bib*Q8_0_BLOCK_SIZE+bj), int32)
+          end do
+          dot = dot + fp16_to_real32_bits(sbits) * q8_d(bib+1) * real(sumi, real32)
+        end do
+        h_y_q8ref(brow + 1) = dot
+      end do
+
+      worst_err = 0.0; worst_row = 1
+      do brow = 1, n_rows
+        if (abs(h_y_gpu(brow) - h_y_q8ref(brow)) > worst_err) then
+          worst_err = abs(h_y_gpu(brow) - h_y_q8ref(brow))
+          worst_row = brow
+        end if
+      end do
+      ne_q8 = worst_err / max(maxval(abs(h_y_q8ref(1:n_rows))), 1.0e-6)
+
+      write(*, '(a)') '  --- Real weights numerical verification ---'
+      write(*, '(a,es10.3)') '  vs Q8_1 ref (same algo): norm_err=', ne_q8
+      write(*, '(a,es10.3,a,i0)') '  worst abs_err: ', worst_err, ' at row ', worst_row
+
+      if (ne_q8 > 1.0e-3) then
+        write(*, '(a)') 'FAIL: real Q8_1 numerical check'
+        error stop
+      end if
+      write(*, '(a)') '  real Q8_1 numerical match: PASS'
+      deallocate(h_y_q8ref, q8_qs, q8_d)
     end block
 
     call q8_0_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, 200, elapsed_ms)
