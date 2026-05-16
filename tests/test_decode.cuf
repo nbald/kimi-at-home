@@ -702,7 +702,7 @@ contains
     ! Total: 63 + 20 = 83 per worker. See moe.f90 get_expert_candidates.
     block
       integer, parameter :: EPN = 96, LOCAL_PER_W = 63, OVL_START = 33
-      integer, parameter :: CROSS_PER_NODE = 5
+      integer, parameter :: CROSS_PER_NODE = 6
       integer :: node_id, socket_id
       node_id = (w_id - 1) / 2        ! 0-based node
       socket_id = mod(w_id - 1, 2)    ! 0 or 1
@@ -748,7 +748,8 @@ contains
       integer(c_intptr_t) :: base_addr
 
       total_bytes = int(total_gate + total_up + total_down, c_size_t)
-      write(shm_path, '(a,i0,a)') '/dev/shm/kimi-w', w_id - 1, '-experts.bin'
+      write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', mod(w_id - 1, 2), &
+           '/kimi-w', w_id - 1, '-experts.bin'
 
       shm_cache = mmap_open_populate(trim(shm_path))
       cache_hit = (int(shm_cache%len, int64) == total_gate + total_up + total_down)

@@ -184,7 +184,7 @@ contains
 
     integer, parameter :: EPN = 96, LOCAL_PER_W = 63
     integer, parameter :: OVL_START = 33  ! worker 1 starts at local 33
-    integer, parameter :: CROSS_PER_W = 20, CROSS_PER_NODE = 5
+    integer, parameter :: CROSS_PER_W = 18, CROSS_PER_NODE = 6
     integer :: node, local, w0, w1, foreign_node, fw, fl, cn
     integer :: cross_start, cross_local_base
 
