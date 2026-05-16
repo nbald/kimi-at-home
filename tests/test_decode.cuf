@@ -696,21 +696,23 @@ contains
     my_rflag_cp = c_ptr_add(rflag_cp, int(w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
-    ! Expert ownership: 83/worker with intra-node overlap.
-    ! Node k owns experts [k*96..(k+1)*96-1].
-    ! Worker 2k (socket 0) has locals 0-82 = experts k*96..k*96+82
-    ! Worker 2k+1 (socket 1) has locals 13-95 = experts k*96+13..k*96+95
+    ! Expert ownership: 83/worker = 63 local + 20 cross-node.
+    ! Local: node k experts [k*96..], worker 2k has [0..62], worker 2k+1 has [33..95].
+    ! Cross: 5 popular experts from each of 3 foreign nodes = 15 (+ 5 pad = 20 cross).
+    ! Total: 63 + 20 = 83 per worker. See moe.f90 get_expert_candidates.
     block
-      integer, parameter :: EPN = 96, EPW = 83, OVL_START = 13
+      integer, parameter :: EPN = 96, LOCAL_PER_W = 63, OVL_START = 33
+      integer, parameter :: CROSS_PER_NODE = 5
       integer :: node_id, socket_id
       node_id = (w_id - 1) / 2        ! 0-based node
       socket_id = mod(w_id - 1, 2)    ! 0 or 1
       if (socket_id == 0) then
-        my_first_expert = node_id * EPN         ! starts at local 0
+        my_first_expert = node_id * EPN
       else
-        my_first_expert = node_id * EPN + OVL_START  ! starts at local 13
+        my_first_expert = node_id * EPN + OVL_START
       end if
-      my_n_local = EPW
+      my_n_local = LOCAL_PER_W
+      ! Note: cross-node experts loaded separately after local experts
     end block
 
     ! Per-expert byte sizes
