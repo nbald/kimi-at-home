@@ -37,7 +37,7 @@ module attention
 
   public :: attn_load_layer, attn_free_layer
   public :: rms_norm_gpu
-  public :: attn_q_proj
+  public :: attn_q_proj, attn_forward
 
 contains
 
@@ -190,6 +190,157 @@ contains
     call q8_gemv(layer%d_wq_b, d_qa_normed, d_q_out, layer%q_lora_rank, layer%q_full)
 
     deallocate(d_normed, d_qa, d_qa_normed)
+  end subroutine
+
+  ! --- RoPE NEOX kernel ---
+  ! Reference: ggml rope_neox, ktransformers rope.hpp
+  ! Pairs: (i, i+dim/2) for i=0..dim/2-1
+  ! out[i]       = x[i]*cos - x[i+half]*sin
+  ! out[i+half]  = x[i]*sin + x[i+half]*cos
+  ! Handles n_heads slices at given stride (for strided Q layout).
+  attributes(global) subroutine rope_neox_k(x, n_dim, n_heads, stride, pos, theta)
+    real(4), intent(inout) :: x(*)
+    integer, value :: n_dim, n_heads, stride, pos
+    real(4), value :: theta
+    integer :: h, i, half, base
+    real(4) :: freq, angle, cs, sn, a, b
+
+    h = blockIdx%x - 1
+    if (h >= n_heads) return
+    half = n_dim / 2
+    i = threadIdx%x - 1
+    if (i >= half) return
+
+    base = h * stride
+    freq = 1.0 / (theta ** (real(2 * i) / real(n_dim)))
+    angle = real(pos) * freq
+    cs = cos(angle)
+    sn = sin(angle)
+    a = x(base + i + 1)
+    b = x(base + half + i + 1)
+    x(base + i + 1)        = a * cs - b * sn
+    x(base + half + i + 1) = a * sn + b * cs
+  end subroutine
+
+  ! --- Full MLA forward pass for single token ---
+  ! Reference: llama.cpp deepseek2.cpp build_arch_graph (absorption path)
+  !            ktransformers modeling_deepseek_v3.py DeepseekV3Attention.forward
+  !
+  ! Pipeline:
+  !   1. RMSNorm(hidden)
+  !   2. Q path: wq_a → norm → wq_b → split nope/rope → RoPE(rope)
+  !   3. KV path: wkv_a → split cmpr/kpe → norm(cmpr) → RoPE(kpe)
+  !   4. Absorb: wk_b^T @ q_nope per head → [512] per head
+  !   5. Attention: Q_absorbed·K / scale → softmax → ·V (trivial for 1 token)
+  !   6. wv_b decompress: wv_b^T @ attn_out per head → [v_head] per head
+  !   7. Output: wo @ flatten → [n_embd]
+  !   8. Residual: output + hidden
+
+  subroutine attn_forward(layer, d_hidden, d_output, pos)
+    type(attn_layer_t), intent(in) :: layer
+    real(4), device, intent(inout) :: d_hidden(*)
+    real(4), device, intent(out)   :: d_output(*)
+    integer, intent(in) :: pos
+
+    integer :: h, head_k, head_wk_bytes, head_vb_bytes, istat
+    integer :: q_off, a_off, wk_off
+    real(4), device, allocatable :: d_normed(:), d_q(:)
+    real(4), device, allocatable :: d_kv(:), d_kv_cmpr(:)
+    real(4), device, allocatable :: d_absorbed(:), d_v_out(:), d_wo_out(:)
+
+    head_k = layer%qk_nope + layer%qk_rope
+
+    ! --- Step 1: RMSNorm ---
+    allocate(d_normed(layer%n_embd))
+    call rms_norm_gpu(d_hidden, layer%d_attn_norm, d_normed, layer%n_embd)
+
+    ! --- Step 2: Q projection ---
+    allocate(d_q(layer%q_full))
+    call attn_q_proj_from_normed(layer, d_normed, d_q)
+
+    ! --- Step 3: KV projection ---
+    allocate(d_kv(layer%kv_a_dim))
+    allocate(d_kv_cmpr(layer%kv_lora_rank))
+    call q8_gemv(layer%d_wkv_a, d_normed, d_kv, layer%n_embd, layer%kv_a_dim)
+    deallocate(d_normed)
+
+    ! RMSNorm on kv_cmpr (first 512 of 576)
+    call rms_norm_gpu(d_kv, layer%d_kv_a_norm, d_kv_cmpr, layer%kv_lora_rank)
+
+    ! --- Step 4: RoPE on q_pe and k_pe ---
+    ! q_pe: 64 heads × 64 dims, at offset qk_nope within each head's 192-dim block
+    ! k_pe: 1 head × 64 dims, at offset kv_lora_rank (512) in d_kv
+    call rope_neox_k<<<layer%n_head, 32>>>(d_q(layer%qk_nope + 1), &
+         layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
+    istat = cudaDeviceSynchronize()
+    call rope_neox_k<<<1, 32>>>(d_kv(layer%kv_lora_rank + 1), &
+         layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
+    istat = cudaDeviceSynchronize()
+
+    ! --- Step 5: wk_b absorption ---
+    ! Per head: absorbed[h] = wk_b[h]^T @ q_nope[h], [128]→[512]
+    allocate(d_absorbed(layer%kv_lora_rank * layer%n_head))
+    head_wk_bytes = layer%kv_lora_rank * (layer%qk_nope / QK8) * BB8
+    do h = 0, layer%n_head - 1
+      q_off  = h * head_k + 1
+      wk_off = h * head_wk_bytes + 1
+      a_off  = h * layer%kv_lora_rank + 1
+      call q8_gemv(layer%d_wk_b(wk_off:), d_q(q_off:), &
+                   d_absorbed(a_off:), layer%qk_nope, layer%kv_lora_rank)
+    end do
+
+    ! --- Step 6: Attention (single token → trivial) ---
+    ! For 1 token: softmax([score]) = 1.0, output = V for all heads.
+    ! V = d_kv_cmpr [512]. All heads see the same V (MQA).
+    ! Full attention with dot product is unnecessary here but the
+    ! wv_b decompress step below handles the V→output projection.
+
+    ! --- Step 7: wv_b decompress ---
+    ! All heads share the same V = kv_cmpr_normed [512].
+    ! wv_b stored as [512, v_head*n_head] = [512, 8192] Q8_0.
+    ! One GEMV for all 8192 output rows (same input V).
+    allocate(d_v_out(layer%out_dim))
+    call q8_gemv(layer%d_wv_b, d_kv_cmpr, d_v_out, &
+                 layer%kv_lora_rank, layer%out_dim)
+
+    deallocate(d_q, d_kv, d_kv_cmpr, d_absorbed)
+
+    ! --- Step 8: Output projection ---
+    allocate(d_wo_out(layer%n_embd))
+    call q8_gemv(layer%d_wo, d_v_out, d_wo_out, layer%out_dim, layer%n_embd)
+    deallocate(d_v_out)
+
+    ! --- Step 9: Residual add ---
+    call vec_add_k<<<(layer%n_embd + 255) / 256, 256>>>( &
+         d_hidden, d_wo_out, d_output, layer%n_embd)
+    istat = cudaDeviceSynchronize()
+
+    deallocate(d_wo_out)
+  end subroutine
+
+  ! Vector add kernel: y = a + b
+  attributes(global) subroutine vec_add_k(a, b, y, n)
+    real(4), intent(in)  :: a(*), b(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n
+    integer :: i
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n) y(i) = a(i) + b(i)
+  end subroutine
+
+  ! Q projection from already-normed input (avoids double RMSNorm in forward)
+  subroutine attn_q_proj_from_normed(layer, d_normed, d_q_out)
+    type(attn_layer_t), intent(in) :: layer
+    real(4), device, intent(in)    :: d_normed(*)
+    real(4), device, intent(out)   :: d_q_out(*)
+    real(4), device, allocatable :: d_qa(:), d_qa_normed(:)
+
+    allocate(d_qa(layer%q_lora_rank))
+    allocate(d_qa_normed(layer%q_lora_rank))
+    call q8_gemv(layer%d_wq_a, d_normed, d_qa, layer%n_embd, layer%q_lora_rank)
+    call rms_norm_gpu(d_qa, layer%d_q_a_norm, d_qa_normed, layer%q_lora_rank)
+    call q8_gemv(layer%d_wq_b, d_qa_normed, d_q_out, layer%q_lora_rank, layer%q_full)
+    deallocate(d_qa, d_qa_normed)
   end subroutine
 
   ! --- Private helpers ---

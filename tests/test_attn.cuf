@@ -43,6 +43,9 @@ program test_attn
   ! --- Test 3: Q projection ---
   call test_q_proj(layer, mdl)
 
+  ! --- Test 4: Full forward pass ---
+  call test_forward(layer)
+
   call attn_free_layer(layer)
   call model_unload(mdl)
   write(*,'(a)') 'PASS'
@@ -162,6 +165,95 @@ contains
 
     ! CPU reference check on first few rows of wq_a
     call verify_q_a_cpu(lay, m, h_in)
+
+    deallocate(h_in, h_out, d_in, d_out)
+  end subroutine
+
+  subroutine test_forward(lay)
+    type(attn_layer_t), intent(in) :: lay
+    real(4), allocatable :: h_in(:), h_out(:)
+    real(4), device, allocatable :: d_in(:), d_out(:)
+    real(4) :: norm_in, norm_out, max_abs, cos_sim, dot_io
+    integer :: j
+
+    allocate(h_in(lay%n_embd))
+    do j = 1, lay%n_embd
+      h_in(j) = sin(real(j) * 0.01)
+    end do
+
+    norm_in = 0.0
+    do j = 1, lay%n_embd
+      norm_in = norm_in + h_in(j) * h_in(j)
+    end do
+    norm_in = sqrt(norm_in)
+
+    allocate(d_in(lay%n_embd), d_out(lay%n_embd))
+    d_in = h_in
+
+    call attn_forward(lay, d_in, d_out, 0)
+
+    allocate(h_out(lay%n_embd))
+    h_out = d_out
+
+    max_abs = 0.0
+    norm_out = 0.0
+    dot_io = 0.0
+    do j = 1, lay%n_embd
+      if (h_out(j) /= h_out(j)) then
+        write(*,'(a,i0,a)') 'FAIL: NaN at forward_out[', j, ']'
+        error stop
+      end if
+      if (abs(h_out(j)) > max_abs) max_abs = abs(h_out(j))
+      norm_out = norm_out + h_out(j) * h_out(j)
+      dot_io = dot_io + h_in(j) * h_out(j)
+    end do
+    norm_out = sqrt(norm_out)
+    cos_sim = dot_io / (norm_in * norm_out + 1.0e-12)
+
+    write(*,'(a,f10.4,a,f10.4,a,f8.5)') &
+      '  forward: L2_out=', norm_out, '  max=', max_abs, '  cos(in,out)=', cos_sim
+
+    if (norm_out < 1.0e-6) then
+      write(*,'(a)') 'FAIL: forward output is all zeros'
+      error stop
+    end if
+    if (max_abs > 10000.0) then
+      write(*,'(a,f12.4)') 'FAIL: forward output diverged, max=', max_abs
+      error stop
+    end if
+
+    ! Output should differ from input (attention adds non-trivial contribution)
+    block
+      real(4) :: diff_norm
+      diff_norm = 0.0
+      do j = 1, lay%n_embd
+        diff_norm = diff_norm + (h_out(j) - h_in(j))**2
+      end do
+      diff_norm = sqrt(diff_norm)
+      write(*,'(a,f10.4)') '  attn contribution L2=', diff_norm
+      if (diff_norm < 1.0e-6) then
+        write(*,'(a)') 'FAIL: forward output == input (attention did nothing)'
+        error stop
+      end if
+    end block
+
+    ! Verify input unchanged on second call with different input
+    block
+      real(4) :: h_out2(lay%n_embd)
+      h_in = h_in * 0.5
+      d_in = h_in
+      call attn_forward(lay, d_in, d_out, 0)
+      h_out2 = d_out
+      if (maxval(abs(h_out2 - h_out)) < 1.0e-6) then
+        write(*,'(a)') 'FAIL: forward output unchanged after input change'
+        error stop
+      end if
+    end block
+
+    write(*,'(a)') '  PASS forward'
+    write(*,'(a,6(f8.4,a))') '  out[1:6]: ', &
+      h_out(1), ', ', h_out(2), ', ', h_out(3), ', ', &
+      h_out(4), ', ', h_out(5), ', ', h_out(6), ''
 
     deallocate(h_in, h_out, d_in, d_out)
   end subroutine
