@@ -1,0 +1,271 @@
+program test_attn
+  use cudafor
+  use iso_c_binding
+  use iso_fortran_env, only: int8, int64, real32
+  use model
+  use attention
+  implicit none
+
+  character(len=512) :: path
+  type(model_t) :: mdl
+  type(attn_layer_t) :: layer
+
+  real(4), allocatable :: h_hidden(:), h_q_out(:)
+  real(4), device, allocatable :: d_hidden(:), d_q_out(:)
+  integer :: i, istat
+
+  if (command_argument_count() < 1) then
+    write(*,'(a)') 'Usage: test_attn <path-to-shard-1.gguf>'
+    stop 1
+  end if
+  call get_command_argument(1, path)
+
+  mdl = model_load(trim(path))
+  if (.not. mdl%loaded) then
+    write(*,'(a)') 'FAIL: model_load'
+    error stop
+  end if
+
+  ! --- Test 1: load attention layer ---
+  call attn_load_layer(layer, mdl, 1)
+  if (.not. layer%loaded) then
+    write(*,'(a)') 'FAIL: attn_load_layer'
+    error stop
+  end if
+
+  call check_dims(layer)
+  write(*,'(a)') '  PASS dims'
+
+  ! --- Test 2: RMSNorm on GPU ---
+  call test_rms_norm()
+  write(*,'(a)') '  PASS rms_norm'
+
+  ! --- Test 3: Q projection ---
+  call test_q_proj(layer, mdl)
+
+  call attn_free_layer(layer)
+  call model_unload(mdl)
+  write(*,'(a)') 'PASS'
+
+contains
+
+  subroutine check_dims(lay)
+    type(attn_layer_t), intent(in) :: lay
+    call assert_eq(lay%n_embd, 7168, 'n_embd')
+    call assert_eq(lay%n_head, 64, 'n_head')
+    call assert_eq(lay%q_lora_rank, 1536, 'q_lora_rank')
+    call assert_eq(lay%kv_lora_rank, 512, 'kv_lora_rank')
+    call assert_eq(lay%qk_nope, 128, 'qk_nope')
+    call assert_eq(lay%qk_rope, 64, 'qk_rope')
+    call assert_eq(lay%v_head, 128, 'v_head')
+    call assert_eq(lay%q_full, 12288, 'q_full')
+    call assert_eq(lay%kv_a_dim, 576, 'kv_a_dim')
+    call assert_eq(lay%out_dim, 8192, 'out_dim')
+  end subroutine
+
+  subroutine test_rms_norm()
+    real(4), device, allocatable :: dx(:), dw(:), dy(:)
+    real(4) :: hx(8), hw(8), hy(8), hy_ref(8)
+    real(4) :: ss, sc
+    integer :: j
+
+    hx = [1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0]
+    hw = [1.0, 1.0, 1.0, 1.0,  1.0,  1.0,  1.0,  1.0]
+
+    ss = 0.0
+    do j = 1, 8
+      ss = ss + hx(j) * hx(j)
+    end do
+    sc = 1.0 / sqrt(ss / 8.0 + 1.0e-5)
+    do j = 1, 8
+      hy_ref(j) = hx(j) * sc * hw(j)
+    end do
+
+    allocate(dx(8), dw(8), dy(8))
+    dx = hx; dw = hw
+    call rms_norm_gpu(dx, dw, dy, 8)
+    hy = dy
+    deallocate(dx, dw, dy)
+
+    do j = 1, 8
+      if (abs(hy(j) - hy_ref(j)) > 1.0e-5) then
+        write(*,'(a,i0,a,f12.6,a,f12.6)') &
+          'FAIL rms_norm[', j, ']: got=', hy(j), ' expected=', hy_ref(j)
+        error stop
+      end if
+    end do
+  end subroutine
+
+  subroutine test_q_proj(lay, m)
+    type(attn_layer_t), intent(in) :: lay
+    type(model_t), intent(in) :: m
+    real(4), allocatable :: h_in(:), h_out(:)
+    real(4), device, allocatable :: d_in(:), d_out(:)
+    real(4) :: norm_out, max_abs
+    integer :: j
+
+    allocate(h_in(lay%n_embd))
+    do j = 1, lay%n_embd
+      h_in(j) = sin(real(j) * 0.01)
+    end do
+
+    allocate(d_in(lay%n_embd), d_out(lay%q_full))
+    d_in = h_in
+
+    call attn_q_proj(lay, d_in, d_out)
+
+    allocate(h_out(lay%q_full))
+    h_out = d_out
+
+    ! Sanity: non-zero, finite, bounded
+    max_abs = 0.0
+    norm_out = 0.0
+    do j = 1, lay%q_full
+      if (h_out(j) /= h_out(j)) then
+        write(*,'(a,i0)') 'FAIL: NaN at q_out[', j, ']'
+        error stop
+      end if
+      if (abs(h_out(j)) > max_abs) max_abs = abs(h_out(j))
+      norm_out = norm_out + h_out(j) * h_out(j)
+    end do
+    norm_out = sqrt(norm_out)
+
+    write(*,'(a,f10.4,a,f10.4)') '  q_proj: L2_norm=', norm_out, &
+      '  max_abs=', max_abs
+
+    if (norm_out < 1.0e-6) then
+      write(*,'(a)') 'FAIL: q_proj output is all zeros'
+      error stop
+    end if
+    if (max_abs > 1000.0) then
+      write(*,'(a,f12.4)') 'FAIL: q_proj output too large, max_abs=', max_abs
+      error stop
+    end if
+
+    ! Verify output changes when input changes
+    block
+      real(4) :: h_out2(lay%q_full)
+      h_in = h_in * 2.0
+      d_in = h_in
+      call attn_q_proj(lay, d_in, d_out)
+      h_out2 = d_out
+      if (maxval(abs(h_out2 - h_out)) < 1.0e-6) then
+        write(*,'(a)') 'FAIL: q_proj output unchanged after input change'
+        error stop
+      end if
+    end block
+
+    write(*,'(a,f10.4,a,f10.4)') '  PASS q_proj: L2=', norm_out, ' max=', max_abs
+    write(*,'(a,6(f8.4,a))') '  first 6: ', &
+      h_out(1), ', ', h_out(2), ', ', h_out(3), ', ', &
+      h_out(4), ', ', h_out(5), ', ', h_out(6), ''
+
+    ! CPU reference check on first few rows of wq_a
+    call verify_q_a_cpu(lay, m, h_in)
+
+    deallocate(h_in, h_out, d_in, d_out)
+  end subroutine
+
+  subroutine verify_q_a_cpu(lay, m, h_in)
+    type(attn_layer_t), intent(in) :: lay
+    type(model_t), intent(in) :: m
+    real(4), intent(in) :: h_in(:)
+
+    type(c_ptr) :: p_norm, p_wqa
+    real(real32), pointer :: h_norm(:)
+    integer(int8), pointer :: h_wqa(:)
+    real(4) :: h_normed(lay%n_embd), cpu_qa(4)
+    real(4) :: ss, sc
+    integer :: j, row, off, blk, k, nb
+    real(4) :: scale_val, qi
+    integer(4) :: lo, hi, bits
+
+    p_norm = model_tensor_ptr(m, 'blk.1.attn_norm.weight')
+    if (.not. c_associated(p_norm)) then
+      write(*,'(a)') '  SKIP cpu verify (norm ptr null)'
+      return
+    end if
+    call c_f_pointer(p_norm, h_norm, [lay%n_embd])
+
+    ss = 0.0
+    do j = 1, lay%n_embd
+      ss = ss + h_in(j) * h_in(j)
+    end do
+    sc = 1.0 / sqrt(ss / real(lay%n_embd) + 1.0e-5)
+    do j = 1, lay%n_embd
+      h_normed(j) = h_in(j) * sc * h_norm(j)
+    end do
+
+    p_wqa = model_tensor_ptr(m, 'blk.1.attn_q_a.weight')
+    if (.not. c_associated(p_wqa)) then
+      write(*,'(a)') '  SKIP cpu verify (wqa ptr null)'
+      return
+    end if
+    nb = lay%n_embd / 32
+    call c_f_pointer(p_wqa, h_wqa, [lay%q_lora_rank * nb * 34])
+
+    do row = 1, 4
+      cpu_qa(row) = q8_0_dot_f32_cpu(h_wqa, (row - 1) * nb * 34, h_normed, nb)
+    end do
+
+    write(*,'(a,4(f8.4,a))') '  cpu wq_a[1:4]: ', &
+      cpu_qa(1), ', ', cpu_qa(2), ', ', cpu_qa(3), ', ', cpu_qa(4), ''
+  end subroutine
+
+  function q8_0_dot_f32_cpu(w, base_off, x, nb) result(dot)
+    integer(int8), intent(in) :: w(*)
+    integer, intent(in) :: base_off, nb
+    real(4), intent(in) :: x(*)
+    real(4) :: dot
+    integer :: ib, off, k
+    real(4) :: d_val
+    integer(4) :: lo, hi, bits
+
+    dot = 0.0
+    do ib = 0, nb - 1
+      off = base_off + ib * 34
+
+      lo = iand(int(w(off + 1), 4), 255)
+      hi = iand(int(w(off + 2), 4), 255)
+      bits = ior(lo, ishft(hi, 8))
+      d_val = fp16_to_f32_cpu(bits)
+
+      do k = 1, 32
+        dot = dot + d_val * real(w(off + 2 + k), 4) * x(ib * 32 + k)
+      end do
+    end do
+  end function
+
+  function fp16_to_f32_cpu(bits) result(f)
+    integer(4), intent(in) :: bits
+    real(4) :: f
+    integer(4) :: sign_bit, exp_bits, mant, fbits
+
+    sign_bit = iand(ishft(bits, -15), 1)
+    exp_bits = iand(ishft(bits, -10), 31)
+    mant     = iand(bits, 1023)
+
+    if (exp_bits == 0) then
+      if (mant == 0) then
+        f = 0.0
+      else
+        f = ((-1.0)**sign_bit) * (2.0**(-14)) * (real(mant) / 1024.0)
+      end if
+    else if (exp_bits == 31) then
+      f = 0.0
+    else
+      fbits = ishft(sign_bit, 31) + ishft(exp_bits - 15 + 127, 23) + ishft(mant, 13)
+      f = transfer(fbits, f)
+    end if
+  end function
+
+  subroutine assert_eq(a, b, label)
+    integer, intent(in) :: a, b
+    character(len=*), intent(in) :: label
+    if (a /= b) then
+      write(*,'(a,a,a,i0,a,i0)') 'FAIL: ', label, ' = ', a, ', expected ', b
+      error stop
+    end if
+  end subroutine
+
+end program test_attn

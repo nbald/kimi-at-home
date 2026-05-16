@@ -1,0 +1,237 @@
+module attention
+  use cudafor
+  use iso_c_binding
+  use iso_fortran_env, only: int8, int64, real32
+  use gpu_gemv_q8, only: q8_gemv
+  implicit none
+  private
+
+  integer, parameter :: QK8 = 32, BB8 = 34
+  real(4), parameter :: RMS_EPS = 1.0e-5
+
+  type, public :: attn_layer_t
+    ! Q8_0 weight blobs on GPU (raw bytes, row-major)
+    integer(1), device, allocatable :: d_wq_a(:)     ! [n_embd, q_lora_rank]
+    integer(1), device, allocatable :: d_wq_b(:)     ! [q_lora_rank, q_full]
+    integer(1), device, allocatable :: d_wkv_a(:)    ! [n_embd, kv_a_dim]
+    integer(1), device, allocatable :: d_wk_b(:)     ! [qk_nope, kv_lora_rank*n_head]
+    integer(1), device, allocatable :: d_wv_b(:)     ! [kv_lora_rank, v_head*n_head]
+    integer(1), device, allocatable :: d_wo(:)       ! [out_dim, n_embd]
+    ! F32 norm weights on GPU
+    real(4), device, allocatable :: d_attn_norm(:)   ! [n_embd]
+    real(4), device, allocatable :: d_q_a_norm(:)    ! [q_lora_rank]
+    real(4), device, allocatable :: d_kv_a_norm(:)   ! [kv_lora_rank]
+    ! Dimensions (from GGUF tensor shapes)
+    integer :: n_embd       = 0    ! 7168
+    integer :: n_head       = 0    ! 64
+    integer :: q_lora_rank  = 0    ! 1536
+    integer :: kv_lora_rank = 0    ! 512
+    integer :: qk_nope      = 0    ! 128 (from attn_k_b dim[0])
+    integer :: qk_rope      = 0    ! 64
+    integer :: v_head       = 0    ! 128 (from attn_v_b dim[1])
+    integer :: q_full       = 0    ! 12288 = n_head * (qk_nope + qk_rope)
+    integer :: kv_a_dim     = 0    ! 576  = kv_lora_rank + qk_rope
+    integer :: out_dim      = 0    ! 8192 = n_head * v_head
+    logical :: loaded = .false.
+  end type
+
+  public :: attn_load_layer, attn_free_layer
+  public :: rms_norm_gpu
+  public :: attn_q_proj
+
+contains
+
+  ! --- RMSNorm GPU kernel ---
+  ! Reference: ggml rms_norm, ktransformers rms-norm.hpp
+  ! y[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]
+  attributes(global) subroutine rms_norm_k(x, w, y, n)
+    real(4), intent(in)  :: x(*), w(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n
+    real(4), shared :: ss(256)
+    integer :: tid, i, half
+    real(4) :: acc, sc
+
+    tid = threadIdx%x
+    acc = 0.0
+    do i = tid, n, 256
+      acc = acc + x(i) * x(i)
+    end do
+    ss(tid) = acc
+    call syncthreads()
+
+    half = 128
+    do while (half > 0)
+      if (tid <= half .and. tid + half <= 256) then
+        ss(tid) = ss(tid) + ss(tid + half)
+      end if
+      call syncthreads()
+      half = half / 2
+    end do
+
+    sc = rsqrt(ss(1) / real(n) + RMS_EPS)
+    call syncthreads()
+
+    do i = tid, n, 256
+      y(i) = x(i) * sc * w(i)
+    end do
+  end subroutine
+
+  subroutine rms_norm_gpu(d_x, d_w, d_y, n)
+    real(4), device, intent(in)  :: d_x(*), d_w(*)
+    real(4), device, intent(out) :: d_y(*)
+    integer, intent(in) :: n
+    integer :: istat
+    call rms_norm_k<<<1, 256>>>(d_x, d_w, d_y, n)
+    istat = cudaDeviceSynchronize()
+  end subroutine
+
+  ! --- Layer loading ---
+  ! Copies GGUF-mmaped tensors (host) to GPU device memory.
+  ! Q8_0 weights are copied as raw bytes; F32 norms as float arrays.
+
+  subroutine attn_load_layer(layer, mdl, il)
+    use model
+    type(attn_layer_t), intent(inout) :: layer
+    type(model_t), intent(in) :: mdl
+    integer, intent(in) :: il
+    character(len=80) :: pfx
+    integer :: idx
+    integer(int64) :: dims(4)
+
+    write(pfx, '(a,i0,a)') 'blk.', il, '.'
+
+    layer%n_embd      = mdl%params%n_embd
+    layer%n_head      = mdl%params%n_head
+    layer%q_lora_rank = mdl%params%q_lora_rank
+    layer%kv_lora_rank = mdl%params%kv_lora_rank
+    layer%qk_rope     = mdl%params%key_length - mdl%params%kv_lora_rank
+    layer%kv_a_dim    = mdl%params%key_length
+
+    idx = model_find_tensor(mdl, trim(pfx)//'attn_k_b.weight')
+    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_k_b not found'; return; end if
+    dims = model_tensor_dims(mdl, idx)
+    layer%qk_nope = int(dims(1))
+
+    idx = model_find_tensor(mdl, trim(pfx)//'attn_v_b.weight')
+    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_v_b not found'; return; end if
+    dims = model_tensor_dims(mdl, idx)
+    layer%v_head = int(dims(2))
+
+    idx = model_find_tensor(mdl, trim(pfx)//'attn_q_b.weight')
+    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_q_b not found'; return; end if
+    dims = model_tensor_dims(mdl, idx)
+    layer%q_full = int(dims(2))
+
+    layer%out_dim = layer%n_head * layer%v_head
+
+    call load_f32_tensor(mdl, trim(pfx)//'attn_norm.weight', &
+         layer%d_attn_norm, layer%n_embd)
+    call load_f32_tensor(mdl, trim(pfx)//'attn_q_a_norm.weight', &
+         layer%d_q_a_norm, layer%q_lora_rank)
+    call load_f32_tensor(mdl, trim(pfx)//'attn_kv_a_norm.weight', &
+         layer%d_kv_a_norm, layer%kv_lora_rank)
+
+    call load_q8_tensor(mdl, trim(pfx)//'attn_q_a.weight', &
+         layer%d_wq_a, layer%n_embd, layer%q_lora_rank)
+    call load_q8_tensor(mdl, trim(pfx)//'attn_q_b.weight', &
+         layer%d_wq_b, layer%q_lora_rank, layer%q_full)
+    call load_q8_tensor(mdl, trim(pfx)//'attn_kv_a_mqa.weight', &
+         layer%d_wkv_a, layer%n_embd, layer%kv_a_dim)
+    call load_q8_tensor(mdl, trim(pfx)//'attn_k_b.weight', &
+         layer%d_wk_b, layer%qk_nope, layer%kv_lora_rank * layer%n_head)
+    call load_q8_tensor(mdl, trim(pfx)//'attn_v_b.weight', &
+         layer%d_wv_b, layer%kv_lora_rank, layer%v_head * layer%n_head)
+    call load_q8_tensor(mdl, trim(pfx)//'attn_output.weight', &
+         layer%d_wo, layer%out_dim, layer%n_embd)
+
+    layer%loaded = .true.
+
+    write(*,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') &
+      'attn blk.', il, ': nope=', layer%qk_nope, &
+      ' rope=', layer%qk_rope, ' v=', layer%v_head, &
+      ' q_full=', layer%q_full, ' out=', layer%out_dim
+  end subroutine
+
+  subroutine attn_free_layer(layer)
+    type(attn_layer_t), intent(inout) :: layer
+    if (allocated(layer%d_wq_a))      deallocate(layer%d_wq_a)
+    if (allocated(layer%d_wq_b))      deallocate(layer%d_wq_b)
+    if (allocated(layer%d_wkv_a))     deallocate(layer%d_wkv_a)
+    if (allocated(layer%d_wk_b))      deallocate(layer%d_wk_b)
+    if (allocated(layer%d_wv_b))      deallocate(layer%d_wv_b)
+    if (allocated(layer%d_wo))        deallocate(layer%d_wo)
+    if (allocated(layer%d_attn_norm)) deallocate(layer%d_attn_norm)
+    if (allocated(layer%d_q_a_norm))  deallocate(layer%d_q_a_norm)
+    if (allocated(layer%d_kv_a_norm)) deallocate(layer%d_kv_a_norm)
+    layer%loaded = .false.
+  end subroutine
+
+  ! --- Q projection ---
+  ! Reference: llama.cpp deepseek2.cpp lines 250-270
+  ! Pipeline: RMSNorm(hidden) -> wq_a GEMV -> RMSNorm -> wq_b GEMV
+  ! Input:  d_hidden [n_embd]
+  ! Output: d_q_out  [q_full] = [n_head * (qk_nope + qk_rope)]
+
+  subroutine attn_q_proj(layer, d_hidden, d_q_out)
+    type(attn_layer_t), intent(in) :: layer
+    real(4), device, intent(in)    :: d_hidden(*)
+    real(4), device, intent(out)   :: d_q_out(*)
+
+    real(4), device, allocatable :: d_normed(:), d_qa(:), d_qa_normed(:)
+
+    allocate(d_normed(layer%n_embd))
+    allocate(d_qa(layer%q_lora_rank))
+    allocate(d_qa_normed(layer%q_lora_rank))
+
+    call rms_norm_gpu(d_hidden, layer%d_attn_norm, d_normed, layer%n_embd)
+    call q8_gemv(layer%d_wq_a, d_normed, d_qa, layer%n_embd, layer%q_lora_rank)
+    call rms_norm_gpu(d_qa, layer%d_q_a_norm, d_qa_normed, layer%q_lora_rank)
+    call q8_gemv(layer%d_wq_b, d_qa_normed, d_q_out, layer%q_lora_rank, layer%q_full)
+
+    deallocate(d_normed, d_qa, d_qa_normed)
+  end subroutine
+
+  ! --- Private helpers ---
+
+  subroutine load_f32_tensor(mdl, name, d_arr, n)
+    use model
+    type(model_t), intent(in) :: mdl
+    character(len=*), intent(in) :: name
+    real(4), device, allocatable, intent(out) :: d_arr(:)
+    integer, intent(in) :: n
+    type(c_ptr) :: p
+    real(real32), pointer :: hp(:)
+
+    p = model_tensor_ptr(mdl, name)
+    if (.not. c_associated(p)) then
+      write(*,'(a,a)') 'WARN: tensor not found: ', name
+      return
+    end if
+    call c_f_pointer(p, hp, [n])
+    allocate(d_arr(n))
+    d_arr = hp
+  end subroutine
+
+  subroutine load_q8_tensor(mdl, name, d_arr, n_cols, n_rows)
+    use model
+    type(model_t), intent(in) :: mdl
+    character(len=*), intent(in) :: name
+    integer(1), device, allocatable, intent(out) :: d_arr(:)
+    integer, intent(in) :: n_cols, n_rows
+    type(c_ptr) :: p
+    integer(int8), pointer :: hp(:)
+    integer :: nbytes
+
+    nbytes = n_rows * (n_cols / QK8) * BB8
+    p = model_tensor_ptr(mdl, name)
+    if (.not. c_associated(p)) then
+      write(*,'(a,a)') 'WARN: tensor not found: ', name
+      return
+    end if
+    call c_f_pointer(p, hp, [nbytes])
+    allocate(d_arr(nbytes))
+    d_arr = hp
+  end subroutine
+
+end module attention
