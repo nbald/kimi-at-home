@@ -175,6 +175,15 @@ $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/attention.o \
                        $(TESTDIR)/test_attn.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+$(BUILDDIR)/bench_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                        $(BUILDDIR)/model.o \
+                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                        $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
+                        $(BUILDDIR)/infer.o \
+                        $(BUILDDIR)/q8_gemv.cubin \
+                        $(TESTDIR)/bench_attn.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \

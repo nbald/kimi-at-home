@@ -1,0 +1,144 @@
+program bench_attn
+  use cudafor
+  use iso_c_binding
+  use iso_fortran_env, only: int8, int64, real32
+  use model
+  use attention
+  use infer
+  use gpu_gemv_q8, only: q8_1_quant_k, QK, BB1
+  use gpu_launch, only: gpu_launch_init, gpu_launch_gemv
+  implicit none
+
+  character(len=512) :: path
+  type(model_t) :: mdl
+  type(engine_t) :: eng
+  real(4), device, allocatable :: d_hidden(:), d_logits(:)
+  type(cudaEvent) :: ev0, ev1
+  real(4) :: ms, ms_total
+  integer :: istat, i, n_embd, n_vocab, nb
+  integer(1), device, allocatable :: d_q8(:)
+
+  call get_command_argument(1, path)
+  mdl = model_load(trim(path))
+  call engine_load(eng, mdl)
+  n_embd = eng%n_embd; n_vocab = eng%n_vocab
+  allocate(d_hidden(n_embd), d_logits(n_vocab))
+
+  call embed_token(mdl, 1, d_hidden, n_embd)
+  ! Warmup + capture
+  call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+  call embed_token(mdl, 1, d_hidden, n_embd)
+  call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+
+  ! --- Bench 1: full pipeline (graph replay) ---
+  write(*,'(a)') '=== Full pipeline (graph replay) ==='
+  call embed_token(mdl, 1, d_hidden, n_embd)
+  istat = cudaEventCreate(ev0); istat = cudaEventCreate(ev1)
+  istat = cudaEventRecord(ev0, 0)
+  do i = 1, 10
+    call embed_token(mdl, i, d_hidden, n_embd)
+    call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
+  end do
+  istat = cudaEventRecord(ev1, 0)
+  istat = cudaEventSynchronize(ev1)
+  istat = cudaEventElapsedTime(ms, ev0, ev1)
+  write(*,'(a,f8.2,a)') '  10 tokens: ', ms, ' ms'
+  write(*,'(a,f8.2,a)') '  per token: ', ms/10.0, ' ms'
+
+  ! --- Bench 2: raw GEMV bandwidth (no graph, no overhead) ---
+  write(*,'(a)') '=== Raw GEMV bandwidth per matrix ==='
+  block
+    type(attn_layer_t) :: lay
+    integer :: nb_e, nb_q, nb_k, nb_v, nb_o, niter
+    real(4) :: bytes
+    lay = eng%layers(1)
+    niter = 100
+
+    nb_e = lay%n_embd / QK
+    allocate(d_q8(nb_e * BB1))
+    call q8_1_quant_k<<<nb_e, 32>>>(d_hidden, d_q8, nb_e)
+    istat = cudaDeviceSynchronize()
+
+    ! wq_a [7168, 1536]
+    istat = cudaEventRecord(ev0, 0)
+    do i = 1, niter
+      call gpu_launch_gemv(lay%d_wq_a, d_q8, eng%d_ping, nb_e, lay%q_lora_rank)
+    end do
+    istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
+    istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+    bytes = real(lay%q_lora_rank) * nb_e * 34 / 1e9
+    write(*,'(a,f7.2,a,f6.0,a)') '  wq_a  [7168,1536]:  ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
+
+    ! wq_b [1536, 12288]
+    nb_q = lay%q_lora_rank / QK
+    block
+      integer(1), device, allocatable :: q8t(:)
+      allocate(q8t(nb_q * BB1))
+      call q8_1_quant_k<<<nb_q, 32>>>(eng%d_ping, q8t, nb_q)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventRecord(ev0, 0)
+      do i = 1, niter
+        call gpu_launch_gemv(lay%d_wq_b, q8t, eng%d_pong, nb_q, lay%q_full)
+      end do
+      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
+      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      bytes = real(lay%q_full) * nb_q * 34 / 1e9
+      write(*,'(a,f7.2,a,f6.0,a)') '  wq_b  [1536,12288]: ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
+      deallocate(q8t)
+    end block
+
+    ! wkv_a [7168, 576]
+    istat = cudaEventRecord(ev0, 0)
+    do i = 1, niter
+      call gpu_launch_gemv(lay%d_wkv_a, d_q8, eng%d_ping, nb_e, lay%kv_a_dim)
+    end do
+    istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
+    istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+    bytes = real(lay%kv_a_dim) * nb_e * 34 / 1e9
+    write(*,'(a,f7.2,a,f6.0,a)') '  wkv_a [7168,576]:   ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
+
+    ! wv_b [512, 8192]
+    nb_k = lay%kv_lora_rank / QK
+    block
+      integer(1), device, allocatable :: q8t(:)
+      allocate(q8t(nb_k * BB1))
+      call q8_1_quant_k<<<nb_k, 32>>>(eng%d_ping, q8t, nb_k)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventRecord(ev0, 0)
+      do i = 1, niter
+        call gpu_launch_gemv(lay%d_wv_b, q8t, eng%d_pong, nb_k, lay%out_dim)
+      end do
+      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
+      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      bytes = real(lay%out_dim) * nb_k * 34 / 1e9
+      write(*,'(a,f7.2,a,f6.0,a)') '  wv_b  [512,8192]:   ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
+      deallocate(q8t)
+    end block
+
+    ! wo [8192, 7168]
+    nb_o = lay%out_dim / QK
+    block
+      integer(1), device, allocatable :: q8t(:)
+      allocate(q8t(nb_o * BB1))
+      call q8_1_quant_k<<<nb_o, 32>>>(eng%d_pong, q8t, nb_o)
+      istat = cudaDeviceSynchronize()
+      istat = cudaEventRecord(ev0, 0)
+      do i = 1, niter
+        call gpu_launch_gemv(lay%d_wo, q8t, eng%d_ping, nb_o, lay%n_embd)
+      end do
+      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
+      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      bytes = real(lay%n_embd) * nb_o * 34 / 1e9
+      write(*,'(a,f7.2,a,f6.0,a)') '  wo    [8192,7168]:  ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
+      deallocate(q8t)
+    end block
+
+    ! Sum of raw GEMV times × 61
+    write(*,'(a)') '=== Theoretical minimum (raw GEMV * 61 + lm_head) ==='
+    deallocate(d_q8)
+  end block
+
+  istat = cudaEventDestroy(ev0); istat = cudaEventDestroy(ev1)
+  call engine_free(eng)
+  call model_unload(mdl)
+end program bench_attn
