@@ -12,7 +12,8 @@ program test_decode
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
   use infer, only: engine_t, engine_load, engine_free, embed_token, engine_lm_head
   use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k, &
-       f32_gemv_k, sigmoid_bias_k
+       f32_gemv_k, sigmoid_bias_k, silu_mul_k
+  use gpu_launch, only: gpu_launch_gemv_s
   use moe, only: moe_router, moe_router_select, moe_partition_routes, rmsnorm
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
@@ -191,6 +192,21 @@ contains
     call c_f_pointer(p, slice, [expert_bytes])
   end subroutine
 
+  subroutine get_slice_cp(base, layer_offset, local_id, expert_bytes, slice)
+    use iso_c_binding, only: c_ptr, c_intptr_t, c_f_pointer
+    use iso_fortran_env, only: int8, int64
+    type(c_ptr), intent(in) :: base
+    integer(int64), intent(in) :: layer_offset, expert_bytes
+    integer, intent(in) :: local_id
+    integer(int8), pointer, intent(out) :: slice(:)
+    integer(c_intptr_t) :: addr
+    type(c_ptr) :: p
+    addr = transfer(base, addr) + &
+         int(layer_offset + int(local_id, int64) * expert_bytes, c_intptr_t)
+    p = transfer(addr, p)
+    call c_f_pointer(p, slice, [expert_bytes])
+  end subroutine
+
   ! ===================================================================
   ! PE 0: GPU attention + MoE dispatch engine
   ! ===================================================================
@@ -231,11 +247,17 @@ contains
     real(4), device, allocatable :: d_router_biased(:)
     real(4), device, allocatable :: d_norm_buf(:)
     real(4), allocatable :: h_scores(:), h_biased(:)
+    ! GPU shared expert (overlapped with SHMEM wait)
+    integer(1), device, allocatable :: d_shexp_gate(:), d_shexp_up(:), d_shexp_down(:)
+    integer(1), device, allocatable :: d_q8_norm(:), d_q8_inter(:)
+    real(4), device, allocatable :: d_shexp_g_out(:), d_shexp_u_out(:)
+    real(4), device, allocatable :: d_shexp_inter(:), d_shexp_out(:)
+    integer(cuda_stream_kind) :: shexp_stream
 
     integer(int64) :: shexp_gu_bytes, shexp_d_bytes
     integer(int64) :: dense_gu_bytes, dense_d_bytes
     integer :: il, ww, k, n_vocab, cur_buf, global_layer, istat
-    integer :: blks, nb_gu, nb_d
+    integer :: blks, nb_gu, nb_d, nb_embd, nb_ff
     real(4) :: max_val, l2
     integer :: argmax
     integer(int64) :: t0, t1, trate
@@ -333,7 +355,7 @@ contains
     local_dense_u = su(1:dense_gu_bytes)
     call c_f_pointer(dense_down_cp, sd, [dense_d_bytes])
     local_dense_d = sd(1:dense_d_bytes)
-    write(*,'(a)') '  local copies done'
+    write(*,'(a)') '  local copies done'; flush(6)
 
     ! Copy router weights + FFN norms to local RAM (660 MB total)
     allocate(local_ffn_norm(N_EMBD * N_LAYERS))
@@ -368,7 +390,25 @@ contains
     d_exp_probs = local_exp_probs
     write(*,'(a,f5.2,a)') '  router+norm uploaded to GPU: ', &
          real(N_EMBD*N_LAYERS*4 + N_EMBD*N_EXPERT*N_MOE_LAYERS*4 + &
-              N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'
+              N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'; flush(6)
+
+    ! Upload shared expert Q8_0 weights to GPU (overlapped with SHMEM wait)
+    allocate(d_shexp_gate(shexp_gu_bytes * N_MOE_LAYERS))
+    allocate(d_shexp_up(shexp_gu_bytes * N_MOE_LAYERS))
+    allocate(d_shexp_down(shexp_d_bytes * N_MOE_LAYERS))
+    d_shexp_gate = local_shexp_gate
+    d_shexp_up = local_shexp_up
+    d_shexp_down = local_shexp_down
+    nb_embd = N_EMBD / Q8_0_BLOCK_SIZE
+    nb_ff = N_FF / Q8_0_BLOCK_SIZE
+    allocate(d_q8_norm(nb_embd * Q8_0_BLOCK_BYTES))
+    allocate(d_q8_inter(nb_ff * Q8_0_BLOCK_BYTES))
+    allocate(d_shexp_g_out(N_FF), d_shexp_u_out(N_FF))
+    allocate(d_shexp_inter(N_FF), d_shexp_out(N_EMBD))
+    istat = cudaStreamCreate(shexp_stream)
+    write(*,'(a,f5.2,a)') '  shared expert uploaded to GPU: ', &
+         real(shexp_gu_bytes*2 + shexp_d_bytes) * N_MOE_LAYERS / 1.0e9, ' GB'; flush(6)
+    write(*,'(a)') '  starting prefill...'; flush(6)
 
     ! --- Allocate host + device buffers ---
     allocate(d_hidden(N_EMBD), d_logits(n_vocab), d_moe_buf(N_EMBD))
@@ -500,7 +540,25 @@ contains
       end do
       call shmem_quiet()
 
-      ! Wait for all workers (before shared expert — avoids UCX stall)
+      ! Launch shared expert GPU (overlapped with SHMEM wait — ktransformers pattern)
+      ! Q8_1 quantize d_norm_buf for Q8_0 GEMV
+      call q8_1_quant_k<<<nb_embd, 32, 0, shexp_stream>>>(d_norm_buf, d_q8_norm, nb_embd)
+      ! gate: [7168, 2048] Q8_0 x q8_1(norm) -> d_shexp_g_out[2048]
+      call gpu_launch_gemv_s(d_shexp_gate((il-1)*shexp_gu_bytes+1), d_q8_norm, &
+           d_shexp_g_out, nb_embd, N_FF, shexp_stream)
+      ! up: [7168, 2048] Q8_0 x q8_1(norm) -> d_shexp_u_out[2048]
+      call gpu_launch_gemv_s(d_shexp_up((il-1)*shexp_gu_bytes+1), d_q8_norm, &
+           d_shexp_u_out, nb_embd, N_FF, shexp_stream)
+      ! SiLU(gate) * up -> intermediate
+      call silu_mul_k<<<(N_FF+255)/256, 256, 0, shexp_stream>>>( &
+           d_shexp_g_out, d_shexp_u_out, d_shexp_inter, N_FF)
+      ! Q8_1 quantize intermediate for down projection
+      call q8_1_quant_k<<<nb_ff, 32, 0, shexp_stream>>>(d_shexp_inter, d_q8_inter, nb_ff)
+      ! down: [2048, 7168] Q8_0 x q8_1(inter) -> d_shexp_out[7168]
+      call gpu_launch_gemv_s(d_shexp_down((il-1)*shexp_d_bytes+1), d_q8_inter, &
+           d_shexp_out, nb_ff, N_EMBD, shexp_stream)
+
+      ! SHMEM wait (runs in parallel with shared expert GPU)
       do ww = 1, n_workers
         call c_f_pointer(rflag_w_cps(ww), rflag_w, [1])
         call shmem_int32_wait_until(rflag_w(1), SHMEM_CMP_GE, &
@@ -518,23 +576,17 @@ contains
         end do
       end do
 
-      ! Shared expert (same normed input — llama.cpp deepseek2 line 405)
-      ! Pointers into local copy (filled at startup below engine_load)
-      sg => local_shexp_gate((il-1)*shexp_gu_bytes+1 : il*shexp_gu_bytes)
-      su => local_shexp_up((il-1)*shexp_gu_bytes+1 : il*shexp_gu_bytes)
-      sd => local_shexp_down((il-1)*shexp_d_bytes+1 : il*shexp_d_bytes)
-      call worker_swiglu_q8_0(sg, su, sd, h_norm, N_EMBD, N_FF, h_shared)
+      ! Sync shared expert GPU (should already be done — overlapped with SHMEM wait)
+      istat = cudaStreamSynchronize(shexp_stream)
 
-      do k = 1, N_EMBD
-        h_merged(k) = h_merged(k) + h_shared(k)
-      end do
-
-      ! H2D + residual add on GPU
+      ! H2D routed merge + add shared expert (already on GPU) + residual
       d_moe_buf(1:N_EMBD) = h_merged(1:N_EMBD)
       if (cur_buf == 1) then
         call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_ping, d_moe_buf, N_EMBD)
+        call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_ping, d_shexp_out, N_EMBD)
       else
         call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_pong, d_moe_buf, N_EMBD)
+        call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_pong, d_shexp_out, N_EMBD)
       end if
       istat = cudaStreamSynchronize(eng%stream)
 
@@ -628,7 +680,8 @@ contains
     integer :: base_epw, rem_epw, global_layer, moe_layer
     real(real32), allocatable :: partial(:), local_out(:)
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
-    integer(int8), allocatable, target :: local_gate(:), local_up(:), local_down(:)
+    integer(int8), pointer :: local_gate(:), local_up(:), local_down(:)
+    type(c_ptr) :: local_gate_cp, local_up_cp, local_down_cp
     type(c_ptr) :: my_rflag_cp
     integer(c_int), contiguous, pointer :: my_rflag(:)
     character(len=80) :: tname
@@ -676,42 +729,79 @@ contains
         ', copying ', copy_gb, ' GB to local RAM...'
     end if
 
-    ! Pre-allocate contiguous local buffers (NUMA-local via first-touch)
-    allocate(local_gate(total_gate))
-    allocate(local_up(total_up))
-    allocate(local_down(total_down))
+    ! Load experts: try /dev/shm cache first, fall back to NFS copy
+    block
+      use fmmap, only: mmap_t, mmap_open_populate, mmap_open_rw, mmap_close
+      type(mmap_t) :: shm_cache
+      character(len=128) :: shm_path
+      integer(c_size_t) :: total_bytes
+      integer(int8), pointer :: shm_ptr(:)
+      logical :: cache_hit
+      integer(c_intptr_t) :: base_addr
 
-    ! Stream copy from NFS mmap, layer by layer (kernel LRU evicts old pages)
-    ! Uses c_ptr arithmetic for int64-safe addressing (buffers > 2 GB).
-    call system_clock(count_rate=trate_w)
-    call system_clock(t_copy_0)
-    do il = 1, N_MOE_LAYERS
-      write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_exps.weight'
-      mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-      if (.not. c_associated(mmap_ptr)) then
-        write(*,'(a,i0,a,i0)') 'PE ', me, ': gate_exps missing blk.', il
-        call shmem_finalize(); error stop
+      total_bytes = int(total_gate + total_up + total_down, c_size_t)
+      write(shm_path, '(a,i0,a)') '/dev/shm/kimi-w', w_id - 1, '-experts.bin'
+
+      shm_cache = mmap_open_populate(trim(shm_path))
+      cache_hit = (int(shm_cache%len, int64) == total_gate + total_up + total_down)
+
+      call system_clock(count_rate=trate_w)
+      call system_clock(t_copy_0)
+
+      if (cache_hit) then
+        ! Cache hit: mmap directly (MAP_POPULATE pre-faults pages)
+        call c_f_pointer(shm_cache%ptr, shm_ptr, [int(total_bytes, int64)])
+        if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
+      else
+        ! Cache miss: close failed attempt, copy from NFS, write to /dev/shm
+        if (shm_cache%len > 0) call mmap_close(shm_cache)
+        shm_cache = mmap_open_rw(trim(shm_path), total_bytes)
+        if (shm_cache%len == 0) then
+          write(*,'(a,i0,a)') 'PE ', me, ': failed to create shm cache'
+          call shmem_finalize(); error stop
+        end if
+        call c_f_pointer(shm_cache%ptr, shm_ptr, [int(total_bytes, int64)])
+        if (me == 1) write(*,'(a,a)') '  /dev/shm cache MISS, copying: ', trim(shm_path)
+
+        do il = 1, N_MOE_LAYERS
+          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_exps.weight'
+          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
+          if (transfer(mmap_ptr, 1_c_intptr_t) == 0) then
+            write(*,'(a,i0,a,i0)') 'PE ', me, ': gate_exps missing blk.', il
+            call shmem_finalize(); error stop
+          end if
+          call copy_region_i64(mmap_ptr, my_first_expert, gate_exp_bytes, &
+               shm_ptr, int(il - 1, int64) * layer_gate_bytes, layer_gate_bytes)
+
+          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_exps.weight'
+          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
+          call copy_region_i64(mmap_ptr, my_first_expert, up_exp_bytes, &
+               shm_ptr, int(il - 1, int64) * layer_up_bytes + total_gate, layer_up_bytes)
+
+          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_exps.weight'
+          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
+          call copy_region_i64(mmap_ptr, my_first_expert, down_exp_bytes, &
+               shm_ptr, int(il - 1, int64) * layer_down_bytes + total_gate + total_up, &
+               layer_down_bytes)
+
+          if (me == 1 .and. mod(il, 10) == 0) &
+            write(*,'(a,i0,a,i0)') '    copied ', il, ' / ', N_MOE_LAYERS
+        end do
       end if
-      call copy_region_i64(mmap_ptr, my_first_expert, gate_exp_bytes, &
-           local_gate, int(il - 1, int64) * layer_gate_bytes, layer_gate_bytes)
 
-      write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_exps.weight'
-      mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-      call copy_region_i64(mmap_ptr, my_first_expert, up_exp_bytes, &
-           local_up, int(il - 1, int64) * layer_up_bytes, layer_up_bytes)
+      call system_clock(t_copy_1)
+      if (me == 1) write(*,'(a,f6.1,a,f5.2,a)') '    done in ', &
+        real(t_copy_1 - t_copy_0) / real(trate_w), ' s (', &
+        copy_gb / max(real(t_copy_1 - t_copy_0) / real(trate_w), 0.001), ' GB/s)'
 
-      write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_exps.weight'
-      mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-      call copy_region_i64(mmap_ptr, my_first_expert, down_exp_bytes, &
-           local_down, int(il - 1, int64) * layer_down_bytes, layer_down_bytes)
-
-      if (me == 1 .and. mod(il, 10) == 0) &
-        write(*,'(a,i0,a,i0)') '    copied ', il, ' / ', N_MOE_LAYERS
-    end do
-    call system_clock(t_copy_1)
-    if (me == 1) write(*,'(a,f6.1,a,f5.2,a)') '    done in ', &
-      real(t_copy_1 - t_copy_0) / real(trate_w), ' s (', &
-      copy_gb / (real(t_copy_1 - t_copy_0) / real(trate_w)), ' GB/s)'
+      ! Store c_ptr offsets for int64-safe access via get_slice_cp
+      base_addr = transfer(shm_cache%ptr, base_addr)
+      local_gate_cp = transfer(base_addr, local_gate_cp)
+      base_addr = base_addr + int(total_gate, c_intptr_t)
+      local_up_cp = transfer(base_addr, local_up_cp)
+      base_addr = base_addr + int(total_up, c_intptr_t)
+      local_down_cp = transfer(base_addr, local_down_cp)
+    end block
 
     ! --- Worker loop ---
     global_layer = 0
@@ -729,13 +819,13 @@ contains
       if (ns > 0) then
         do k = 1, ns
           lid = req_ids(k)
-          ! Slice into local contiguous buffer (layer-major layout)
+          ! Slice into shm buffer (layer-major layout, int64-safe)
           offset = int(moe_layer - 1, int64) * layer_gate_bytes
-          call get_local_slice(local_gate, offset, lid, gate_exp_bytes, g_slice)
+          call get_slice_cp(local_gate_cp, offset, lid, gate_exp_bytes, g_slice)
           offset = int(moe_layer - 1, int64) * layer_up_bytes
-          call get_local_slice(local_up, offset, lid, up_exp_bytes, u_slice)
+          call get_slice_cp(local_up_cp, offset, lid, up_exp_bytes, u_slice)
           offset = int(moe_layer - 1, int64) * layer_down_bytes
-          call get_local_slice(local_down, offset, lid, down_exp_bytes, d_slice)
+          call get_slice_cp(local_down_cp, offset, lid, down_exp_bytes, d_slice)
 
           call worker_swiglu_expert(g_slice, u_slice, d_slice, &
                req_act, N_EMBD, N_FF, local_out, WORKER_BACKEND_ASM)

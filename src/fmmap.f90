@@ -3,7 +3,7 @@ module fmmap
   implicit none
   private
 
-  public :: mmap_open, mmap_close
+  public :: mmap_open, mmap_open_rw, mmap_open_populate, mmap_close
 
   type, public :: mmap_t
     type(c_ptr)       :: ptr  = c_null_ptr
@@ -48,8 +48,22 @@ module fmmap
   end interface
 
   integer(c_int), parameter :: O_RDONLY   = 0
+  integer(c_int), parameter :: O_RDWR     = 2
+  integer(c_int), parameter :: O_CREAT    = 64
+  integer(c_int), parameter :: O_TRUNC    = 512
   integer(c_int), parameter :: PROT_READ  = 1
+  integer(c_int), parameter :: PROT_WRITE = 2
+  integer(c_int), parameter :: MAP_SHARED  = 1
   integer(c_int), parameter :: MAP_PRIVATE = 2
+  integer(c_int), parameter :: MAP_POPULATE = 32768  ! 0x8000
+
+  interface
+    integer(c_int) function c_ftruncate(fd, length) bind(C, name='ftruncate')
+      import :: c_int, c_long
+      integer(c_int), value :: fd
+      integer(c_long), value :: length
+    end function
+  end interface
 
 contains
 
@@ -69,6 +83,56 @@ contains
     end if
 
     p = c_mmap(c_null_ptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0_c_long)
+    if (.not. c_associated(p)) then
+      fd = c_close(fd); return
+    end if
+
+    m%ptr = p
+    m%len = fsize
+    m%fd  = fd
+  end function
+
+  function mmap_open_rw(path, size) result(m)
+    character(len=*), intent(in) :: path
+    integer(c_size_t), intent(in) :: size
+    type(mmap_t) :: m
+    integer(c_int) :: fd, rc
+    type(c_ptr) :: p
+
+    fd = c_open(trim(path) // c_null_char, ior(ior(O_RDWR, O_CREAT), O_TRUNC))
+    if (fd < 0) return
+
+    rc = c_ftruncate(fd, int(size, c_long))
+    if (rc /= 0) then
+      rc = c_close(fd); return
+    end if
+
+    p = c_mmap(c_null_ptr, size, ior(PROT_READ, PROT_WRITE), MAP_SHARED, fd, 0_c_long)
+    if (.not. c_associated(p)) then
+      rc = c_close(fd); return
+    end if
+
+    m%ptr = p
+    m%len = size
+    m%fd  = fd
+  end function
+
+  function mmap_open_populate(path) result(m)
+    character(len=*), intent(in) :: path
+    type(mmap_t) :: m
+    integer(c_int) :: fd
+    integer(c_size_t) :: fsize
+    type(c_ptr) :: p
+
+    fd = c_open(trim(path) // c_null_char, O_RDONLY)
+    if (fd < 0) return
+
+    fsize = file_size_fd(fd)
+    if (fsize == 0_c_size_t) then
+      fd = c_close(fd); return
+    end if
+
+    p = c_mmap(c_null_ptr, fsize, PROT_READ, ior(MAP_PRIVATE, MAP_POPULATE), fd, 0_c_long)
     if (.not. c_associated(p)) then
       fd = c_close(fd); return
     end if

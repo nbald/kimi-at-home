@@ -76,7 +76,7 @@ module attention
   public :: kv_cache_alloc, kv_cache_free
   public :: rms_norm_gpu, rms_norm_k, rope_neox_k
   public :: attn_q_proj, attn_forward
-  public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k
+  public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: vec_add_k, vec_iadd_k
 
 contains
@@ -178,6 +178,20 @@ contains
     integer :: i
     i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
     if (i <= n) a(i) = a(i) + b(i)
+  end subroutine
+
+  ! SwiGLU activation: y[i] = silu(gate[i]) * up[i], where silu(x) = x/(1+exp(-x))
+  attributes(global) subroutine silu_mul_k(gate, up, y, n)
+    real(4), intent(in)  :: gate(*), up(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n
+    integer :: i
+    real(4) :: g
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n) then
+      g = gate(i)
+      y(i) = (g / (1.0 + exp(-g))) * up(i)
+    end if
   end subroutine
 
   ! F32 GEMV for router: y[j] = sum_i(w[i + j*n_in] * x[i]), j = blockIdx.x
