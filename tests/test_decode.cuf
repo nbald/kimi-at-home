@@ -450,7 +450,10 @@ contains
     istat = cudaStreamCreate(shexp_stream)
     write(*,'(a,f5.2,a)') '  shared expert uploaded to GPU: ', &
          real(shexp_gu_bytes*2 + shexp_d_bytes) * N_MOE_LAYERS / 1.0e9, ' GB'; flush(6)
-    write(*,'(a)') '  starting prefill...'; flush(6)
+    ! Wait for all workers to finish loading experts
+    write(*,'(a)') '  waiting for workers...'; flush(6)
+    call shmem_barrier_all()
+    write(*,'(a)') '  all ready, starting prefill...'; flush(6)
 
     ! --- Allocate host + device buffers ---
     allocate(d_hidden(N_EMBD), d_logits(n_vocab), d_moe_buf(N_EMBD))
@@ -879,6 +882,9 @@ contains
       base_addr = base_addr + int(total_up, c_intptr_t)
       local_down_cp = transfer(base_addr, local_down_cp)
     end block
+
+    ! Signal ready: barrier ensures all workers loaded before first dispatch
+    call shmem_barrier_all()
 
     ! --- Worker loop ---
     global_layer = 0

@@ -97,6 +97,12 @@ See `work/PLAN.md` "K2.6 actual dimensions" section.
 IB FDR 40 Gb/s. NIC on NUMA node 0. No sudo on workers.
 nvfortran at `/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin/`.
 
+Worker nodes have per-NUMA tmpfs mounts for expert weight caching:
+`/dev/shm/numa{0,1}/` (125G each, `mpol=bind`). See `work/runbook.md`.
+
+Expert placement is configurable at runtime via CLI args (no recompile):
+`--experts-local 63 --experts-cross 18 --cross-per-node 6 --ovl-start 33`
+
 ## Commit policy
 
 - Do not commit model files, binaries, traces, logs, or perf output.
