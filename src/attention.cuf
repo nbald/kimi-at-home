@@ -51,8 +51,18 @@ module attention
     logical :: ready = .false.
   end type
 
+  ! KV cache: stores [kv_cmpr(512) | k_pe(64)] = 576 dims per token per layer.
+  ! V is derived from the first 512 dims (same latent). wk_b absorbed into Q.
+  type, public :: kv_cache_t
+    real(4), device, allocatable :: k(:,:)  ! (kv_dim, max_ctx)
+    integer :: pos = 0      ! next write position (0-based)
+    integer :: max_ctx = 0
+    integer :: kv_dim = 0   ! 576 for K2.6
+  end type
+
   public :: attn_load_layer, attn_free_layer
   public :: attn_scratch_alloc, attn_scratch_free
+  public :: kv_cache_alloc, kv_cache_free
   public :: rms_norm_gpu, rms_norm_k, rope_neox_k
   public :: attn_q_proj, attn_forward
   public :: vec_add_k, vec_iadd_k
@@ -137,6 +147,17 @@ contains
     if (i <= n) y(i) = a(i) + b(i)
   end subroutine
 
+  ! --- KV cache store kernel: concat [kv_cmpr | k_pe] into cache row ---
+  attributes(global) subroutine kv_store_k(kv_cmpr, k_pe, dst, n_cmpr, n_pe)
+    real(4), intent(in)  :: kv_cmpr(*), k_pe(*)
+    real(4), intent(out) :: dst(*)
+    integer, value :: n_cmpr, n_pe
+    integer :: i
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n_cmpr) dst(i) = kv_cmpr(i)
+    if (i <= n_pe) dst(n_cmpr + i) = k_pe(i)
+  end subroutine
+
   ! --- In-place vector add kernel ---
   attributes(global) subroutine vec_iadd_k(a, b, n)
     real(4), intent(inout) :: a(*)
@@ -187,6 +208,22 @@ contains
     if (allocated(sc%q8_out))   deallocate(sc%q8_out)
     if (allocated(sc%q8_q))     deallocate(sc%q8_q)
     sc%ready = .false.
+  end subroutine
+
+  subroutine kv_cache_alloc(kv, kv_dim, max_ctx)
+    type(kv_cache_t), intent(inout) :: kv
+    integer, intent(in) :: kv_dim, max_ctx
+    kv%kv_dim = kv_dim
+    kv%max_ctx = max_ctx
+    kv%pos = 0
+    allocate(kv%k(kv_dim, max_ctx))
+    kv%k = 0.0
+  end subroutine
+
+  subroutine kv_cache_free(kv)
+    type(kv_cache_t), intent(inout) :: kv
+    if (allocated(kv%k)) deallocate(kv%k)
+    kv%pos = 0
   end subroutine
 
   ! --- Layer loading ---
@@ -284,7 +321,7 @@ contains
   ! Pattern: ds4 scratch + ggml cuBLAS batched + no intermediate sync.
   ! All kernels on default stream → execute in order without sync.
 
-  subroutine attn_forward(layer, d_hidden, d_output, pos, sc, stream)
+  subroutine attn_forward(layer, d_hidden, d_output, pos, sc, stream, kv)
     use gpu_launch, only: gpu_launch_gemv_s, gpu_launch_gemv_batched_s
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
@@ -292,6 +329,7 @@ contains
     integer, intent(in) :: pos
     type(attn_scratch_t), intent(inout) :: sc
     integer(cuda_stream_kind), intent(in) :: stream
+    type(kv_cache_t), intent(inout), optional :: kv
 
     integer :: head_k, nb_embd, nb_qlr
 
@@ -299,6 +337,7 @@ contains
     nb_embd = layer%n_embd / QK
     nb_qlr  = layer%q_lora_rank / QK
 
+    ! --- 1-4. RMSNorm, Q LoRA, KV projection, RoPE ---
     call rms_norm_k<<<1, 256, 0, stream>>>(d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd)
     call q8_1_quant_k<<<nb_embd, 32, 0, stream>>>(sc%normed, sc%q8_embd, nb_embd)
     call gpu_launch_gemv_s(layer%d_wq_a, sc%q8_embd, sc%qa, nb_embd, layer%q_lora_rank, stream)
@@ -312,9 +351,7 @@ contains
     call rope_neox_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
          layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
 
-    ! --- 5. wk_b absorption: small-K batched Q8_0 GEMV (no cuBLAS) ---
-    ! Quantize full q to Q8_1, batched kernel reads at strided offsets.
-    ! Grid: (ceil(512/32), 64) = (16, 64). 1 thread = 1 row. Q8_1 in shmem.
+    ! --- 5. wk_b absorption ---
     block
       integer :: nb_q, nb_nope
       nb_q = layer%q_full / QK
@@ -327,16 +364,18 @@ contains
            layer%kv_lora_rank, stream)
     end block
 
-    ! --- 6. Attention (single token: trivial, output = V) ---
-    ! V = kv_cmpr for all heads (MQA). wv_b decompresses below.
-
-    ! --- 7. wv_b decompress ---
-    block
-      integer :: nb_kv
-      nb_kv = layer%kv_lora_rank / QK
-      call q8_1_quant_k<<<nb_kv, 32, 0, stream>>>(sc%kv_cmpr, sc%q8_qlr, nb_kv)
-      call gpu_launch_gemv_s(layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim, stream)
-    end block
+    ! --- 6-7. Attention + wv_b decompress ---
+    if (present(kv)) then
+      call attn_with_kv_cache(layer, sc, stream, kv, pos)
+    else
+      ! Trivial single-token attention (pos=0, no cache): V = kv_cmpr
+      block
+        integer :: nb_kv
+        nb_kv = layer%kv_lora_rank / QK
+        call q8_1_quant_k<<<nb_kv, 32, 0, stream>>>(sc%kv_cmpr, sc%q8_qlr, nb_kv)
+        call gpu_launch_gemv_s(layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim, stream)
+      end block
+    end if
 
     ! --- 8. wo GEMV ---
     block
@@ -349,6 +388,134 @@ contains
     ! --- 9. Residual ---
     call vec_add_k<<<(layer%n_embd + 255) / 256, 256, 0, stream>>>( &
          d_hidden, sc%wo_out, d_output, layer%n_embd)
+  end subroutine
+
+  ! --- MLA attention with KV cache (CPU-based for correctness) ---
+  ! For short-context prefill. GPU flash attention kernel is a later optimization.
+  ! Pattern from llama.cpp deepseek2: Q_absorbed(512)|q_pe(64) dot K_cache(576, n_ctx)
+  subroutine attn_with_kv_cache(layer, sc, stream, kv, pos)
+    use gpu_launch, only: gpu_launch_gemv_batched_s
+    type(attn_layer_t), intent(in) :: layer
+    type(attn_scratch_t), intent(inout) :: sc
+    integer(cuda_stream_kind), intent(in) :: stream
+    type(kv_cache_t), intent(inout) :: kv
+    integer, intent(in) :: pos
+
+    integer :: istat, h, j, n_ctx, kv_dim, kv_lr, qk_r, n_head, head_k
+    real(4) :: scale
+    real(4), allocatable :: h_absorbed(:), h_qpe(:), h_kv(:,:)
+    real(4), allocatable :: h_attn_v(:,:), scores(:)
+    real(4) :: maxs, denom, s, val
+
+    kv_lr = layer%kv_lora_rank   ! 512
+    qk_r  = layer%qk_rope       ! 64
+    kv_dim = kv_lr + qk_r       ! 576
+    n_head = layer%n_head        ! 64
+    head_k = layer%qk_nope + qk_r  ! 192
+    scale = 1.0 / sqrt(real(head_k))  ! 1/sqrt(192)
+    n_ctx = pos + 1  ! number of tokens to attend to (causal: 0..pos)
+
+    ! Sync GPU before D2H
+    istat = cudaStreamSynchronize(stream)
+
+    ! Store current token's KV to cache: [kv_cmpr(512) | k_pe_roped(64)]
+    call kv_store_k<<<(kv_dim+255)/256, 256, 0, stream>>>( &
+         sc%kv_cmpr, sc%kv(kv_lr + 1), kv%k(1, pos + 1), kv_lr, qk_r)
+    kv%pos = pos + 1
+
+    ! D2H: copy Q_absorbed and q_pe to host
+    allocate(h_absorbed(kv_lr * n_head))  ! (512, 64) flat
+    allocate(h_qpe(qk_r * n_head))       ! (64, 64) flat
+    h_absorbed = sc%absorbed(1:kv_lr * n_head)
+
+    ! Extract q_pe per head from sc%q: at offset qk_nope within each head's block
+    block
+      real(4) :: h_q_full(layer%q_full)
+      h_q_full = sc%q(1:layer%q_full)
+      do h = 1, n_head
+        h_qpe((h-1)*qk_r+1 : h*qk_r) = &
+             h_q_full((h-1)*head_k + layer%qk_nope + 1 : (h-1)*head_k + head_k)
+      end do
+    end block
+
+    ! D2H: KV cache
+    allocate(h_kv(kv_dim, n_ctx))
+    h_kv(1:kv_dim, 1:n_ctx) = kv%k(1:kv_dim, 1:n_ctx)
+
+    ! CPU attention: per head, dot product + softmax + weighted V sum
+    allocate(h_attn_v(kv_lr, n_head))
+    allocate(scores(n_ctx))
+
+    do h = 1, n_head
+      ! Dot products: Q_h(576) . K_cache(576, j) * scale
+      maxs = -1.0e30
+      do j = 1, n_ctx
+        s = 0.0
+        do istat = 1, kv_lr
+          s = s + h_absorbed((h-1)*kv_lr + istat) * h_kv(istat, j)
+        end do
+        do istat = 1, qk_r
+          s = s + h_qpe((h-1)*qk_r + istat) * h_kv(kv_lr + istat, j)
+        end do
+        scores(j) = s * scale
+        if (scores(j) > maxs) maxs = scores(j)
+      end do
+
+      ! Softmax (numerically stable)
+      denom = 0.0
+      do j = 1, n_ctx
+        scores(j) = exp(scores(j) - maxs)
+        denom = denom + scores(j)
+      end do
+      if (denom > 0.0) then
+        do j = 1, n_ctx
+          scores(j) = scores(j) / denom
+        end do
+      end if
+
+      ! Weighted V sum (V = first 512 dims of KV cache)
+      h_attn_v(1:kv_lr, h) = 0.0
+      do j = 1, n_ctx
+        val = scores(j)
+        do istat = 1, kv_lr
+          h_attn_v(istat, h) = h_attn_v(istat, h) + val * h_kv(istat, j)
+        end do
+      end do
+    end do
+
+    deallocate(h_absorbed, h_qpe, h_kv, scores)
+
+    ! H2D: upload attn_V(512, 64) to device for batched wv_b decompress
+    ! Store per-head V results into sc%kv_cmpr-sized slots for wv_b
+    ! wv_b is (kv_lora_rank, v_head, n_head) = (512, 128, 64)
+    ! Use batched GEMV: same pattern as wk_b absorption
+    block
+      integer :: nb_kv
+      real(4), device, allocatable :: d_attn_v(:)
+      integer(1), device, allocatable :: d_q8_attn_v(:)
+
+      nb_kv = kv_lr / QK
+      allocate(d_attn_v(kv_lr * n_head))
+      allocate(d_q8_attn_v(n_head * nb_kv * BB1))
+
+      d_attn_v = reshape(h_attn_v, [kv_lr * n_head])
+      deallocate(h_attn_v)
+
+      ! Quantize attn_V to Q8_1 for GEMV (per-head blocks)
+      call q8_1_quant_k<<<nb_kv * n_head, 32, 0, stream>>>(d_attn_v, d_q8_attn_v, &
+           nb_kv * n_head)
+
+      ! Batched wv_b: (512→128) × 64 heads
+      ! wv_b weight: (kv_lora_rank, v_head * n_head) = (512, 8192) in Q8_0
+      ! Stride between heads in weight: v_head * kv_lora_rank * BB0 / QK (in Q8_0 bytes)
+      call gpu_launch_gemv_batched_s(layer%d_wv_b, d_q8_attn_v, sc%v_out, &
+           nb_kv, layer%v_head, n_head, &
+           layer%v_head * nb_kv * BB0, &
+           nb_kv * BB1, &
+           layer%v_head, stream)
+
+      deallocate(d_attn_v, d_q8_attn_v)
+    end block
   end subroutine
 
   ! --- Private helpers ---
