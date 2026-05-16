@@ -205,11 +205,19 @@ contains
       allocate(d_bw(big_bytes), d_bx(BIG_COLS), d_by(BIG_ROWS))
       d_bx = 0.01
 
-      call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 200, big_ms)
+      call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 500, big_ms)
       write(*, '(a,i0,a,i0,a,f8.3,a)') &
         '  big [', BIG_COLS, ',', BIG_ROWS, '] GEMV-only: ', big_ms, ' ms'
       write(*, '(a,f8.2,a)') '  big GEMV bandwidth: ', &
         real(big_bytes) / (big_ms * 1.0e6), ' GB/s'
+
+      block
+        real(4) :: ms_2k
+        call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 2000, ms_2k)
+        write(*, '(a,f8.3,a,f8.2,a)') '  big 2000-iter:      ', ms_2k, ' ms  bw=', &
+          real(big_bytes) / (ms_2k * 1.0e6), ' GB/s'
+      end block
+
       deallocate(d_bw, d_bx, d_by)
     end block
   end subroutine
