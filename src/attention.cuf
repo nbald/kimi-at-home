@@ -36,7 +36,7 @@ module attention
   end type
 
   public :: attn_load_layer, attn_free_layer
-  public :: rms_norm_gpu
+  public :: rms_norm_gpu, rope_neox_k
   public :: attn_q_proj, attn_forward
 
 contains
@@ -238,7 +238,7 @@ contains
 
   subroutine attn_forward(layer, d_hidden, d_output, pos)
     type(attn_layer_t), intent(in) :: layer
-    real(4), device, intent(inout) :: d_hidden(*)
+    real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_output(*)
     integer, intent(in) :: pos
 
