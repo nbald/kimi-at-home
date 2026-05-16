@@ -174,14 +174,14 @@ $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                        $(BUILDDIR)/attention.o \
                        $(TESTDIR)/test_attn.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -cudalib=cublas
 
 $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                         $(BUILDDIR)/attention.o $(BUILDDIR)/infer.o \
                         $(TESTDIR)/test_infer.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -cudalib=cublas
 
 # === test / bench ===
 

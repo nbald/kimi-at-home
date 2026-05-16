@@ -1,8 +1,10 @@
 module infer
   use cudafor
+  use cublas
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use attention
+  use gpu_gemv_q8, only: q8_gemv
   implicit none
   private
 
@@ -10,8 +12,11 @@ module infer
 
   type, public :: engine_t
     type(attn_layer_t), allocatable :: layers(:)
+    type(attn_scratch_t) :: scratch
+    type(cublasHandle) :: cublas_h
     real(4), device, allocatable :: d_output_norm(:)
     integer(1), device, allocatable :: d_lm_head(:)
+    real(4), device, allocatable :: d_buf(:)
     integer :: n_layers = 0
     integer :: n_embd   = 0
     integer :: n_vocab  = 0
@@ -27,7 +32,7 @@ contains
     use model
     type(engine_t), intent(inout) :: eng
     type(model_t), intent(in) :: mdl
-    integer :: il
+    integer :: il, istat
     type(c_ptr) :: p
     real(real32), pointer :: hp_f32(:)
     integer(int8), pointer :: hp_bytes(:)
@@ -37,18 +42,31 @@ contains
     eng%n_embd   = mdl%params%n_embd
     eng%n_vocab  = mdl%params%vocab_size
 
+    istat = cublasCreate(eng%cublas_h)
+    if (istat /= 0) then
+      write(*,'(a,i0)') 'FAIL: cublasCreate rc=', istat; return
+    end if
+
     allocate(eng%layers(eng%n_layers))
 
     write(*,'(a,i0,a)') 'engine_load: loading ', eng%n_layers, ' attention layers...'
     do il = 0, eng%n_layers - 1
       call attn_load_layer(eng%layers(il + 1), mdl, il)
       if (.not. eng%layers(il + 1)%loaded) then
-        write(*,'(a,i0)') 'FAIL: attn_load_layer blk.', il
-        return
+        write(*,'(a,i0)') 'FAIL: attn_load_layer blk.', il; return
       end if
       if (mod(il + 1, 10) == 0) &
         write(*,'(a,i0,a,i0)') '  loaded ', il + 1, ' / ', eng%n_layers
     end do
+
+    ! Scratch (ds4 pattern: one alloc, zero hot-path malloc)
+    block
+      type(attn_layer_t) :: l1
+      l1 = eng%layers(1)
+      call attn_scratch_alloc(eng%scratch, l1%n_embd, l1%q_lora_rank, &
+           l1%q_full, l1%kv_a_dim, l1%kv_lora_rank, l1%n_head, l1%out_dim)
+    end block
+    allocate(eng%d_buf(eng%n_embd))
 
     p = model_tensor_ptr(mdl, 'output_norm.weight')
     if (.not. c_associated(p)) then
@@ -74,15 +92,18 @@ contains
 
   subroutine engine_free(eng)
     type(engine_t), intent(inout) :: eng
-    integer :: il
+    integer :: il, istat
     if (allocated(eng%layers)) then
       do il = 1, eng%n_layers
         call attn_free_layer(eng%layers(il))
       end do
       deallocate(eng%layers)
     end if
+    call attn_scratch_free(eng%scratch)
     if (allocated(eng%d_output_norm)) deallocate(eng%d_output_norm)
     if (allocated(eng%d_lm_head))    deallocate(eng%d_lm_head)
+    if (allocated(eng%d_buf))        deallocate(eng%d_buf)
+    istat = cublasDestroy(eng%cublas_h)
     eng%loaded = .false.
   end subroutine
 
@@ -111,19 +132,15 @@ contains
       lo = iand(int(raw(off + 1), 4), 255)
       hi = iand(int(raw(off + 2), 4), 255)
       bits = ior(lo, ishft(hi, 8))
-
       sign_bit = iand(ishft(bits, -15), 1)
       exp_bits = iand(ishft(bits, -10), 31)
       mant     = iand(bits, 1023)
-      if (exp_bits == 0) then
-        d_val = 0.0
-      else if (exp_bits == 31) then
+      if (exp_bits == 0 .or. exp_bits == 31) then
         d_val = 0.0
       else
         fb = ishft(sign_bit, 31) + ishft(exp_bits - 15 + 127, 23) + ishft(mant, 13)
         d_val = transfer(fb, d_val)
       end if
-
       do k = 1, QK8
         h_vec(ib * QK8 + k) = d_val * real(raw(off + 2 + k), 4)
       end do
@@ -133,26 +150,20 @@ contains
   end subroutine
 
   subroutine engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
-    use gpu_gemv_q8, only: q8_gemv
-    type(engine_t), intent(in) :: eng
+    type(engine_t), intent(inout) :: eng
     integer, intent(in) :: n_embd, n_vocab
     real(4), device, intent(inout) :: d_hidden(n_embd)
     real(4), device, intent(out)   :: d_logits(n_vocab)
-    real(4), device, allocatable :: d_buf(:), d_normed(:)
     integer :: il
 
-    allocate(d_buf(n_embd))
-
     do il = 1, eng%n_layers
-      call attn_forward(eng%layers(il), d_hidden, d_buf, 0)
-      d_hidden = d_buf
+      call attn_forward(eng%layers(il), d_hidden, eng%d_buf, 0, &
+           eng%scratch, eng%cublas_h)
+      d_hidden = eng%d_buf
     end do
 
-    allocate(d_normed(n_embd))
-    call rms_norm_gpu(d_hidden, eng%d_output_norm, d_normed, n_embd)
-    call q8_gemv(eng%d_lm_head, d_normed, d_logits, n_embd, n_vocab)
-
-    deallocate(d_buf, d_normed)
+    call rms_norm_gpu(d_hidden, eng%d_output_norm, eng%d_buf, n_embd)
+    call q8_gemv(eng%d_lm_head, eng%d_buf, d_logits, n_embd, n_vocab)
   end subroutine
 
 end module infer

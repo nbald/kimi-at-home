@@ -1,8 +1,10 @@
 module attention
   use cudafor
+  use cublas
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
-  use gpu_gemv_q8, only: q8_gemv
+  use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
+                          QK, BB0, BB1, NWARPS, WS
   implicit none
   private
 
@@ -10,40 +12,54 @@ module attention
   real(4), parameter :: RMS_EPS = 1.0e-5
 
   type, public :: attn_layer_t
-    ! Q8_0 weight blobs on GPU (raw bytes, row-major)
-    integer(1), device, allocatable :: d_wq_a(:)     ! [n_embd, q_lora_rank]
-    integer(1), device, allocatable :: d_wq_b(:)     ! [q_lora_rank, q_full]
-    integer(1), device, allocatable :: d_wkv_a(:)    ! [n_embd, kv_a_dim]
-    integer(1), device, allocatable :: d_wk_b(:)     ! [qk_nope, kv_lora_rank*n_head]
-    integer(1), device, allocatable :: d_wv_b(:)     ! [kv_lora_rank, v_head*n_head]
-    integer(1), device, allocatable :: d_wo(:)       ! [out_dim, n_embd]
-    ! F32 norm weights on GPU
-    real(4), device, allocatable :: d_attn_norm(:)   ! [n_embd]
-    real(4), device, allocatable :: d_q_a_norm(:)    ! [q_lora_rank]
-    real(4), device, allocatable :: d_kv_a_norm(:)   ! [kv_lora_rank]
-    ! Dimensions (from GGUF tensor shapes)
-    integer :: n_embd       = 0    ! 7168
-    integer :: n_head       = 0    ! 64
-    integer :: q_lora_rank  = 0    ! 1536
-    integer :: kv_lora_rank = 0    ! 512
-    integer :: qk_nope      = 0    ! 128 (from attn_k_b dim[0])
-    integer :: qk_rope      = 0    ! 64
-    integer :: v_head       = 0    ! 128 (from attn_v_b dim[1])
-    integer :: q_full       = 0    ! 12288 = n_head * (qk_nope + qk_rope)
-    integer :: kv_a_dim     = 0    ! 576  = kv_lora_rank + qk_rope
-    integer :: out_dim      = 0    ! 8192 = n_head * v_head
+    integer(1), device, allocatable :: d_wq_a(:)
+    integer(1), device, allocatable :: d_wq_b(:)
+    integer(1), device, allocatable :: d_wkv_a(:)
+    integer(1), device, allocatable :: d_wk_b(:)
+    integer(1), device, allocatable :: d_wv_b(:)
+    integer(1), device, allocatable :: d_wo(:)
+    real(4), device, allocatable :: d_attn_norm(:)
+    real(4), device, allocatable :: d_q_a_norm(:)
+    real(4), device, allocatable :: d_kv_a_norm(:)
+    ! wk_b dequantized to F32 for cuBLAS batched GEMM (ggml pattern)
+    real(4), device, allocatable :: d_wk_b_f32(:)
+    integer :: n_embd       = 0
+    integer :: n_head       = 0
+    integer :: q_lora_rank  = 0
+    integer :: kv_lora_rank = 0
+    integer :: qk_nope      = 0
+    integer :: qk_rope      = 0
+    integer :: v_head       = 0
+    integer :: q_full       = 0
+    integer :: kv_a_dim     = 0
+    integer :: out_dim      = 0
     logical :: loaded = .false.
   end type
 
+  ! Pre-allocated scratch (ds4 pattern: one struct, zero hot-path malloc)
+  type, public :: attn_scratch_t
+    real(4), device, allocatable :: normed(:)
+    real(4), device, allocatable :: qa(:)
+    real(4), device, allocatable :: qa_n(:)
+    real(4), device, allocatable :: q(:)
+    real(4), device, allocatable :: kv(:)
+    real(4), device, allocatable :: kv_cmpr(:)
+    real(4), device, allocatable :: absorbed(:)
+    real(4), device, allocatable :: v_out(:)
+    real(4), device, allocatable :: wo_out(:)
+    integer(1), device, allocatable :: q8_embd(:)
+    integer(1), device, allocatable :: q8_qlr(:)
+    logical :: ready = .false.
+  end type
+
   public :: attn_load_layer, attn_free_layer
+  public :: attn_scratch_alloc, attn_scratch_free
   public :: rms_norm_gpu, rope_neox_k
   public :: attn_q_proj, attn_forward
 
 contains
 
   ! --- RMSNorm GPU kernel ---
-  ! Reference: ggml rms_norm, ktransformers rms-norm.hpp
-  ! y[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]
   attributes(global) subroutine rms_norm_k(x, w, y, n)
     real(4), intent(in)  :: x(*), w(*)
     real(4), intent(out) :: y(*)
@@ -86,9 +102,80 @@ contains
     istat = cudaDeviceSynchronize()
   end subroutine
 
+  ! --- RoPE NEOX kernel ---
+  attributes(global) subroutine rope_neox_k(x, n_dim, n_heads, stride, pos, theta)
+    real(4), intent(inout) :: x(*)
+    integer, value :: n_dim, n_heads, stride, pos
+    real(4), value :: theta
+    integer :: h, i, half, base
+    real(4) :: freq, angle, cs, sn, a, b
+
+    h = blockIdx%x - 1
+    if (h >= n_heads) return
+    half = n_dim / 2
+    i = threadIdx%x - 1
+    if (i >= half) return
+
+    base = h * stride
+    freq = 1.0 / (theta ** (real(2 * i) / real(n_dim)))
+    angle = real(pos) * freq
+    cs = cos(angle)
+    sn = sin(angle)
+    a = x(base + i + 1)
+    b = x(base + half + i + 1)
+    x(base + i + 1)        = a * cs - b * sn
+    x(base + half + i + 1) = a * sn + b * cs
+  end subroutine
+
+  ! --- Vector add kernel ---
+  attributes(global) subroutine vec_add_k(a, b, y, n)
+    real(4), intent(in)  :: a(*), b(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n
+    integer :: i
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i <= n) y(i) = a(i) + b(i)
+  end subroutine
+
+  ! --- Scratch allocation (ds4 pattern: allocate once per engine) ---
+
+  subroutine attn_scratch_alloc(sc, n_embd, q_lora_rank, q_full, &
+       kv_a_dim, kv_lora_rank, n_head, out_dim)
+    type(attn_scratch_t), intent(inout) :: sc
+    integer, intent(in) :: n_embd, q_lora_rank, q_full, kv_a_dim, &
+         kv_lora_rank, n_head, out_dim
+
+    allocate(sc%normed(n_embd))
+    allocate(sc%qa(q_lora_rank))
+    allocate(sc%qa_n(q_lora_rank))
+    allocate(sc%q(q_full))
+    allocate(sc%kv(kv_a_dim))
+    allocate(sc%kv_cmpr(kv_lora_rank))
+    allocate(sc%absorbed(kv_lora_rank * n_head))
+    allocate(sc%v_out(out_dim))
+    allocate(sc%wo_out(n_embd))
+    allocate(sc%q8_embd((n_embd / QK) * BB1))
+    allocate(sc%q8_qlr((q_lora_rank / QK) * BB1))
+    sc%ready = .true.
+  end subroutine
+
+  subroutine attn_scratch_free(sc)
+    type(attn_scratch_t), intent(inout) :: sc
+    if (allocated(sc%normed))   deallocate(sc%normed)
+    if (allocated(sc%qa))       deallocate(sc%qa)
+    if (allocated(sc%qa_n))     deallocate(sc%qa_n)
+    if (allocated(sc%q))        deallocate(sc%q)
+    if (allocated(sc%kv))       deallocate(sc%kv)
+    if (allocated(sc%kv_cmpr))  deallocate(sc%kv_cmpr)
+    if (allocated(sc%absorbed)) deallocate(sc%absorbed)
+    if (allocated(sc%v_out))    deallocate(sc%v_out)
+    if (allocated(sc%wo_out))   deallocate(sc%wo_out)
+    if (allocated(sc%q8_embd))  deallocate(sc%q8_embd)
+    if (allocated(sc%q8_qlr))   deallocate(sc%q8_qlr)
+    sc%ready = .false.
+  end subroutine
+
   ! --- Layer loading ---
-  ! Copies GGUF-mmaped tensors (host) to GPU device memory.
-  ! Q8_0 weights are copied as raw bytes; F32 norms as float arrays.
 
   subroutine attn_load_layer(layer, mdl, il)
     use model
@@ -145,12 +232,10 @@ contains
     call load_q8_tensor(mdl, trim(pfx)//'attn_output.weight', &
          layer%d_wo, layer%out_dim, layer%n_embd)
 
-    layer%loaded = .true.
+    ! Dequantize wk_b to F32 for cuBLAS batched GEMM (ggml pattern)
+    call dequant_wk_b_f32(mdl, trim(pfx)//'attn_k_b.weight', layer)
 
-    write(*,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') &
-      'attn blk.', il, ': nope=', layer%qk_nope, &
-      ' rope=', layer%qk_rope, ' v=', layer%v_head, &
-      ' q_full=', layer%q_full, ' out=', layer%out_dim
+    layer%loaded = .true.
   end subroutine
 
   subroutine attn_free_layer(layer)
@@ -164,186 +249,174 @@ contains
     if (allocated(layer%d_attn_norm)) deallocate(layer%d_attn_norm)
     if (allocated(layer%d_q_a_norm))  deallocate(layer%d_q_a_norm)
     if (allocated(layer%d_kv_a_norm)) deallocate(layer%d_kv_a_norm)
+    if (allocated(layer%d_wk_b_f32)) deallocate(layer%d_wk_b_f32)
     layer%loaded = .false.
   end subroutine
 
-  ! --- Q projection ---
-  ! Reference: llama.cpp deepseek2.cpp lines 250-270
-  ! Pipeline: RMSNorm(hidden) -> wq_a GEMV -> RMSNorm -> wq_b GEMV
-  ! Input:  d_hidden [n_embd]
-  ! Output: d_q_out  [q_full] = [n_head * (qk_nope + qk_rope)]
-
+  ! --- Q projection (standalone, for testing) ---
   subroutine attn_q_proj(layer, d_hidden, d_q_out)
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_q_out(*)
-
     real(4), device, allocatable :: d_normed(:), d_qa(:), d_qa_normed(:)
 
     allocate(d_normed(layer%n_embd))
     allocate(d_qa(layer%q_lora_rank))
     allocate(d_qa_normed(layer%q_lora_rank))
-
     call rms_norm_gpu(d_hidden, layer%d_attn_norm, d_normed, layer%n_embd)
     call q8_gemv(layer%d_wq_a, d_normed, d_qa, layer%n_embd, layer%q_lora_rank)
     call rms_norm_gpu(d_qa, layer%d_q_a_norm, d_qa_normed, layer%q_lora_rank)
     call q8_gemv(layer%d_wq_b, d_qa_normed, d_q_out, layer%q_lora_rank, layer%q_full)
-
     deallocate(d_normed, d_qa, d_qa_normed)
   end subroutine
 
-  ! --- RoPE NEOX kernel ---
-  ! Reference: ggml rope_neox, ktransformers rope.hpp
-  ! Pairs: (i, i+dim/2) for i=0..dim/2-1
-  ! out[i]       = x[i]*cos - x[i+half]*sin
-  ! out[i+half]  = x[i]*sin + x[i+half]*cos
-  ! Handles n_heads slices at given stride (for strided Q layout).
-  attributes(global) subroutine rope_neox_k(x, n_dim, n_heads, stride, pos, theta)
-    real(4), intent(inout) :: x(*)
-    integer, value :: n_dim, n_heads, stride, pos
-    real(4), value :: theta
-    integer :: h, i, half, base
-    real(4) :: freq, angle, cs, sn, a, b
+  ! --- Full MLA forward: zero-alloc, zero-sync-until-end, cuBLAS batched ---
+  ! Pattern: ds4 scratch + ggml cuBLAS batched + no intermediate sync.
+  ! All kernels on default stream → execute in order without sync.
 
-    h = blockIdx%x - 1
-    if (h >= n_heads) return
-    half = n_dim / 2
-    i = threadIdx%x - 1
-    if (i >= half) return
-
-    base = h * stride
-    freq = 1.0 / (theta ** (real(2 * i) / real(n_dim)))
-    angle = real(pos) * freq
-    cs = cos(angle)
-    sn = sin(angle)
-    a = x(base + i + 1)
-    b = x(base + half + i + 1)
-    x(base + i + 1)        = a * cs - b * sn
-    x(base + half + i + 1) = a * sn + b * cs
-  end subroutine
-
-  ! --- Full MLA forward pass for single token ---
-  ! Reference: llama.cpp deepseek2.cpp build_arch_graph (absorption path)
-  !            ktransformers modeling_deepseek_v3.py DeepseekV3Attention.forward
-  !
-  ! Pipeline:
-  !   1. RMSNorm(hidden)
-  !   2. Q path: wq_a → norm → wq_b → split nope/rope → RoPE(rope)
-  !   3. KV path: wkv_a → split cmpr/kpe → norm(cmpr) → RoPE(kpe)
-  !   4. Absorb: wk_b^T @ q_nope per head → [512] per head
-  !   5. Attention: Q_absorbed·K / scale → softmax → ·V (trivial for 1 token)
-  !   6. wv_b decompress: wv_b^T @ attn_out per head → [v_head] per head
-  !   7. Output: wo @ flatten → [n_embd]
-  !   8. Residual: output + hidden
-
-  subroutine attn_forward(layer, d_hidden, d_output, pos)
+  subroutine attn_forward(layer, d_hidden, d_output, pos, sc, cublas_h)
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_output(*)
     integer, intent(in) :: pos
+    type(attn_scratch_t), intent(inout) :: sc
+    type(cublasHandle), intent(in) :: cublas_h
 
-    integer :: h, head_k, head_wk_bytes, head_vb_bytes, istat
-    integer :: q_off, a_off, wk_off
-    real(4), device, allocatable :: d_normed(:), d_q(:)
-    real(4), device, allocatable :: d_kv(:), d_kv_cmpr(:)
-    real(4), device, allocatable :: d_absorbed(:), d_v_out(:), d_wo_out(:)
+    integer :: head_k, nb_embd, nb_qlr, istat
+    real(4) :: alpha, beta
+    integer(8) :: strideA, strideB, strideC
 
     head_k = layer%qk_nope + layer%qk_rope
+    nb_embd = layer%n_embd / QK
+    nb_qlr  = layer%q_lora_rank / QK
 
-    ! --- Step 1: RMSNorm ---
-    allocate(d_normed(layer%n_embd))
-    call rms_norm_gpu(d_hidden, layer%d_attn_norm, d_normed, layer%n_embd)
+    ! --- 1. RMSNorm(hidden) → normed ---
+    call rms_norm_k<<<1, 256>>>(d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd)
 
-    ! --- Step 2: Q projection ---
-    allocate(d_q(layer%q_full))
-    call attn_q_proj_from_normed(layer, d_normed, d_q)
+    ! --- 2. Q path: quantize normed once, use for wq_a and wkv_a ---
+    call q8_1_quant_k<<<nb_embd, 32>>>(sc%normed, sc%q8_embd, nb_embd)
 
-    ! --- Step 3: KV projection ---
-    allocate(d_kv(layer%kv_a_dim))
-    allocate(d_kv_cmpr(layer%kv_lora_rank))
-    call q8_gemv(layer%d_wkv_a, d_normed, d_kv, layer%n_embd, layer%kv_a_dim)
-    deallocate(d_normed)
+    ! wq_a GEMV: normed[7168] → qa[1536]
+    call q8_0_q8_1_gemv_k<<<layer%q_lora_rank, dim3(WS, NWARPS, 1)>>>( &
+         layer%d_wq_a, sc%q8_embd, sc%qa, nb_embd, layer%q_lora_rank)
 
-    ! RMSNorm on kv_cmpr (first 512 of 576)
-    call rms_norm_gpu(d_kv, layer%d_kv_a_norm, d_kv_cmpr, layer%kv_lora_rank)
+    ! RMSNorm(qa) → qa_n
+    call rms_norm_k<<<1, 256>>>(sc%qa, layer%d_q_a_norm, sc%qa_n, layer%q_lora_rank)
 
-    ! --- Step 4: RoPE on q_pe and k_pe ---
-    ! q_pe: 64 heads × 64 dims, at offset qk_nope within each head's 192-dim block
-    ! k_pe: 1 head × 64 dims, at offset kv_lora_rank (512) in d_kv
-    call rope_neox_k<<<layer%n_head, 32>>>(d_q(layer%qk_nope + 1), &
+    ! Quantize qa_n for wq_b
+    call q8_1_quant_k<<<nb_qlr, 32>>>(sc%qa_n, sc%q8_qlr, nb_qlr)
+
+    ! wq_b GEMV: qa_n[1536] → q[12288]
+    call q8_0_q8_1_gemv_k<<<layer%q_full, dim3(WS, NWARPS, 1)>>>( &
+         layer%d_wq_b, sc%q8_qlr, sc%q, nb_qlr, layer%q_full)
+
+    ! --- 3. KV path: reuse q8_embd (same input normed) ---
+    call q8_0_q8_1_gemv_k<<<layer%kv_a_dim, dim3(WS, NWARPS, 1)>>>( &
+         layer%d_wkv_a, sc%q8_embd, sc%kv, nb_embd, layer%kv_a_dim)
+
+    ! RMSNorm(kv[1:512]) → kv_cmpr
+    call rms_norm_k<<<1, 256>>>(sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank)
+
+    ! --- 4. RoPE ---
+    call rope_neox_k<<<layer%n_head, 32>>>(sc%q(layer%qk_nope + 1), &
          layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
-    istat = cudaDeviceSynchronize()
-    call rope_neox_k<<<1, 32>>>(d_kv(layer%kv_lora_rank + 1), &
+    call rope_neox_k<<<1, 32>>>(sc%kv(layer%kv_lora_rank + 1), &
          layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
-    istat = cudaDeviceSynchronize()
 
-    ! --- Step 5: wk_b absorption ---
-    ! Per head: absorbed[h] = wk_b[h]^T @ q_nope[h], [128]→[512]
-    allocate(d_absorbed(layer%kv_lora_rank * layer%n_head))
-    head_wk_bytes = layer%kv_lora_rank * (layer%qk_nope / QK8) * BB8
-    do h = 0, layer%n_head - 1
-      q_off  = h * head_k + 1
-      wk_off = h * head_wk_bytes + 1
-      a_off  = h * layer%kv_lora_rank + 1
-      call q8_gemv(layer%d_wk_b(wk_off:), d_q(q_off:), &
-                   d_absorbed(a_off:), layer%qk_nope, layer%kv_lora_rank)
-    end do
+    ! --- 5. wk_b absorption: 1 cuBLAS call for all 64 heads ---
+    ! wk_b_f32: [128, 512, 64] stored as [128, 512*64] column-major per head
+    ! q nope:   head h at sc%q(h*head_k+1), 128 contiguous, stride head_k between heads
+    ! absorbed: [512, 64] contiguous
+    alpha = 1.0; beta = 0.0
+    strideA = int(layer%qk_nope, 8) * int(layer%kv_lora_rank, 8)
+    strideB = int(head_k, 8)
+    strideC = int(layer%kv_lora_rank, 8)
+    istat = cublasSgemmStridedBatched(cublas_h, &
+         CUBLAS_OP_T, CUBLAS_OP_N, &
+         layer%kv_lora_rank, 1, layer%qk_nope, &
+         alpha, &
+         layer%d_wk_b_f32, layer%qk_nope, strideA, &
+         sc%q, layer%qk_nope, strideB, &
+         beta, &
+         sc%absorbed, layer%kv_lora_rank, strideC, &
+         layer%n_head)
 
-    ! --- Step 6: Attention (single token → trivial) ---
-    ! For 1 token: softmax([score]) = 1.0, output = V for all heads.
-    ! V = d_kv_cmpr [512]. All heads see the same V (MQA).
-    ! Full attention with dot product is unnecessary here but the
-    ! wv_b decompress step below handles the V→output projection.
+    ! --- 6. Attention (single token: trivial, output = V) ---
+    ! V = kv_cmpr for all heads (MQA). wv_b decompresses below.
 
-    ! --- Step 7: wv_b decompress ---
-    ! All heads share the same V = kv_cmpr_normed [512].
-    ! wv_b stored as [512, v_head*n_head] = [512, 8192] Q8_0.
-    ! One GEMV for all 8192 output rows (same input V).
-    allocate(d_v_out(layer%out_dim))
-    call q8_gemv(layer%d_wv_b, d_kv_cmpr, d_v_out, &
-                 layer%kv_lora_rank, layer%out_dim)
+    ! --- 7. wv_b decompress: 1 Q8_0 GEMV for all 8192 rows ---
+    ! Input V = kv_cmpr[512], same for all heads → quantize once
+    block
+      integer :: nb_kv
+      nb_kv = layer%kv_lora_rank / QK
+      call q8_1_quant_k<<<nb_kv, 32>>>(sc%kv_cmpr, sc%q8_qlr, nb_kv)
+      call q8_0_q8_1_gemv_k<<<layer%out_dim, dim3(WS, NWARPS, 1)>>>( &
+           layer%d_wv_b, sc%q8_qlr, sc%v_out, nb_kv, layer%out_dim)
+    end block
 
-    deallocate(d_q, d_kv, d_kv_cmpr, d_absorbed)
+    ! --- 8. Output projection: wo GEMV ---
+    block
+      integer :: nb_out
+      integer(1), device, allocatable :: q8_vout(:)
+      nb_out = layer%out_dim / QK
+      allocate(q8_vout(nb_out * BB1))
+      call q8_1_quant_k<<<nb_out, 32>>>(sc%v_out, q8_vout, nb_out)
+      call q8_0_q8_1_gemv_k<<<layer%n_embd, dim3(WS, NWARPS, 1)>>>( &
+           layer%d_wo, q8_vout, sc%wo_out, nb_out, layer%n_embd)
+      deallocate(q8_vout)
+    end block
 
-    ! --- Step 8: Output projection ---
-    allocate(d_wo_out(layer%n_embd))
-    call q8_gemv(layer%d_wo, d_v_out, d_wo_out, layer%out_dim, layer%n_embd)
-    deallocate(d_v_out)
-
-    ! --- Step 9: Residual add ---
+    ! --- 9. Residual + single sync at end ---
     call vec_add_k<<<(layer%n_embd + 255) / 256, 256>>>( &
-         d_hidden, d_wo_out, d_output, layer%n_embd)
+         d_hidden, sc%wo_out, d_output, layer%n_embd)
     istat = cudaDeviceSynchronize()
-
-    deallocate(d_wo_out)
-  end subroutine
-
-  ! Vector add kernel: y = a + b
-  attributes(global) subroutine vec_add_k(a, b, y, n)
-    real(4), intent(in)  :: a(*), b(*)
-    real(4), intent(out) :: y(*)
-    integer, value :: n
-    integer :: i
-    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
-    if (i <= n) y(i) = a(i) + b(i)
-  end subroutine
-
-  ! Q projection from already-normed input (avoids double RMSNorm in forward)
-  subroutine attn_q_proj_from_normed(layer, d_normed, d_q_out)
-    type(attn_layer_t), intent(in) :: layer
-    real(4), device, intent(in)    :: d_normed(*)
-    real(4), device, intent(out)   :: d_q_out(*)
-    real(4), device, allocatable :: d_qa(:), d_qa_normed(:)
-
-    allocate(d_qa(layer%q_lora_rank))
-    allocate(d_qa_normed(layer%q_lora_rank))
-    call q8_gemv(layer%d_wq_a, d_normed, d_qa, layer%n_embd, layer%q_lora_rank)
-    call rms_norm_gpu(d_qa, layer%d_q_a_norm, d_qa_normed, layer%q_lora_rank)
-    call q8_gemv(layer%d_wq_b, d_qa_normed, d_q_out, layer%q_lora_rank, layer%q_full)
-    deallocate(d_qa, d_qa_normed)
   end subroutine
 
   ! --- Private helpers ---
+
+  subroutine dequant_wk_b_f32(mdl, name, layer)
+    use model
+    type(model_t), intent(in) :: mdl
+    character(len=*), intent(in) :: name
+    type(attn_layer_t), intent(inout) :: layer
+    type(c_ptr) :: p
+    integer(int8), pointer :: raw(:)
+    integer :: nbytes, n_total, ib, off, k
+    real(4), allocatable :: h_f32(:)
+    integer(4) :: lo, hi, bits, s, e, m, fb
+    real(4) :: d_val
+
+    n_total = layer%kv_lora_rank * layer%n_head
+    nbytes = n_total * (layer%qk_nope / QK8) * BB8
+    p = model_tensor_ptr(mdl, name)
+    if (.not. c_associated(p)) return
+    call c_f_pointer(p, raw, [nbytes])
+
+    allocate(h_f32(layer%qk_nope * n_total))
+
+    do ib = 0, (n_total * (layer%qk_nope / QK8)) - 1
+      off = ib * BB8
+      lo = iand(int(raw(off + 1), 4), 255)
+      hi = iand(int(raw(off + 2), 4), 255)
+      bits = ior(lo, ishft(hi, 8))
+      s = iand(ishft(bits, -15), 1)
+      e = iand(ishft(bits, -10), 31)
+      m = iand(bits, 1023)
+      if (e == 0 .or. e == 31) then
+        d_val = 0.0
+      else
+        fb = ishft(s, 31) + ishft(e - 15 + 127, 23) + ishft(m, 13)
+        d_val = transfer(fb, d_val)
+      end if
+      do k = 1, QK8
+        h_f32(ib * QK8 + k) = d_val * real(raw(off + 2 + k), 4)
+      end do
+    end do
+
+    allocate(layer%d_wk_b_f32(layer%qk_nope * n_total))
+    layer%d_wk_b_f32 = h_f32
+    deallocate(h_f32)
+  end subroutine
 
   subroutine load_f32_tensor(mdl, name, d_arr, n)
     use model
@@ -353,11 +426,9 @@ contains
     integer, intent(in) :: n
     type(c_ptr) :: p
     real(real32), pointer :: hp(:)
-
     p = model_tensor_ptr(mdl, name)
     if (.not. c_associated(p)) then
-      write(*,'(a,a)') 'WARN: tensor not found: ', name
-      return
+      write(*,'(a,a)') 'WARN: tensor not found: ', name; return
     end if
     call c_f_pointer(p, hp, [n])
     allocate(d_arr(n))
@@ -373,12 +444,10 @@ contains
     type(c_ptr) :: p
     integer(int8), pointer :: hp(:)
     integer :: nbytes
-
     nbytes = n_rows * (n_cols / QK8) * BB8
     p = model_tensor_ptr(mdl, name)
     if (.not. c_associated(p)) then
-      write(*,'(a,a)') 'WARN: tensor not found: ', name
-      return
+      write(*,'(a,a)') 'WARN: tensor not found: ', name; return
     end if
     call c_f_pointer(p, hp, [nbytes])
     allocate(d_arr(nbytes))
