@@ -55,6 +55,85 @@
     ret;
 }
 
+// q8_vecdot(w, w_off, q, q_off, kqs) -> float
+// Complete Q8_0 x Q8_1 vecdot for VDR=2: loads scales, packs bytes
+// via ld.global.b32, does 2x dp4a, returns d_w * d_q * sumi.
+// One call replaces: 2x scale16 + 4x pack4 + 2x dp4a_s32.
+.visible .func (.param .b32 retval) q8_vecdot(
+    .param .b64 w_ptr,
+    .param .b32 w_off,
+    .param .b64 q_ptr,
+    .param .b32 q_off,
+    .param .b32 kqs
+) {
+    .reg .b64 %aw, %aq, %t64;
+    .reg .b32 %wo, %qo, %kq, %off, %tmp;
+    .reg .b16 %hw, %hq;
+    .reg .f32 %dw, %dq, %res;
+    .reg .b32 %v0, %v1, %u0, %u1, %si;
+
+    ld.param.b64 %aw, [w_ptr];
+    ld.param.b32 %wo, [w_off];
+    ld.param.b64 %aq, [q_ptr];
+    ld.param.b32 %qo, [q_off];
+    ld.param.b32 %kq, [kqs];
+
+    // Q8_0 scale: FP16 at w_ptr + w_off
+    cvt.u64.u32 %t64, %wo;
+    add.u64 %t64, %aw, %t64;
+    ld.global.u16 %hw, [%t64];
+    cvt.f32.f16 %dw, %hw;
+
+    // Q8_1 scale: FP16 at q_ptr + q_off
+    cvt.u64.u32 %t64, %qo;
+    add.u64 %t64, %aq, %t64;
+    ld.global.u16 %hq, [%t64];
+    cvt.f32.f16 %dq, %hq;
+
+    // v0,v1 = 8 bytes from w at w_off + 2 + kqs*4 (2-byte aligned)
+    .reg .b16 %lo, %hi;
+    shl.b32 %tmp, %kq, 2;
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %tmp;
+    cvt.u64.u32 %t64, %off;
+    add.u64 %t64, %aw, %t64;
+    ld.global.u16 %lo, [%t64];
+    ld.global.u16 %hi, [%t64+2];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%t64+4];
+    ld.global.u16 %hi, [%t64+6];
+    cvt.u32.u16 %v1, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v1, %v1, %tmp;
+
+    // u0,u1 = 8 bytes from q at q_off + 4 + kqs*4 (4-byte aligned, use b32)
+    add.u32 %off, %qo, 4;
+    shl.b32 %tmp, %kq, 2;
+    add.u32 %off, %off, %tmp;
+    cvt.u64.u32 %t64, %off;
+    add.u64 %t64, %aq, %t64;
+    ld.global.b32 %u0, [%t64];
+    ld.global.b32 %u1, [%t64+4];
+
+    // dp4a: 2x int8x4 dot product
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+
+    // result = dw * dq * float(sumi)
+    cvt.rn.f32.s32 %res, %si;
+    mul.f32 %res, %res, %dw;
+    mul.f32 %res, %res, %dq;
+
+    mov.b32 %tmp, %res;
+    st.param.b32 [retval], %tmp;
+    ret;
+}
+
 // warp_reduce_sum_f32(x) -> sum of x across 32 lanes
 // Uses .b32 params to match nvfortran bind(C) ABI
 .visible .func (.param .b32 retval) warp_reduce_sum_f32(

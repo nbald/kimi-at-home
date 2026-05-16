@@ -42,6 +42,13 @@ module gpu_gemv_q8
       import :: c_float, c_int
       real(c_float), value :: f
     end function
+    attributes(device) real(c_float) function q8_vecdot(w, w_off, q, q_off, kqs) &
+        bind(C, name='q8_vecdot')
+      import :: c_float, c_int
+      integer(1), intent(in) :: w(*)
+      integer(c_int), value :: w_off, q_off, kqs
+      integer(1), intent(in) :: q(*)
+    end function
   end interface
 
   public :: q8_gemv, q8_gemv_bench, q8_gemv_kernel_bench
@@ -167,22 +174,7 @@ contains
     do kbx = tid / QI_VDR, nb - 1, BPI
       w_off = w_base + kbx * BB0
       q_off = kbx * BB1
-
-      d_w = scale16(w, w_off + 1)
-      d_q = scale16(q, q_off + 1)
-
-      qs_w = w_off + 3 + kqs * 4
-      qs_q = q_off + 5 + kqs * 4
-
-      v0 = pack4(w, qs_w)
-      v1 = pack4(w, qs_w + 4)
-      u0 = pack4(q, qs_q)
-      u1 = pack4(q, qs_q + 4)
-
-      sumi = dp4a_s32(v0, u0, 0)
-      sumi = dp4a_s32(v1, u1, sumi)
-
-      acc = acc + d_w * d_q * real(sumi, 4)
+      acc = acc + q8_vecdot(w, w_off, q, q_off, kqs)
     end do
 
     if (wid > 0) then
