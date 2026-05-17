@@ -54,6 +54,9 @@ dirs:
 
 # === src/ modules ===
 
+$(BUILDDIR)/utils.o: $(SRCDIR)/utils.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
 $(BUILDDIR)/fmmap.o: $(SRCDIR)/fmmap.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
@@ -196,7 +199,7 @@ $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(TESTDIR)/test_infer.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 
-$(BUILDDIR)/test_decode: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+$(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \

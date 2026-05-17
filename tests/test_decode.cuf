@@ -19,8 +19,10 @@ program test_decode
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use gpu_gemv_q8, only: q8_1_quant_k, QK
   use fmmap, only: mmap_t, mmap_open_populate, mmap_open_rw, mmap_close
+  use utils, only: stdout_line_buffered
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
+
 
   integer, parameter :: N_EMBD = 7168, N_FF = 2048, N_FF_DENSE = 18432
   integer, parameter :: N_EXPERT = 384, N_USED = 8, N_LAYERS = 61
@@ -55,6 +57,7 @@ program test_decode
   integer(c_int) :: fbuf(1)
   integer :: w
 
+  call stdout_line_buffered()
   call shmem_init()
   me = shmem_my_pe()
   npes = shmem_n_pes()

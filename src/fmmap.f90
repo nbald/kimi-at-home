@@ -35,6 +35,13 @@ module fmmap
       integer(c_int),    value      :: flags
     end function
 
+    integer(c_int) function c_open3(path, flags, mode) bind(C, name='open')
+      import :: c_int, c_char
+      character(c_char), intent(in) :: path(*)
+      integer(c_int),    value      :: flags
+      integer(c_int),    value      :: mode
+    end function
+
     integer(c_int) function c_close(fd) bind(C, name='close')
       import :: c_int
       integer(c_int), value :: fd
@@ -99,7 +106,7 @@ contains
     integer(c_int) :: fd, rc
     type(c_ptr) :: p
 
-    fd = c_open(trim(path) // c_null_char, ior(ior(O_RDWR, O_CREAT), O_TRUNC))
+    fd = c_open3(trim(path) // c_null_char, ior(ior(O_RDWR, O_CREAT), O_TRUNC), 420)
     if (fd < 0) return
 
     rc = c_ftruncate(fd, int(size, c_long))
