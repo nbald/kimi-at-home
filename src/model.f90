@@ -53,6 +53,7 @@ module model
 
   public :: model_load, model_unload, model_find_tensor, model_tensor_ptr
   public :: model_tensor_dims, model_tensor_type
+  public :: model_tensor_location
 
 contains
 
@@ -165,6 +166,22 @@ contains
     integer :: tt
     tt = m%tensors(idx)%ttype
   end function
+
+  subroutine model_tensor_location(m, name, shard_fd, file_offset)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(out) :: shard_fd
+    integer(int64), intent(out) :: file_offset
+    integer :: idx, s
+    integer(int64) :: tidx
+    shard_fd = -1; file_offset = 0
+    idx = model_find_tensor(m, name)
+    if (idx == 0) return
+    s = m%tensors(idx)%shard
+    tidx = m%tensors(idx)%tidx
+    shard_fd = m%shards(s)%mm%fd
+    file_offset = m%shards(s)%data_offset + m%shards(s)%tensors(tidx)%offset
+  end subroutine
 
   ! --- internal: split path parsing ---
 

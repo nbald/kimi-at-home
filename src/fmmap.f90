@@ -3,7 +3,7 @@ module fmmap
   implicit none
   private
 
-  public :: mmap_open, mmap_open_rw, mmap_open_populate, mmap_close
+  public :: mmap_open, mmap_open_rw, mmap_open_populate, mmap_close, mmap_dontneed
 
   type, public :: mmap_t
     type(c_ptr)       :: ptr  = c_null_ptr
@@ -63,12 +63,19 @@ module fmmap
   integer(c_int), parameter :: MAP_SHARED  = 1
   integer(c_int), parameter :: MAP_PRIVATE = 2
   integer(c_int), parameter :: MAP_POPULATE = 32768  ! 0x8000
+  integer(c_int), parameter :: MADV_DONTNEED = 4
 
   interface
     integer(c_int) function c_ftruncate(fd, length) bind(C, name='ftruncate')
       import :: c_int, c_long
       integer(c_int), value :: fd
       integer(c_long), value :: length
+    end function
+    integer(c_int) function c_madvise(addr, len, advice) bind(C, name='madvise')
+      import :: c_ptr, c_size_t, c_int
+      type(c_ptr), value :: addr
+      integer(c_size_t), value :: len
+      integer(c_int), value :: advice
     end function
   end interface
 
@@ -181,5 +188,12 @@ contains
     cur     = c_lseek(fd, cur,      0)  ! SEEK_SET = 0
     sz      = int(end_pos, c_size_t)
   end function
+
+  subroutine mmap_dontneed(ptr, nbytes)
+    type(c_ptr), intent(in) :: ptr
+    integer(c_size_t), intent(in) :: nbytes
+    integer(c_int) :: rc
+    rc = c_madvise(ptr, nbytes, MADV_DONTNEED)
+  end subroutine
 
 end module fmmap

@@ -1,18 +1,18 @@
 ! prepare_cache.f90 — Pre-populate /dev/shm expert weight cache for workers.
-! Run once per node (not under oshrun). Reads GGUF from NFS, writes to
-! /dev/shm/numa{0,1}/kimi-w{N}-experts.bin with header + hash validation.
+! Run once per node (not under oshrun). Reads GGUF via pread (no mmap page
+! cache buildup) + posix_fadvise(FADV_DONTNEED) to evict NFS pages.
 !
-! Layout per worker: 80 experts/layer × 60 layers × 3 projections (gate/up/down)
-!   Positions 0..47 = primary experts (round-robin: worker w owns experts w*48..(w+1)*48-1)
-!   Positions 48..79 = replicas from foreign workers (interleaved round-robin)
+! Layout per worker: n_total experts/layer × 60 layers × 3 projections
+!   Positions 0..47 = primary experts (round-robin: w*48..(w+1)*48-1)
+!   Positions 48..n_total-1 = replicas from foreign workers
 !
-! Usage: prepare_cache <shard-1.gguf> [--n-total 80] [--node-id N] [--n-workers 8]
+! Usage: prepare_cache <shard-1.gguf> [--n-total 83] [--node-id N] [--n-workers 8]
 program prepare_cache
   use iso_c_binding
   use iso_fortran_env, only: int8, int32, int64, real32
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
-  use model, only: model_t, model_load, model_unload, model_tensor_ptr
-  use moe, only: moe_config_t, moe_config_hash, moe_expert_owner, moe_replica_local_id
+  use model, only: model_t, model_load, model_unload, model_tensor_location
+  use moe, only: moe_config_t, moe_config_hash
   use quant, only: q4_0_row_bytes
   implicit none
 
@@ -20,6 +20,24 @@ program prepare_cache
   integer, parameter :: N_EXPERT = 384, N_LAYERS = 61, N_MOE_LAYERS = 60
   integer, parameter :: CACHE_HEADER_SIZE = 64
   integer, parameter :: CACHE_MAGIC = int(Z'454D494B')
+  integer, parameter :: FADV_DONTNEED = 4
+
+  interface
+    integer(c_long) function c_pread(fd, buf, count, offset) bind(C, name='pread')
+      import :: c_int, c_long, c_size_t, c_ptr
+      integer(c_int), value :: fd
+      type(c_ptr), value :: buf
+      integer(c_size_t), value :: count
+      integer(c_long), value :: offset
+    end function
+    integer(c_int) function c_fadvise(fd, offset, len, advice) &
+         bind(C, name='posix_fadvise')
+      import :: c_int, c_long
+      integer(c_int), value :: fd
+      integer(c_long), value :: offset, len
+      integer(c_int), value :: advice
+    end function
+  end interface
 
   character(len=512) :: gguf_path, shm_path, tname, arg
   type(model_t) :: mdl
@@ -29,7 +47,6 @@ program prepare_cache
   integer(int64) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
   integer(int64) :: layer_bytes, total_payload, total_bytes
   integer(int64) :: t0, t1, trate, my_hash, file_hash
-  type(c_ptr) :: mmap_ptr
   type(mmap_t) :: shm
   integer(int8), pointer :: shm_ptr(:)
   integer(int32), pointer :: hdr_i32(:)
@@ -63,7 +80,7 @@ program prepare_cache
   moe_cfg%n_primary = N_EXPERT / n_workers
   moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
 
-  ! Auto-detect node-id from hostname if not specified
+  ! Auto-detect node-id from hostname
   if (node_id < 0) then
     block
       interface
@@ -94,7 +111,7 @@ program prepare_cache
        ' n_primary=', moe_cfg%n_primary, ' n_replicas=', moe_cfg%n_replicas, &
        ' n_total=', moe_cfg%n_total
 
-  ! Load model (mmap, lazy)
+  ! Load model index (mmap headers only, lazy — no expert data touched)
   mdl = model_load(trim(gguf_path))
   if (.not. mdl%loaded) then
     write(*,'(a)') 'FATAL: model_load failed'; stop
@@ -106,8 +123,8 @@ program prepare_cache
   down_exp_bytes = int(q4_0_row_bytes(N_FF), int64) * int(N_EMBD, int64)
 
   ! Cache layout: [gate n_total×60L] [up n_total×60L] [down n_total×60L]
-  layer_bytes = int(moe_cfg%n_total, int64) * gate_exp_bytes  ! same for gate/up
-  total_payload = layer_bytes * N_MOE_LAYERS * 2 + &  ! gate + up
+  layer_bytes = int(moe_cfg%n_total, int64) * gate_exp_bytes
+  total_payload = layer_bytes * N_MOE_LAYERS * 2 + &
        int(moe_cfg%n_total, int64) * down_exp_bytes * N_MOE_LAYERS
   total_bytes = int(CACHE_HEADER_SIZE, int64) + total_payload
   copy_gb = real(total_payload) / 1.0e9
@@ -120,7 +137,7 @@ program prepare_cache
     write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', socket, &
          '/kimi-w', w_id - 1, '-experts.bin'
 
-    ! Check if cache already valid (magic + config hash)
+    ! Check if cache already valid
     shm = mmap_open_populate(trim(shm_path))
     if (int(shm%len, int64) == total_bytes) then
       call c_f_pointer(shm%ptr, hdr_i32, [16])
@@ -134,18 +151,18 @@ program prepare_cache
     end if
     if (shm%len > 0) call mmap_close(shm)
 
-    ! Create and fill
+    ! Create cache file
     write(*,'(a,a,a,f5.1,a)') '  WRITE: ', trim(shm_path), ' (', copy_gb, ' GB)'
     shm = mmap_open_rw(trim(shm_path), int(total_bytes, c_size_t))
     if (shm%len == 0) then
       write(*,'(a)') '  FATAL: cannot create shm file'; stop
     end if
 
-    ! Write header (magic + version + config hash)
+    ! Write header
     call c_f_pointer(shm%ptr, hdr_i32, [16])
     call c_f_pointer(shm%ptr, hdr_i64, [8])
     hdr_i32(1) = CACHE_MAGIC
-    hdr_i32(2) = 2  ! version 2 (worker-centric layout)
+    hdr_i32(2) = 3  ! version 3 (pread, worker-centric)
     hdr_i64(2) = my_hash
 
     ! Payload pointer
@@ -153,18 +170,18 @@ program prepare_cache
     pp = transfer(base_addr, pp)
     call c_f_pointer(pp, shm_ptr, [total_payload])
 
-    ! Copy experts layer by layer
+    ! Copy via pread (no mmap page cache buildup)
     call system_clock(count_rate=trate)
     call system_clock(t0)
 
     do il = 1, N_MOE_LAYERS
-      call copy_layer_experts(il, 'gate', gate_exp_bytes, 0_int64)
-      call copy_layer_experts(il, 'up', up_exp_bytes, layer_bytes * N_MOE_LAYERS)
-      call copy_layer_experts(il, 'down', down_exp_bytes, &
+      call copy_layer_pread(il, 'gate', gate_exp_bytes, 0_int64)
+      call copy_layer_pread(il, 'up', up_exp_bytes, layer_bytes * N_MOE_LAYERS)
+      call copy_layer_pread(il, 'down', down_exp_bytes, &
            layer_bytes * N_MOE_LAYERS * 2)
-
       if (mod(il, 10) == 0) write(*,'(a,i0,a,i0)') '    layer ', il, '/', N_MOE_LAYERS
     end do
+
     call system_clock(t1)
     write(*,'(a,f6.1,a,f5.2,a)') '    done in ', &
          real(t1-t0)/real(trate), 's (', &
@@ -178,54 +195,55 @@ program prepare_cache
 
 contains
 
-  subroutine copy_layer_experts(layer, proj_name, exp_bytes, section_offset)
+  subroutine copy_layer_pread(layer, proj_name, exp_bytes, section_offset)
     integer, intent(in) :: layer
     character(*), intent(in) :: proj_name
     integer(int64), intent(in) :: exp_bytes, section_offset
     integer :: local_id, global_eid, foreign_w, r, delta, idx
-    integer(int64) :: dst_offset
-    type(c_ptr) :: tensor_ptr
-    integer(int8), pointer :: src(:), dst(:)
-    integer(c_intptr_t) :: sa, da
-    type(c_ptr) :: sp, dp
+    integer(int64) :: dst_offset, file_off
+    integer :: shard_fd
     character(len=80) :: tensor_name
+    integer(c_intptr_t) :: da
+    type(c_ptr) :: dp
+    integer(c_long) :: nread
+    integer(c_int) :: rc
 
     write(tensor_name, '(a,i0,a,a,a)') 'blk.', layer, '.ffn_', trim(proj_name), '_exps.weight'
-    tensor_ptr = model_tensor_ptr(mdl, trim(tensor_name))
-    if (.not. c_associated(tensor_ptr)) then
+    call model_tensor_location(mdl, trim(tensor_name), shard_fd, file_off)
+    if (shard_fd < 0) then
       write(*,'(a,a)') '  FATAL: tensor not found: ', trim(tensor_name)
       stop
     end if
 
-    ! Copy each expert to its position in the cache
     do local_id = 0, moe_cfg%n_total - 1
       if (local_id < moe_cfg%n_primary) then
-        ! Primary: global expert = (w_id-1)*n_primary + local_id
         global_eid = (w_id - 1) * moe_cfg%n_primary + local_id
       else
-        ! Replica: decode which global expert this slot holds
         r = local_id - moe_cfg%n_primary
         delta = mod(r, 7)
         idx = r / 7
-        foreign_w = mod((w_id - 1) + 1 + delta, n_workers)  ! 0-based foreign worker
+        foreign_w = mod((w_id - 1) + 1 + delta, n_workers)
         global_eid = foreign_w * moe_cfg%n_primary + idx
       end if
 
-      ! Source: tensor_ptr + global_eid * exp_bytes
-      sa = transfer(tensor_ptr, sa) + int(global_eid, c_intptr_t) * int(exp_bytes, c_intptr_t)
-      sp = transfer(sa, sp)
-      call c_f_pointer(sp, src, [exp_bytes])
-
-      ! Destination: shm_ptr at section_offset + (layer-1)*n_total*exp_bytes + local_id*exp_bytes
+      ! Destination in tmpfs
       dst_offset = section_offset + &
            int(layer - 1, int64) * int(moe_cfg%n_total, int64) * exp_bytes + &
            int(local_id, int64) * exp_bytes
       da = transfer(c_loc(shm_ptr(1)), da) + int(dst_offset, c_intptr_t)
       dp = transfer(da, dp)
-      call c_f_pointer(dp, dst, [exp_bytes])
 
-      dst(1:exp_bytes) = src(1:exp_bytes)
+      ! pread directly into tmpfs buffer
+      nread = c_pread(int(shard_fd, c_int), dp, &
+           int(exp_bytes, c_size_t), &
+           int(file_off + int(global_eid, int64) * exp_bytes, c_long))
     end do
+
+    ! Evict NFS pages for this tensor (all 384 experts)
+    rc = c_fadvise(int(shard_fd, c_int), &
+         int(file_off, c_long), &
+         int(int(N_EXPERT, int64) * exp_bytes, c_long), &
+         int(FADV_DONTNEED, c_int))
   end subroutine
 
 end program prepare_cache

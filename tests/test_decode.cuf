@@ -40,7 +40,7 @@ program test_decode
   type(moe_config_t) :: moe_cfg
   character(len=512) :: gguf_path
   integer :: token_id
-  integer :: cfg_n_total = 80
+  integer :: cfg_n_total = -1
 
   ! SHMEM symmetric heap
   type(c_ptr) :: flag_cp, act_cp, nsel_cp, ids_cp, wts_cp, layer_cp
@@ -86,7 +86,7 @@ program test_decode
       end if
     end do
   end block
-  moe_cfg%n_total = cfg_n_total
+  if (cfg_n_total > 0) moe_cfg%n_total = cfg_n_total
   moe_cfg%n_primary = N_EXPERT / n_workers
   moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
   if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
