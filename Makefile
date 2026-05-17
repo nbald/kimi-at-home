@@ -75,8 +75,11 @@ $(BUILDDIR)/model.o: $(SRCDIR)/model.f90 $(BUILDDIR)/gguf.o | dirs
 $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
-$(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o | dirs
-	$(FC) $(FFLAGS) $(OMPFLAG) -c $< -o $@
+$(BUILDDIR)/dispatch.o: $(SRCDIR)/dispatch.f90 $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) -c $< -o $@
+
+$(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o $(BUILDDIR)/dispatch.o | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) -c $< -o $@
 
 $(BUILDDIR)/quant_avx2.o: $(SRCDIR)/quant_avx2.S | dirs
 	gcc -c $< -o $@
@@ -202,7 +205,7 @@ $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
-                         $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
                          $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
                          $(BUILDDIR)/infer.o \

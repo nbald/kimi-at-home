@@ -12,9 +12,23 @@ module worker
   integer, public, parameter :: WORKER_BACKEND_INT = 1
   integer, public, parameter :: WORKER_BACKEND_ASM = 2
 
+  integer, parameter :: CACHE_HEADER_SIZE = 64
+  integer, parameter :: CACHE_MAGIC = int(Z'454D494B')
+  integer, parameter :: SHMEM_CMP_GE = 5
+
+  type, public :: worker_state_t
+    type(c_ptr) :: gate_cp, up_cp, down_cp
+    integer(int64) :: layer_gate_bytes, layer_up_bytes, layer_down_bytes
+    integer(int64) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
+    integer :: n_embd, n_ff, n_moe_layers, n_total
+    integer :: w_id
+    logical :: ready = .false.
+  end type
+
   public :: worker_q4_0_selected_matvec
   public :: worker_swiglu_expert
   public :: worker_swiglu_q8_0
+  public :: worker_init, worker_loop
 
   interface
     real(c_float) function c_q4_0_dot_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -273,6 +287,140 @@ contains
         qs_p, sc_p, nb_d)
     end do
     !$omp end parallel do
+  end subroutine
+
+  subroutine worker_init(ws, disp, moe_cfg, me, n_workers)
+    use iso_c_binding, only: c_size_t, c_intptr_t, c_f_pointer, c_int32_t => c_int32_t
+    use dispatch, only: dispatch_t, c_ptr_add
+    use moe, only: moe_config_t, moe_config_hash
+    use fmmap, only: mmap_t, mmap_open_populate
+    type(worker_state_t), intent(inout) :: ws
+    type(dispatch_t), intent(in) :: disp
+    type(moe_config_t), intent(in) :: moe_cfg
+    integer, intent(in) :: me, n_workers
+
+    integer, parameter :: N_EMBD = 7168, N_FF = 2048, N_MOE_LAYERS = 60
+    type(mmap_t) :: shm_cache
+    character(len=128) :: shm_path
+    integer(c_size_t) :: total_bytes
+    integer(4), pointer :: hdr_i32(:)
+    integer(int64), pointer :: hdr_i64(:)
+    integer(c_intptr_t) :: base_addr
+    integer(int64) :: my_hash, total_gate, total_up, total_down
+
+    ws%w_id = me
+    ws%n_embd = N_EMBD
+    ws%n_ff = N_FF
+    ws%n_moe_layers = N_MOE_LAYERS
+    ws%n_total = moe_cfg%n_total
+    ws%gate_exp_bytes = int(q4_0_row_bytes(N_EMBD), int64) * int(N_FF, int64)
+    ws%up_exp_bytes = ws%gate_exp_bytes
+    ws%down_exp_bytes = int(q4_0_row_bytes(N_FF), int64) * int(N_EMBD, int64)
+    ws%layer_gate_bytes = int(ws%n_total, int64) * ws%gate_exp_bytes
+    ws%layer_up_bytes = int(ws%n_total, int64) * ws%up_exp_bytes
+    ws%layer_down_bytes = int(ws%n_total, int64) * ws%down_exp_bytes
+    total_gate = ws%layer_gate_bytes * int(N_MOE_LAYERS, int64)
+    total_up = ws%layer_up_bytes * int(N_MOE_LAYERS, int64)
+    total_down = ws%layer_down_bytes * int(N_MOE_LAYERS, int64)
+
+    total_bytes = int(total_gate + total_up + total_down + CACHE_HEADER_SIZE, c_size_t)
+    my_hash = moe_config_hash(moe_cfg, n_workers, me)
+    write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', mod(me - 1, 2), &
+         '/kimi-w', me - 1, '-experts.bin'
+
+    shm_cache = mmap_open_populate(trim(shm_path))
+    if (int(shm_cache%len, int64) /= int(total_bytes, int64)) then
+      write(*,'(a,i0,a,a)') 'PE ', me, ': cache wrong size: ', trim(shm_path)
+      error stop 'Run prepare_cache before oshrun.'
+    end if
+    call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
+    call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
+    if (hdr_i32(1) /= CACHE_MAGIC .or. hdr_i64(2) /= my_hash) then
+      write(*,'(a,i0,a)') 'PE ', me, ': cache hash mismatch'
+      error stop 'Re-run prepare_cache.'
+    end if
+    if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
+
+    base_addr = transfer(shm_cache%ptr, base_addr) + int(CACHE_HEADER_SIZE, c_intptr_t)
+    ws%gate_cp = transfer(base_addr, ws%gate_cp)
+    base_addr = base_addr + int(total_gate, c_intptr_t)
+    ws%up_cp = transfer(base_addr, ws%up_cp)
+    base_addr = base_addr + int(total_up, c_intptr_t)
+    ws%down_cp = transfer(base_addr, ws%down_cp)
+    ws%ready = .true.
+  end subroutine
+
+  subroutine worker_loop(ws, disp)
+    use iso_c_binding, only: c_size_t, c_int32_t, c_intptr_t, c_f_pointer
+    use dispatch, only: dispatch_t, c_ptr_add
+    use shmem, only: shmem_int32_wait_until, shmem_float_put_nbi, &
+         shmem_putmem_nbi, shmem_quiet
+    type(worker_state_t), intent(in) :: ws
+    type(dispatch_t), intent(in) :: disp
+
+    integer :: global_layer, moe_layer, ns, k, il, lid
+    real(real32), allocatable :: partial(:), local_out(:)
+    integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
+    integer(c_int) :: fbuf(1)
+    integer(int64) :: offset
+    integer(c_int), contiguous, pointer :: my_rflag(:)
+    type(c_ptr) :: my_rflag_cp
+
+    allocate(partial(ws%n_embd), local_out(ws%n_embd))
+    my_rflag_cp = c_ptr_add(disp%rflag_cp, int(ws%w_id - 1, c_size_t) * 4_c_size_t)
+    call c_f_pointer(my_rflag_cp, my_rflag, [1])
+
+    global_layer = 0
+    do
+      global_layer = global_layer + 1
+      call shmem_int32_wait_until(disp%req_flag(1), SHMEM_CMP_GE, &
+           int(global_layer, c_int32_t))
+
+      moe_layer = disp%req_layer(1)
+      if (moe_layer < 0) exit
+
+      ns = disp%req_nsel(1)
+      partial = 0.0_real32
+
+      if (ns > 0) then
+        do k = 1, ns
+          lid = disp%req_ids(k)
+          offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
+          call get_slice_cp(ws%gate_cp, offset, lid, ws%gate_exp_bytes, g_slice)
+          offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
+          call get_slice_cp(ws%up_cp, offset, lid, ws%up_exp_bytes, u_slice)
+          offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
+          call get_slice_cp(ws%down_cp, offset, lid, ws%down_exp_bytes, d_slice)
+
+          call worker_swiglu_expert(g_slice, u_slice, d_slice, &
+               disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM)
+          do il = 1, ws%n_embd
+            partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
+          end do
+        end do
+      end if
+
+      call shmem_float_put_nbi(disp%resp_out((ws%w_id - 1) * ws%n_embd + 1), &
+           partial, int(ws%n_embd, c_size_t), 0_c_int)
+      fbuf(1) = global_layer
+      call shmem_putmem_nbi(my_rflag, fbuf, 4_c_size_t, 0_c_int)
+      call shmem_quiet()
+    end do
+
+    deallocate(partial, local_out)
+  end subroutine
+
+  subroutine get_slice_cp(base, layer_offset, local_id, expert_bytes, slice)
+    type(c_ptr), intent(in) :: base
+    integer(int64), intent(in) :: layer_offset, expert_bytes
+    integer, intent(in) :: local_id
+    integer(int8), pointer, intent(out) :: slice(:)
+    integer(c_intptr_t) :: addr
+    type(c_ptr) :: p
+    addr = transfer(base, addr) + &
+         int(layer_offset + int(local_id, int64) * expert_bytes, c_intptr_t)
+    p = transfer(addr, p)
+    call c_f_pointer(p, slice, [expert_bytes])
   end subroutine
 
 end module worker
