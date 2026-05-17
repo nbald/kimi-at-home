@@ -12,9 +12,7 @@ module worker
   integer, public, parameter :: WORKER_BACKEND_INT = 1
   integer, public, parameter :: WORKER_BACKEND_ASM = 2
 
-  integer, parameter :: CACHE_HEADER_SIZE = 64
-  integer, parameter :: CACHE_MAGIC = int(Z'454D494B')
-  integer, parameter :: SHMEM_CMP_GE = 5
+  ! CACHE_HEADER_SIZE, CACHE_MAGIC, SHMEM_CMP_GE from dispatch module
 
   type, public :: worker_state_t
     type(c_ptr) :: gate_cp, up_cp, down_cp
@@ -291,7 +289,7 @@ contains
 
   subroutine worker_init(ws, disp, moe_cfg, me, n_workers, n_embd, n_ff, n_moe_layers)
     use iso_c_binding, only: c_size_t, c_intptr_t, c_f_pointer, c_int32_t => c_int32_t
-    use dispatch, only: dispatch_t, c_ptr_add
+    use dispatch, only: dispatch_t, c_ptr_add, CACHE_HEADER_SIZE, CACHE_MAGIC
     use moe, only: moe_config_t, moe_config_hash
     use fmmap, only: mmap_t, mmap_open_populate
     type(worker_state_t), intent(inout) :: ws
@@ -350,7 +348,7 @@ contains
 
   subroutine worker_loop(ws, disp)
     use iso_c_binding, only: c_size_t, c_int32_t, c_intptr_t, c_f_pointer
-    use dispatch, only: dispatch_t, c_ptr_add
+    use dispatch, only: dispatch_t, c_ptr_add, SHMEM_CMP_GE
     use shmem, only: shmem_int32_wait_until, shmem_float_put_nbi, &
          shmem_putmem_nbi, shmem_quiet
     type(worker_state_t), intent(in) :: ws

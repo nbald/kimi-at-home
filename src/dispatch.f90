@@ -7,7 +7,9 @@ module dispatch
   private
 
   integer, parameter :: MAX_WORKERS = 16
-  integer, parameter :: SHMEM_CMP_GE = 5
+  integer, public, parameter :: SHMEM_CMP_GE = 5
+  integer, public, parameter :: CACHE_HEADER_SIZE = 64
+  integer, public, parameter :: CACHE_MAGIC = int(Z'454D494B')
 
   type, public :: dispatch_t
     integer(c_int), contiguous, pointer :: req_flag(:), req_nsel(:)

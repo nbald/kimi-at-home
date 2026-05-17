@@ -102,10 +102,7 @@ contains
 
     call engine_load(eng, mdl)
     if (.not. eng%loaded) error stop 'engine_load failed'
-    call engine_load_moe(eng, n_workers, mdl%params%n_expert, &
-         mdl%params%n_expert_used, mdl%params%n_layer - mdl%params%dense_lead, &
-         mdl%params%n_ff_exp, mdl%params%n_ff_dense, &
-         mdl%params%routed_scaling_factor, MAX_CTX)
+    call engine_load_moe(eng, n_workers, mdl%params, MAX_CTX)
 
     write(*,'(a)') '  waiting for workers...'; flush(6)
     call shmem_barrier_all()

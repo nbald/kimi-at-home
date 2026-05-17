@@ -342,16 +342,16 @@ contains
   end subroutine
 
   ! Load MoE/FFN GPU state from /dev/shm engine cache + allocate KV caches
-  subroutine engine_load_moe(eng, n_workers, n_expert, n_used, n_moe_layers, &
-       n_ff, n_ff_dense, scaling, max_ctx)
+  subroutine engine_load_moe(eng, n_workers, params, max_ctx)
+    use model, only: model_params_t
     use fmmap, only: mmap_t, mmap_open_populate
     use quant, only: Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
     type(engine_t), intent(inout) :: eng
-    integer, intent(in) :: n_workers, n_expert, n_used, n_moe_layers
-    integer, intent(in) :: n_ff, n_ff_dense, max_ctx
-    real(4), intent(in) :: scaling
+    integer, intent(in) :: n_workers, max_ctx
+    type(model_params_t), intent(in) :: params
 
-    integer :: il, istat, kv_dim
+    integer :: il, istat, kv_dim, n_expert, n_used, n_moe_layers, n_ff, n_ff_dense
+    real(4) :: scaling
     integer(int64) :: dense_gu_bytes, dense_d_bytes
     type(mmap_t) :: shm
     integer(int64) :: off
@@ -360,6 +360,13 @@ contains
     integer(int8), pointer :: lsg(:), lsu(:), lsd(:), ldg(:), ldu(:), ldd(:)
     real(real32), pointer :: lfn(:), lgi(:), lep(:)
     character(len=*), parameter :: ENG_SHM = '/dev/shm/kimi-engine.bin'
+
+    n_expert = params%n_expert
+    n_used = params%n_expert_used
+    n_moe_layers = params%n_layer - params%dense_lead
+    n_ff = params%n_ff_exp
+    n_ff_dense = params%n_ff_dense
+    scaling = params%routed_scaling_factor
 
     eng%n_workers = n_workers
     eng%n_expert = n_expert
