@@ -1,45 +1,38 @@
-! test_decode.cuf — Kimi K2.6 inference: GPU attention + distributed MoE.
-! PE 0 (gpu-5): engine on GPU1
-! PE 1-8 (h262-*): MoE expert workers
+! test_decode.cuf — Thin CLI for Kimi K2.6 inference.
+! PE 0: engine (GPU attention + MoE dispatch)
+! PE 1+: expert workers
 program test_decode
   use shmem
   use cudafor
   use iso_c_binding
-  use iso_fortran_env, only: int8, int32, int64, real32
-  use model, only: model_t, model_load, model_unload, model_tensor_ptr
-  use infer, only: engine_t, engine_load, engine_free, embed_token, engine_lm_head
-  use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k, &
-       f32_gemv_k, sigmoid_bias_k, silu_mul_k, topk_select_k, merge_workers_k
-  use gpu_launch, only: gpu_launch_gemv_s
-  use dispatch, only: dispatch_t, dispatch_init, dispatch_free, &
-       dispatch_send, dispatch_wait, dispatch_shutdown
-  use moe, only: moe_partition_routes, moe_config_t, moe_config_hash
+  use iso_fortran_env, only: int8, int64, real32
+  use model, only: model_t, model_load, model_unload
+  use infer, only: engine_t, engine_load, engine_load_moe, engine_free, engine_generate
+  use dispatch, only: dispatch_t, dispatch_init, dispatch_free
+  use moe, only: moe_config_t
   use worker, only: worker_state_t, worker_init, worker_loop
-  use quant, only: Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
-  use gpu_gemv_q8, only: q8_1_quant_k, QK
-  use fmmap, only: mmap_t, mmap_open_populate
   use utils, only: stdout_line_buffered
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
   integer, parameter :: N_EMBD = 7168, N_FF = 2048, N_FF_DENSE = 18432
   integer, parameter :: N_EXPERT = 384, N_USED = 8, N_LAYERS = 61
-  integer, parameter :: N_MOE_LAYERS = 60
+  integer, parameter :: N_MOE_LAYERS = 60, MAX_CTX = 512
   real(real32), parameter :: SCALING = 2.827_real32
 
-  integer(c_int) :: me, npes, n_workers
+  integer(c_int) :: me, npes, n_workers, istat
   type(model_t) :: mdl
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
   integer :: token_id = 1, cfg_n_total = -1, n_generate = 0
+  integer :: prompt_ids(16), n_prompt
 
   call stdout_line_buffered()
   call shmem_init()
   me = shmem_my_pe()
   npes = shmem_n_pes()
   n_workers = npes - 1
-
   if (n_workers < 1) then
     if (me == 0) write(*,'(a)') 'ERROR: need 2+ PEs'
     call shmem_finalize(); stop
@@ -53,14 +46,11 @@ program test_decode
     ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
 
   call dispatch_init(disp, n_workers, N_EMBD, N_USED)
-
   mdl = model_load(trim(gguf_path))
   if (.not. mdl%loaded) then
     write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
     call shmem_finalize(); error stop
   end if
-
-  call shmem_barrier_all()
 
   if (me == 0) then
     call run_engine()
@@ -103,321 +93,29 @@ contains
     if (cfg_n_total > 0) moe_cfg%n_total = cfg_n_total
   end subroutine
 
-  ! ===================================================================
-  ! PE 0: GPU attention + MoE dispatch engine
-  ! ===================================================================
   subroutine run_engine()
-    use attention, only: kv_cache_t, kv_cache_alloc, kv_cache_free
-    implicit none
-
     type(engine_t) :: eng
-    real(4), device, allocatable :: d_hidden(:), d_logits(:)
-    real(4), device, allocatable :: d_worker_buf(:)
-    real(4), allocatable :: h_norm(:), h_logits(:)
-    integer, allocatable :: sel_ids(:), w_nsel(:), w_lids(:,:)
-    real(real32), allocatable :: sel_wts(:), w_wts(:,:)
-
-    ! GPU MoE state
-    real(4), device, allocatable :: d_ffn_norm(:), d_gate_inp(:), d_exp_probs(:)
-    real(4), device, allocatable :: d_router_logits(:), d_router_scores(:), d_router_biased(:)
-    real(4), device, allocatable :: d_norm_buf(:)
-    integer, device, allocatable :: d_sel_ids(:)
-    real(4), device, allocatable :: d_sel_wts(:)
-    ! Shared expert GPU
-    integer(1), device, allocatable :: d_shexp_gate(:), d_shexp_up(:), d_shexp_down(:)
-    integer(1), device, allocatable :: d_q8_norm(:), d_q8_inter(:)
-    real(4), device, allocatable :: d_shexp_g_out(:), d_shexp_u_out(:)
-    real(4), device, allocatable :: d_shexp_inter(:), d_shexp_out(:)
-    integer(cuda_stream_kind) :: shexp_stream
-    ! Dense FFN layer 0 GPU
-    integer(1), device, allocatable :: d_dense_gate(:), d_dense_up(:), d_dense_down(:)
-    integer(1), device, allocatable :: d_q8_dense_inter(:)
-    real(4), device, allocatable :: d_dense_g_out(:), d_dense_u_out(:)
-    real(4), device, allocatable :: d_dense_inter(:), d_dense_out(:)
-
-    type(mmap_t) :: shm_eng
-    integer(int64) :: shexp_gu_bytes, shexp_d_bytes, dense_gu_bytes, dense_d_bytes
-    integer :: il, ww, k, n_vocab, cur_buf, istat
-    integer :: blks, nb_embd, nb_ff, nb_ff_dense
-    real(4) :: max_val
-    integer :: argmax
-    integer :: ml_hist(0:N_USED), ml_max_layer, n_replicas_used, n_total_dispatches
-    integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
 
     istat = cudaSetDevice(1)
-    n_vocab = mdl%params%vocab_size
-    blks = (N_EMBD + 255) / 256
-
     write(*,'(a,i0,a)') 'Engine: ', n_workers, ' workers'
     !$ write(*,'(a,i0)') '  OMP threads: ', omp_get_max_threads()
 
     call engine_load(eng, mdl)
     if (.not. eng%loaded) error stop 'engine_load failed'
-
-    nb_embd = N_EMBD / Q8_0_BLOCK_SIZE
-    shexp_gu_bytes = int(nb_embd, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(N_FF, int64)
-    nb_ff = N_FF / Q8_0_BLOCK_SIZE
-    shexp_d_bytes = int(nb_ff, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(N_EMBD, int64)
-    dense_gu_bytes = int(nb_embd, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(N_FF_DENSE, int64)
-    dense_d_bytes = int(N_FF_DENSE / Q8_0_BLOCK_SIZE, int64) * &
-         int(Q8_0_BLOCK_BYTES, int64) * int(N_EMBD, int64)
-    nb_ff_dense = N_FF_DENSE / Q8_0_BLOCK_SIZE
-
-    ! Load GPU weights from /dev/shm engine cache
-    block
-      integer(int64) :: off
-      integer(c_intptr_t) :: ba
-      type(c_ptr) :: cp
-      integer(int8), pointer :: lsg(:), lsu(:), lsd(:), ldg(:), ldu(:), ldd(:)
-      real(real32), pointer :: lfn(:), lgi(:), lep(:)
-      character(len=*), parameter :: ENG_SHM = '/dev/shm/kimi-engine.bin'
-
-      shm_eng = mmap_open_populate(ENG_SHM)
-      if (shm_eng%len == 0) error stop ENG_SHM//' not found. Run prepare_engine.'
-      write(*,'(a,f5.2,a)') '  engine cache: ', real(shm_eng%len)/1e9, ' GB'
-
-      off = 64
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lsg, [shexp_gu_bytes * N_MOE_LAYERS])
-      off = off + shexp_gu_bytes * N_MOE_LAYERS
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lsu, [shexp_gu_bytes * N_MOE_LAYERS])
-      off = off + shexp_gu_bytes * N_MOE_LAYERS
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lsd, [shexp_d_bytes * N_MOE_LAYERS])
-      off = off + shexp_d_bytes * N_MOE_LAYERS
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), ldg, [dense_gu_bytes])
-      off = off + dense_gu_bytes
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), ldu, [dense_gu_bytes])
-      off = off + dense_gu_bytes
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), ldd, [dense_d_bytes])
-      off = off + dense_d_bytes
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lfn, [N_EMBD * N_LAYERS])
-      off = off + int(N_EMBD, int64) * 4 * int(N_LAYERS, int64)
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lgi, [N_EMBD * N_EXPERT * N_MOE_LAYERS])
-      off = off + int(N_EMBD, int64) * int(N_EXPERT, int64) * 4 * int(N_MOE_LAYERS, int64)
-      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
-      call c_f_pointer(transfer(ba, cp), lep, [N_EXPERT * N_MOE_LAYERS])
-
-      allocate(d_ffn_norm(N_EMBD * N_LAYERS)); d_ffn_norm = lfn
-      allocate(d_gate_inp(N_EMBD * N_EXPERT * N_MOE_LAYERS)); d_gate_inp = lgi
-      allocate(d_exp_probs(N_EXPERT * N_MOE_LAYERS)); d_exp_probs = lep
-      allocate(d_router_logits(N_EXPERT), d_router_scores(N_EXPERT), d_router_biased(N_EXPERT))
-      allocate(d_norm_buf(N_EMBD), d_sel_ids(N_USED), d_sel_wts(N_USED))
-      d_sel_ids = 0; d_sel_wts = 0.0
-
-      allocate(d_shexp_gate(shexp_gu_bytes * N_MOE_LAYERS)); d_shexp_gate = lsg
-      allocate(d_shexp_up(shexp_gu_bytes * N_MOE_LAYERS)); d_shexp_up = lsu
-      allocate(d_shexp_down(shexp_d_bytes * N_MOE_LAYERS)); d_shexp_down = lsd
-      allocate(d_q8_norm(nb_embd * Q8_0_BLOCK_BYTES), d_q8_inter(nb_ff * Q8_0_BLOCK_BYTES))
-      allocate(d_shexp_g_out(N_FF), d_shexp_u_out(N_FF), d_shexp_inter(N_FF), d_shexp_out(N_EMBD))
-      istat = cudaStreamCreate(shexp_stream)
-
-      allocate(d_dense_gate(dense_gu_bytes)); d_dense_gate = ldg
-      allocate(d_dense_up(dense_gu_bytes)); d_dense_up = ldu
-      allocate(d_dense_down(dense_d_bytes)); d_dense_down = ldd
-      allocate(d_q8_dense_inter(nb_ff_dense * Q8_0_BLOCK_BYTES))
-      allocate(d_dense_g_out(N_FF_DENSE), d_dense_u_out(N_FF_DENSE))
-      allocate(d_dense_inter(N_FF_DENSE), d_dense_out(N_EMBD))
-      write(*,'(a)') '  GPU weights loaded from /dev/shm'
-    end block
+    call engine_load_moe(eng, n_workers, N_EXPERT, N_USED, N_MOE_LAYERS, &
+         N_FF, N_FF_DENSE, SCALING, MAX_CTX)
 
     write(*,'(a)') '  waiting for workers...'; flush(6)
     call shmem_barrier_all()
     write(*,'(a)') '  all ready'; flush(6)
 
-    ! Allocate host + device buffers
-    allocate(d_hidden(N_EMBD), d_logits(n_vocab))
-    allocate(d_worker_buf(N_EMBD * n_workers))
-    allocate(h_norm(N_EMBD), h_logits(n_vocab))
-    allocate(sel_ids(N_USED), sel_wts(N_USED))
-    allocate(w_nsel(n_workers), w_lids(N_USED, n_workers), w_wts(N_USED, n_workers))
+    prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
+    prompt_ids(4) = 15383; prompt_ids(5) = 387
+    n_prompt = 5
+    if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
 
-    ! --- KV cache + unified decode loop ---
-    block
-      integer, parameter :: MAX_CTX = 512
-      type(kv_cache_t) :: kv_caches(N_LAYERS)
-      integer :: kv_dim_alloc, it, n_prompt, n_total_tokens, pos, cur_token
-      integer :: prompt_ids(16), n_active, base2
-      integer(c_int32_t), pointer :: rflag_w2(:)
-      logical :: is_last_prefill
-
-      kv_dim_alloc = mdl%params%kv_lora_rank + &
-           (mdl%params%key_length - mdl%params%kv_lora_rank)
-      do il = 1, N_LAYERS
-        call kv_cache_alloc(kv_caches(il), kv_dim_alloc, MAX_CTX)
-      end do
-
-      prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
-      prompt_ids(4) = 15383; prompt_ids(5) = 387
-      n_prompt = 5
-      if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
-      n_total_tokens = n_prompt + n_generate
-
-      write(*,'(a,i0,a,i0,a)') '  prefill: ', n_prompt, &
-           ', generate: ', n_generate, ' tokens'
-      call system_clock(count_rate=trate)
-      ml_hist = 0; n_replicas_used = 0; n_total_dispatches = 0
-      pos = 0; argmax = 0
-
-      do it = 1, n_total_tokens
-        if (pos >= MAX_CTX) then
-          write(*,'(a,i0)') '  KV cache full at pos=', pos; exit
-        end if
-        cur_token = merge(prompt_ids(it), argmax - 1, it <= n_prompt)
-        is_last_prefill = (it == n_prompt)
-        if (is_last_prefill) call system_clock(t0)
-        if (it == n_prompt + 1) call system_clock(t_gen_start)
-
-        call embed_token(mdl, cur_token, d_hidden, N_EMBD)
-
-        ! Layer 0: attention + dense FFN (GPU)
-        call attn_forward(eng%layers(1), d_hidden, eng%d_ping, pos, &
-             eng%scratch, eng%stream, kv_caches(1))
-        call rms_norm_k<<<1, 256, 0, eng%stream>>>(eng%d_ping, d_ffn_norm(1), d_norm_buf, N_EMBD)
-        call q8_1_quant_k<<<nb_embd, 32, 0, eng%stream>>>(d_norm_buf, d_q8_norm, nb_embd)
-        call gpu_launch_gemv_s(d_dense_gate, d_q8_norm, d_dense_g_out, nb_embd, N_FF_DENSE, eng%stream)
-        call gpu_launch_gemv_s(d_dense_up, d_q8_norm, d_dense_u_out, nb_embd, N_FF_DENSE, eng%stream)
-        call silu_mul_k<<<(N_FF_DENSE+255)/256, 256, 0, eng%stream>>>( &
-             d_dense_g_out, d_dense_u_out, d_dense_inter, N_FF_DENSE)
-        call q8_1_quant_k<<<nb_ff_dense, 32, 0, eng%stream>>>(d_dense_inter, d_q8_dense_inter, nb_ff_dense)
-        call gpu_launch_gemv_s(d_dense_down, d_q8_dense_inter, d_dense_out, nb_ff_dense, N_EMBD, eng%stream)
-        call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_ping, d_dense_out, N_EMBD)
-        cur_buf = 1
-
-        ! Layers 1-60: attention + MoE
-        do il = 1, N_MOE_LAYERS
-          if (cur_buf == 1) then
-            call attn_forward(eng%layers(il+1), eng%d_ping, eng%d_pong, pos, &
-                 eng%scratch, eng%stream, kv_caches(il+1))
-            cur_buf = 2
-          else
-            call attn_forward(eng%layers(il+1), eng%d_pong, eng%d_ping, pos, &
-                 eng%scratch, eng%stream, kv_caches(il+1))
-            cur_buf = 1
-          end if
-
-          if (cur_buf == 1) then
-            call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_ping, d_ffn_norm(il*N_EMBD+1), d_norm_buf, N_EMBD)
-          else
-            call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_pong, d_ffn_norm(il*N_EMBD+1), d_norm_buf, N_EMBD)
-          end if
-          call f32_gemv_k<<<N_EXPERT,256,0,eng%stream>>>( &
-               d_gate_inp((il-1)*N_EMBD*N_EXPERT+1), d_norm_buf, d_router_logits, N_EMBD)
-          call sigmoid_bias_k<<<(N_EXPERT+255)/256,256,0,eng%stream>>>( &
-               d_router_logits, d_exp_probs((il-1)*N_EXPERT+1), d_router_scores, d_router_biased, N_EXPERT)
-          call topk_select_k<<<1,32,0,eng%stream>>>( &
-               d_router_biased, d_router_scores, d_sel_ids, d_sel_wts, N_EXPERT, N_USED, SCALING)
-          istat = cudaStreamSynchronize(eng%stream)
-
-          ! Shared expert (overlapped with dispatch + worker compute)
-          call q8_1_quant_k<<<nb_embd,32,0,shexp_stream>>>(d_norm_buf, d_q8_norm, nb_embd)
-          call gpu_launch_gemv_s(d_shexp_gate((il-1)*shexp_gu_bytes+1), d_q8_norm, &
-               d_shexp_g_out, nb_embd, N_FF, shexp_stream)
-          call gpu_launch_gemv_s(d_shexp_up((il-1)*shexp_gu_bytes+1), d_q8_norm, &
-               d_shexp_u_out, nb_embd, N_FF, shexp_stream)
-          call silu_mul_k<<<(N_FF+255)/256,256,0,shexp_stream>>>( &
-               d_shexp_g_out, d_shexp_u_out, d_shexp_inter, N_FF)
-          call q8_1_quant_k<<<nb_ff,32,0,shexp_stream>>>(d_shexp_inter, d_q8_inter, nb_ff)
-          call gpu_launch_gemv_s(d_shexp_down((il-1)*shexp_d_bytes+1), d_q8_inter, &
-               d_shexp_out, nb_ff, N_EMBD, shexp_stream)
-
-          ! D2H routing + partition + dispatch
-          sel_ids(1:N_USED) = d_sel_ids(1:N_USED)
-          sel_wts(1:N_USED) = d_sel_wts(1:N_USED)
-          h_norm(1:N_EMBD) = d_norm_buf(1:N_EMBD)
-          call moe_partition_routes(moe_cfg, sel_ids, sel_wts, N_USED, N_EXPERT, &
-               n_workers, w_nsel, w_lids, w_wts)
-
-          if (it >= n_prompt) then
-            ml_max_layer = maxval(w_nsel(1:n_workers))
-            ml_hist(ml_max_layer) = ml_hist(ml_max_layer) + 1
-            do ww = 1, n_workers
-              do k = 1, w_nsel(ww)
-                n_total_dispatches = n_total_dispatches + 1
-                if (w_lids(k, ww) >= moe_cfg%n_primary) n_replicas_used = n_replicas_used + 1
-              end do
-            end do
-          end if
-
-          call dispatch_send(disp, h_norm, w_nsel, w_lids, w_wts, il)
-          call dispatch_wait(disp)
-
-          ! Merge: workers already put to PE 0's resp_out
-          istat = cudaStreamSynchronize(shexp_stream)
-          d_worker_buf(1:n_workers*N_EMBD) = disp%resp_out(1:n_workers*N_EMBD)
-          if (cur_buf == 1) then
-            call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-                 d_worker_buf, d_shexp_out, eng%d_ping, N_EMBD, n_workers)
-          else
-            call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-                 d_worker_buf, d_shexp_out, eng%d_pong, N_EMBD, n_workers)
-          end if
-        end do  ! MoE layers
-
-        ! lm_head + greedy
-        if (cur_buf == 1) then
-          call engine_lm_head(eng, eng%d_ping, d_logits)
-        else
-          call engine_lm_head(eng, eng%d_pong, d_logits)
-        end if
-        h_logits(1:n_vocab) = d_logits(1:n_vocab)
-        max_val = -1e30; argmax = 1
-        do k = 1, n_vocab
-          if (h_logits(k) > max_val) then; max_val = h_logits(k); argmax = k; end if
-        end do
-        pos = pos + 1
-
-        if (it < n_prompt) then
-          write(*,'(a,i0,a,i0)') '  token ', it, ' / ', n_prompt
-        else if (is_last_prefill) then
-          call system_clock(t1)
-          write(*,'(a,f8.1,a)') '  last prefill (warm): ', &
-               real(t1-t0)/real(trate)*1e3, ' ms'
-          write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
-        else
-          write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', argmax-1, '  val=', max_val
-        end if
-      end do  ! token loop
-
-      if (n_generate > 0) then
-        call system_clock(t_gen_end)
-        block
-          integer :: n_gen
-          n_gen = min(n_generate, pos - n_prompt)
-          if (n_gen > 0) then
-            write(*,'(a,i0,a,f6.1,a)') '  generated ', n_gen, ' tokens in ', &
-                 real(t_gen_end-t_gen_start)/real(trate)*1e3, ' ms'
-            write(*,'(a,f6.1,a)') '  throughput: ', &
-                 real(n_gen)/(real(t_gen_end-t_gen_start)/real(trate)), ' tok/s'
-          end if
-        end block
-      end if
-
-      write(*,'(a)') '================================================'
-      write(*,'(a)') '  Dispatch stats:'
-      do k = 0, N_USED
-        if (ml_hist(k) > 0) write(*,'(a,i0,a,i0,a,f5.1,a)') &
-             '    max_load=', k, ': ', ml_hist(k), ' (', &
-             real(ml_hist(k))*100.0/max(sum(ml_hist),1), '%)'
-      end do
-      write(*,'(a,i0,a,i0,a,f5.1,a)') '    replicas: ', n_replicas_used, &
-           '/', n_total_dispatches, ' (', &
-           real(n_replicas_used)/max(n_total_dispatches,1)*100, '%)'
-      write(*,'(a)') 'PASS: inference complete'
-      write(*,'(a)') '================================================'
-
-      do il = 1, N_LAYERS
-        call kv_cache_free(kv_caches(il))
-      end do
-    end block
-
-    call dispatch_shutdown(disp)
+    call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, &
+         n_workers, moe_cfg)
     call engine_free(eng)
   end subroutine
 
