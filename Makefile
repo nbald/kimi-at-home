@@ -213,6 +213,16 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
 
 # === test / bench ===
 
+$(BUILDDIR)/prepare_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                           $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                           tools/prepare_cache.f90 | dirs
+	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
+
+$(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                            $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                            tools/prepare_engine.f90 | dirs
+	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
+
 test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
 	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
