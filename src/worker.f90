@@ -289,7 +289,7 @@ contains
     !$omp end parallel do
   end subroutine
 
-  subroutine worker_init(ws, disp, moe_cfg, me, n_workers)
+  subroutine worker_init(ws, disp, moe_cfg, me, n_workers, n_embd, n_ff, n_moe_layers)
     use iso_c_binding, only: c_size_t, c_intptr_t, c_f_pointer, c_int32_t => c_int32_t
     use dispatch, only: dispatch_t, c_ptr_add
     use moe, only: moe_config_t, moe_config_hash
@@ -297,9 +297,7 @@ contains
     type(worker_state_t), intent(inout) :: ws
     type(dispatch_t), intent(in) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
-    integer, intent(in) :: me, n_workers
-
-    integer, parameter :: N_EMBD = 7168, N_FF = 2048, N_MOE_LAYERS = 60
+    integer, intent(in) :: me, n_workers, n_embd, n_ff, n_moe_layers
     type(mmap_t) :: shm_cache
     character(len=128) :: shm_path
     integer(c_size_t) :: total_bytes
@@ -309,9 +307,9 @@ contains
     integer(int64) :: my_hash, total_gate, total_up, total_down
 
     ws%w_id = me
-    ws%n_embd = N_EMBD
-    ws%n_ff = N_FF
-    ws%n_moe_layers = N_MOE_LAYERS
+    ws%n_embd = n_embd
+    ws%n_ff = n_ff
+    ws%n_moe_layers = n_moe_layers
     ws%n_total = moe_cfg%n_total
     ws%gate_exp_bytes = int(q4_0_row_bytes(N_EMBD), int64) * int(N_FF, int64)
     ws%up_exp_bytes = ws%gate_exp_bytes

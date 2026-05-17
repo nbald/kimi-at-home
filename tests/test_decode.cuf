@@ -15,10 +15,7 @@ program test_decode
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
-  integer, parameter :: N_EMBD = 7168, N_FF = 2048, N_FF_DENSE = 18432
-  integer, parameter :: N_EXPERT = 384, N_USED = 8, N_LAYERS = 61
-  integer, parameter :: N_MOE_LAYERS = 60, MAX_CTX = 512
-  real(real32), parameter :: SCALING = 2.827_real32
+  integer, parameter :: MAX_CTX = 512
 
   integer(c_int) :: me, npes, n_workers, istat
   type(model_t) :: mdl
@@ -39,25 +36,28 @@ program test_decode
   end if
 
   call parse_args()
-  moe_cfg%n_primary = N_EXPERT / n_workers
-  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
-  if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
-    '  expert config: primary=', moe_cfg%n_primary, &
-    ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
-
-  call dispatch_init(disp, n_workers, N_EMBD, N_USED)
   mdl = model_load(trim(gguf_path))
   if (.not. mdl%loaded) then
     write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
     call shmem_finalize(); error stop
   end if
 
+  moe_cfg%n_primary = mdl%params%n_expert / n_workers
+  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
+  if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
+    '  expert config: primary=', moe_cfg%n_primary, &
+    ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
+
+  call dispatch_init(disp, n_workers, mdl%params%n_embd, mdl%params%n_expert_used)
+
   if (me == 0) then
     call run_engine()
   else
     block
       type(worker_state_t) :: ws
-      call worker_init(ws, disp, moe_cfg, me, n_workers)
+      call worker_init(ws, disp, moe_cfg, me, n_workers, &
+           mdl%params%n_embd, mdl%params%n_ff_exp, &
+           mdl%params%n_layer - mdl%params%dense_lead)
       call shmem_barrier_all()
       call worker_loop(ws, disp)
     end block
@@ -102,8 +102,10 @@ contains
 
     call engine_load(eng, mdl)
     if (.not. eng%loaded) error stop 'engine_load failed'
-    call engine_load_moe(eng, n_workers, N_EXPERT, N_USED, N_MOE_LAYERS, &
-         N_FF, N_FF_DENSE, SCALING, MAX_CTX)
+    call engine_load_moe(eng, n_workers, mdl%params%n_expert, &
+         mdl%params%n_expert_used, mdl%params%n_layer - mdl%params%dense_lead, &
+         mdl%params%n_ff_exp, mdl%params%n_ff_dense, &
+         mdl%params%routed_scaling_factor, MAX_CTX)
 
     write(*,'(a)') '  waiting for workers...'; flush(6)
     call shmem_barrier_all()
