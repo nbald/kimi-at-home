@@ -14,7 +14,8 @@ program test_decode
   use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k, &
        f32_gemv_k, sigmoid_bias_k, silu_mul_k
   use gpu_launch, only: gpu_launch_gemv_s
-  use moe, only: moe_router, moe_router_select, moe_partition_routes, rmsnorm
+  use moe, only: moe_router, moe_router_select, moe_partition_routes, rmsnorm, &
+       moe_config_t, moe_config_hash
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use gpu_gemv_q8, only: q8_1_quant_k, QK
@@ -36,6 +37,7 @@ program test_decode
 
   integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
+  type(moe_config_t) :: moe_cfg
   character(len=512) :: gguf_path
   integer :: token_id
   ! Expert placement config (CLI-overridable, defaults = our cluster)
@@ -95,6 +97,11 @@ program test_decode
       end if
     end do
   end block
+  moe_cfg%experts_local = cfg_experts_local
+  moe_cfg%ovl_start = cfg_ovl_start
+  moe_cfg%cross_per_node = cfg_cross_per_node
+  moe_cfg%experts_per_node = N_EXPERT / (n_workers / 2)
+  moe_cfg%n_nodes = n_workers / 2
   if (me == 0) write(*,'(a,i0,a,i0,a,i0,a,i0)') &
     '  expert config: local=', cfg_experts_local, ' cross=', cfg_experts_cross, &
     ' cross/node=', cfg_cross_per_node, ' ovl_start=', cfg_ovl_start
@@ -169,20 +176,6 @@ contains
     p = transfer(addr, p)
   end function
 
-  ! Config hash for cache validation (FNV-1a on integer params)
-  function expert_config_hash(n_workers, w_id, first_exp, n_local, n_cross, &
-       cross_per_node, ovl_start) result(h)
-    integer, intent(in) :: n_workers, w_id, first_exp, n_local, n_cross
-    integer, intent(in) :: cross_per_node, ovl_start
-    integer(int64) :: h
-    integer :: vals(7), i
-    vals = [n_workers, w_id, first_exp, n_local, n_cross, cross_per_node, ovl_start]
-    h = int(Z'CBF29CE484222325', int64)  ! FNV offset basis
-    do i = 1, 7
-      h = ieor(h, int(vals(i), int64))
-      h = h * int(Z'100000001B3', int64)  ! FNV prime
-    end do
-  end function
 
 
   subroutine get_expert_slice(base_ptr, local_id, expert_bytes, slice)
@@ -574,7 +567,7 @@ contains
       ! CPU top-8 on biased scores, weights from raw scores
       call moe_router_select(h_biased, h_scores, N_EXPERT, N_USED, SCALING, &
            sel_ids, sel_wts)
-      call moe_partition_routes(sel_ids, sel_wts, N_USED, N_EXPERT, &
+      call moe_partition_routes(moe_cfg, sel_ids, sel_wts, N_USED, N_EXPERT, &
            n_workers, w_nsel, w_lids, w_wts)
 
       ! SHMEM dispatch
@@ -805,8 +798,7 @@ contains
       
 
       total_bytes = int(total_gate + total_up + total_down + CACHE_HEADER_SIZE, c_size_t)
-      my_hash = expert_config_hash(n_workers, w_id, my_first_expert, &
-           my_n_local, cfg_experts_cross, cfg_cross_per_node, cfg_ovl_start)
+      my_hash = moe_config_hash(moe_cfg, n_workers, w_id, my_first_expert)
       write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', mod(w_id - 1, 2), &
            '/kimi-w', w_id - 1, '-experts.bin'
 

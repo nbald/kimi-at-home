@@ -3,9 +3,18 @@ module moe
   implicit none
   private
 
+  type, public :: moe_config_t
+    integer :: experts_per_node = 96
+    integer :: experts_local = 63
+    integer :: ovl_start = 33
+    integer :: cross_per_node = 6
+    integer :: n_nodes = 4
+  end type
+
   public :: moe_router
   public :: moe_router_select
   public :: moe_partition_routes
+  public :: moe_config_hash
   public :: rmsnorm
 
 contains
@@ -122,13 +131,10 @@ contains
     end do
   end subroutine
 
-  ! Load-balanced dispatch with intra-node + cross-node replication.
-  ! 83 experts/worker = 63 local (30 intra-node overlap) + 20 cross-node.
-  ! Uses a pre-built ownership table: owns(expert, worker) = local_id or -1.
-  ! Greedy least-loaded assignment across all candidate workers.
-  subroutine moe_partition_routes(selected_ids, selected_weights, n_used, &
+  subroutine moe_partition_routes(cfg, selected_ids, selected_weights, n_used, &
                                    n_expert, n_workers, &
                                    worker_nsel, worker_local_ids, worker_wts)
+    type(moe_config_t), intent(in) :: cfg
     integer, intent(in) :: selected_ids(:)
     real(real32), intent(in) :: selected_weights(:)
     integer, intent(in) :: n_used, n_expert, n_workers
@@ -137,7 +143,7 @@ contains
     real(real32), intent(out) :: worker_wts(:,:)
 
     integer :: k, eid, w, ns, best_w, best_lid
-    integer :: n_cands, cand_w(8), cand_lid(8)
+    integer :: n_cands, cand_w(16), cand_lid(16)
     integer :: min_load
 
     worker_nsel = 0
@@ -145,13 +151,11 @@ contains
     worker_wts = 0.0_real32
 
     do k = 1, n_used
-      eid = selected_ids(k) - 1  ! 0-based expert id
+      eid = selected_ids(k) - 1
 
-      ! Find all candidate workers for this expert
-      call get_expert_candidates(eid, n_expert, n_workers, &
+      call get_expert_candidates(cfg, eid, n_expert, n_workers, &
            n_cands, cand_w, cand_lid)
 
-      ! Pick least-loaded candidate
       min_load = huge(0)
       best_w = cand_w(1)
       best_lid = cand_lid(1)
@@ -170,56 +174,38 @@ contains
     end do
   end subroutine
 
-  ! Get candidate workers + local IDs for a given expert.
-  ! Layout: 63 local/worker (30 intra-node overlap) + 20 cross-node.
-  ! Node k owns experts [k*96..(k+1)*96-1].
-  ! Worker 2k: node-locals [0..62], worker 2k+1: node-locals [33..95].
-  ! Cross-node: each worker also has 20 popular experts from other nodes.
-  ! Cross-node mapping: worker w gets experts from nodes (w/2+1..3) mod 4,
-  !   5 experts per foreign node, starting from the node's lowest IDs.
-  subroutine get_expert_candidates(eid, n_expert, n_workers, &
+  subroutine get_expert_candidates(cfg, eid, n_expert, n_workers, &
        n_cands, cand_w, cand_lid)
+    type(moe_config_t), intent(in) :: cfg
     integer, intent(in) :: eid, n_expert, n_workers
-    integer, intent(out) :: n_cands, cand_w(8), cand_lid(8)
+    integer, intent(out) :: n_cands, cand_w(16), cand_lid(16)
 
-    integer, parameter :: EPN = 96, LOCAL_PER_W = 63
-    integer, parameter :: OVL_START = 33  ! worker 1 starts at local 33
-    integer, parameter :: CROSS_PER_W = 18, CROSS_PER_NODE = 6
-    integer :: node, local, w0, w1, foreign_node, fw, fl, cn
-    integer :: cross_start, cross_local_base
+    integer :: node, local, w0, w1, foreign_node, fw, cn
+    integer :: cross_local_base
 
     n_cands = 0
-    node = eid / EPN
-    local = mod(eid, EPN)
-    w0 = node * 2 + 1   ! 1-based worker (socket 0)
-    w1 = node * 2 + 2   ! 1-based worker (socket 1)
+    node = eid / cfg%experts_per_node
+    local = mod(eid, cfg%experts_per_node)
+    w0 = node * 2 + 1
+    w1 = node * 2 + 2
 
-    ! Intra-node candidates
-    if (local < LOCAL_PER_W) then
+    if (local < cfg%experts_local) then
       n_cands = n_cands + 1
       cand_w(n_cands) = w0
       cand_lid(n_cands) = local
     end if
-    if (local >= OVL_START) then
+    if (local >= cfg%ovl_start) then
       n_cands = n_cands + 1
       cand_w(n_cands) = w1
-      cand_lid(n_cands) = local - OVL_START
+      cand_lid(n_cands) = local - cfg%ovl_start
     end if
 
-    ! Cross-node candidates: is this expert in any foreign worker's cross set?
-    ! Worker fw has CROSS_PER_NODE experts from each of 3 foreign nodes.
-    ! From foreign node fn, it takes experts [fn*EPN .. fn*EPN + CROSS_PER_NODE - 1].
-    if (local < CROSS_PER_NODE) then
-      ! This expert is in the "popular" set (first 5 of its node)
-      ! Which foreign workers have it? All workers on other nodes.
-      do foreign_node = 0, 3
+    if (local < cfg%cross_per_node) then
+      do foreign_node = 0, cfg%n_nodes - 1
         if (foreign_node == node) cycle
-        ! Workers on foreign_node: 2*fn+1, 2*fn+2
         fw = foreign_node * 2 + 1
-        ! local_id in foreign worker = LOCAL_PER_W + (node_rank * CROSS_PER_NODE) + local
-        ! node_rank = position of 'node' in foreign worker's list of foreign nodes
-        cn = cross_node_rank(node, foreign_node)
-        cross_local_base = LOCAL_PER_W + cn * CROSS_PER_NODE
+        cn = cross_node_rank(node, foreign_node, cfg%n_nodes)
+        cross_local_base = cfg%experts_local + cn * cfg%cross_per_node
         if (fw <= n_workers) then
           n_cands = n_cands + 1
           cand_w(n_cands) = fw
@@ -234,15 +220,28 @@ contains
     end if
   end subroutine
 
-  ! Rank of source_node in dest_node's list of foreign nodes (0,1,2)
-  function cross_node_rank(source_node, dest_node) result(rank)
-    integer, intent(in) :: source_node, dest_node
+  function cross_node_rank(source_node, dest_node, n_nodes) result(rank)
+    integer, intent(in) :: source_node, dest_node, n_nodes
     integer :: rank, n
     rank = 0
-    do n = 0, 3
+    do n = 0, n_nodes - 1
       if (n == dest_node) cycle
       if (n == source_node) return
       rank = rank + 1
+    end do
+  end function
+
+  function moe_config_hash(cfg, n_workers, w_id, first_exp) result(h)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers, w_id, first_exp
+    integer(int64) :: h
+    integer :: vals(8), i
+    vals = [n_workers, w_id, first_exp, cfg%experts_local, &
+            cfg%cross_per_node, cfg%ovl_start, cfg%experts_per_node, cfg%n_nodes]
+    h = int(Z'CBF29CE484222325', int64)
+    do i = 1, 8
+      h = ieor(h, int(vals(i), int64))
+      h = h * int(Z'100000001B3', int64)
     end do
   end function
 

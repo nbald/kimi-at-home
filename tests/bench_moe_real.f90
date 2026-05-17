@@ -13,7 +13,7 @@ program bench_moe_real
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
-  use moe, only: moe_router, moe_partition_routes, rmsnorm
+  use moe, only: moe_router, moe_partition_routes, moe_config_t, rmsnorm
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
@@ -28,6 +28,7 @@ program bench_moe_real
   real(real32), parameter :: RMS_EPS = 1.0e-5_real32
   integer, parameter :: SHMEM_CMP_GE = 5
 
+  type(moe_config_t) :: moe_cfg
   integer(c_int) :: me, npes, n_workers, experts_per_worker
 
   ! SHMEM symmetric heap pointers
@@ -81,6 +82,8 @@ program bench_moe_real
   me = shmem_my_pe()
   npes = shmem_n_pes()
   n_workers = npes - 1
+  moe_cfg%experts_per_node = N_EXPERT / max(n_workers / 2, 1)
+  moe_cfg%n_nodes = max(n_workers / 2, 1)
 
   if (n_workers < 1 .or. n_workers > MAX_WORKERS) then
     if (me == 0) write(*, '(a,i0)') 'ERROR: need 2-9 PEs, got ', npes
@@ -237,7 +240,7 @@ program bench_moe_real
       call moe_router(x_norm, gate_inp, exp_probs_b, N_EMBD, N_EXPERT, &
                        N_USED, SCALING, sel_ids, sel_wts)
 
-      call moe_partition_routes(sel_ids, sel_wts, N_USED, N_EXPERT, &
+      call moe_partition_routes(moe_cfg, sel_ids, sel_wts, N_USED, N_EXPERT, &
                                  n_workers, w_nsel, w_lids, w_wts)
 
       call system_clock(t_dispatch)

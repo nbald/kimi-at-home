@@ -16,6 +16,13 @@ export PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:/home/n
 export LD_LIBRARY_PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/lib:$LD_LIBRARY_PATH
 export UCX_WARN_UNUSED_ENV_VARS=n
 
+echo "=== Killing stale processes ==="
+ssh $ENGINE "killall -9 test_decode oshrun 2>/dev/null" || true
+for node in "${WORKERS[@]}"; do
+  ssh $node "killall -9 test_decode 2>/dev/null" || true
+done
+sleep 1
+
 echo "=== Preparing worker caches ==="
 for node in "${WORKERS[@]}"; do
   echo "  $node..."

@@ -215,6 +215,7 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
 
 $(BUILDDIR)/prepare_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                            $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                           $(BUILDDIR)/moe.o \
                            tools/prepare_cache.f90 | dirs
 	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
 

@@ -9,6 +9,7 @@ program prepare_cache
   use iso_fortran_env, only: int8, int32, int64, real32
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
+  use moe, only: moe_config_t, moe_config_hash
   use quant, only: q4_0_row_bytes
   implicit none
 
@@ -19,8 +20,11 @@ program prepare_cache
 
   character(len=512) :: gguf_path, shm_path, tname, arg
   type(model_t) :: mdl
+  type(moe_config_t) :: moe_cfg
   integer :: cfg_experts_local = 63, cfg_ovl_start = 33
+  integer :: cfg_cross_per_node = 6
   integer :: node_id = -1, n_workers = 8, n_nodes = 4
+  integer(int64) :: my_hash, file_hash
   integer :: socket, w_id, my_first_expert, my_n_local
   integer :: il, i, k
   integer(int64) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
@@ -51,6 +55,8 @@ program prepare_cache
       call get_command_argument(i+1, arg); read(arg,*) cfg_experts_local; i = i + 2
     else if (arg == '--ovl-start') then
       call get_command_argument(i+1, arg); read(arg,*) cfg_ovl_start; i = i + 2
+    else if (arg == '--cross-per-node') then
+      call get_command_argument(i+1, arg); read(arg,*) cfg_cross_per_node; i = i + 2
     else if (arg == '--node-id') then
       call get_command_argument(i+1, arg); read(arg,*) node_id; i = i + 2
     else if (arg == '--n-workers') then
@@ -62,7 +68,18 @@ program prepare_cache
 
   ! Auto-detect node-id from hostname if not specified
   if (node_id < 0) then
-    call hostnm(hostname)
+    block
+      interface
+        integer(c_int) function gethostname(buf, len) bind(C)
+          import :: c_int, c_size_t
+          character, intent(out) :: buf(*)
+          integer(c_size_t), value :: len
+        end function
+      end interface
+      integer(c_int) :: rc
+      hostname = ' '
+      rc = gethostname(hostname, int(len(hostname), c_size_t))
+    end block
     if (index(hostname, 'h262-1') > 0) then; node_id = 0
     else if (index(hostname, 'h262-2') > 0) then; node_id = 1
     else if (index(hostname, 'h262-3') > 0) then; node_id = 2
@@ -74,9 +91,15 @@ program prepare_cache
     end if
   end if
   n_nodes = n_workers / 2
+  moe_cfg%experts_local = cfg_experts_local
+  moe_cfg%ovl_start = cfg_ovl_start
+  moe_cfg%cross_per_node = cfg_cross_per_node
+  moe_cfg%experts_per_node = N_EXPERT / n_nodes
+  moe_cfg%n_nodes = n_nodes
 
-  write(*,'(a,i0,a,i0,a,i0)') 'prepare_cache: node=', node_id, &
-       ' experts_local=', cfg_experts_local, ' ovl_start=', cfg_ovl_start
+  write(*,'(a,i0,a,i0,a,i0,a,i0)') 'prepare_cache: node=', node_id, &
+       ' experts_local=', cfg_experts_local, ' ovl_start=', cfg_ovl_start, &
+       ' cross/node=', cfg_cross_per_node
 
   ! Load model (mmap, lazy)
   mdl = model_load(trim(gguf_path))
@@ -111,11 +134,14 @@ program prepare_cache
     write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', socket, &
          '/kimi-w', w_id - 1, '-experts.bin'
 
-    ! Check if cache already valid
+    ! Check if cache already valid (magic + config hash)
+    my_hash = moe_config_hash(moe_cfg, n_workers, w_id, my_first_expert)
     shm = mmap_open_populate(trim(shm_path))
     if (int(shm%len, int64) == total_bytes) then
-      call c_f_pointer(shm%ptr, hdr_i32, [4])
-      if (hdr_i32(1) == CACHE_MAGIC) then
+      call c_f_pointer(shm%ptr, hdr_i32, [16])
+      call c_f_pointer(shm%ptr, hdr_i64, [8])
+      file_hash = hdr_i64(2)
+      if (hdr_i32(1) == CACHE_MAGIC .and. file_hash == my_hash) then
         write(*,'(a,a)') '  SKIP (valid): ', trim(shm_path)
         call mmap_close(shm)
         cycle
@@ -130,11 +156,12 @@ program prepare_cache
       write(*,'(a)') '  FATAL: cannot create shm file'; stop
     end if
 
-    ! Write header
+    ! Write header (magic + version + config hash)
     call c_f_pointer(shm%ptr, hdr_i32, [16])
     call c_f_pointer(shm%ptr, hdr_i64, [8])
     hdr_i32(1) = CACHE_MAGIC
     hdr_i32(2) = 1  ! version
+    hdr_i64(2) = my_hash  ! bytes 8-15: config hash
 
     ! Payload pointer
     base_addr = transfer(shm%ptr, base_addr) + CACHE_HEADER_SIZE
