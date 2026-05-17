@@ -748,18 +748,18 @@ contains
     my_rflag_cp = c_ptr_add(rflag_cp, int(w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
-    ! Expert ownership: configurable via CLI (defaults: 63 local + 18 cross).
+    ! Expert ownership: from moe_cfg (host-associated from main program)
     block
-      integer, parameter :: EPN = 96
-      integer :: node_id, socket_id
-      node_id = (w_id - 1) / 2        ! 0-based node
-      socket_id = mod(w_id - 1, 2)    ! 0 or 1
+      integer :: node_id, socket_id, epn
+      epn = moe_cfg%experts_per_node
+      node_id = (w_id - 1) / 2
+      socket_id = mod(w_id - 1, 2)
       if (socket_id == 0) then
-        my_first_expert = node_id * EPN
+        my_first_expert = node_id * epn
       else
-        my_first_expert = node_id * EPN + cfg_ovl_start
+        my_first_expert = node_id * epn + moe_cfg%ovl_start
       end if
-      my_n_local = cfg_experts_local
+      my_n_local = moe_cfg%experts_local
     end block
 
     ! Per-expert byte sizes

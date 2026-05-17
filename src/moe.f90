@@ -235,11 +235,13 @@ contains
     type(moe_config_t), intent(in) :: cfg
     integer, intent(in) :: n_workers, w_id, first_exp
     integer(int64) :: h
-    integer :: vals(8), i
+    integer :: vals(6), i
+    ! Hash only data-layout params (what's IN the cache file).
+    ! cross_per_node affects dispatch logic, not stored data.
     vals = [n_workers, w_id, first_exp, cfg%experts_local, &
-            cfg%cross_per_node, cfg%ovl_start, cfg%experts_per_node, cfg%n_nodes]
+            cfg%experts_per_node, cfg%n_nodes]
     h = int(Z'CBF29CE484222325', int64)
-    do i = 1, 8
+    do i = 1, 6
       h = ieor(h, int(vals(i), int64))
       h = h * int(Z'100000001B3', int64)
     end do
