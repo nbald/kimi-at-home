@@ -589,6 +589,21 @@ contains
                d_router_biased, d_router_scores, d_sel_ids, d_sel_wts, &
                N_EXPERT, N_USED, SCALING)
           istat = cudaStreamSynchronize(eng%stream)
+
+          ! Launch shared expert immediately after sync (d_norm_buf ready, read-only)
+          ! Runs on shexp_stream, overlapped with D2H + dispatch + worker compute
+          call q8_1_quant_k<<<nb_embd, 32, 0, shexp_stream>>>(d_norm_buf, d_q8_norm, nb_embd)
+          call gpu_launch_gemv_s(d_shexp_gate((il-1)*shexp_gu_bytes+1), d_q8_norm, &
+               d_shexp_g_out, nb_embd, N_FF, shexp_stream)
+          call gpu_launch_gemv_s(d_shexp_up((il-1)*shexp_gu_bytes+1), d_q8_norm, &
+               d_shexp_u_out, nb_embd, N_FF, shexp_stream)
+          call silu_mul_k<<<(N_FF+255)/256, 256, 0, shexp_stream>>>( &
+               d_shexp_g_out, d_shexp_u_out, d_shexp_inter, N_FF)
+          call q8_1_quant_k<<<nb_ff, 32, 0, shexp_stream>>>(d_shexp_inter, d_q8_inter, nb_ff)
+          call gpu_launch_gemv_s(d_shexp_down((il-1)*shexp_d_bytes+1), d_q8_inter, &
+               d_shexp_out, nb_ff, N_EMBD, shexp_stream)
+
+          ! D2H routing results (while shared expert runs on GPU)
           sel_ids(1:N_USED) = d_sel_ids(1:N_USED)
           sel_wts(1:N_USED) = d_sel_wts(1:N_USED)
           h_norm(1:N_EMBD) = d_norm_buf(1:N_EMBD)
@@ -607,6 +622,7 @@ contains
             end do
           end if
 
+          ! SHMEM dispatch: data then flag (two quiets for ordering safety)
           global_layer = global_layer + 1
           do ww = 1, n_workers
             if (w_nsel(ww) > 0) then
@@ -631,17 +647,6 @@ contains
           end do
           call shmem_quiet()
 
-          call q8_1_quant_k<<<nb_embd, 32, 0, shexp_stream>>>(d_norm_buf, d_q8_norm, nb_embd)
-          call gpu_launch_gemv_s(d_shexp_gate((il-1)*shexp_gu_bytes+1), d_q8_norm, &
-               d_shexp_g_out, nb_embd, N_FF, shexp_stream)
-          call gpu_launch_gemv_s(d_shexp_up((il-1)*shexp_gu_bytes+1), d_q8_norm, &
-               d_shexp_u_out, nb_embd, N_FF, shexp_stream)
-          call silu_mul_k<<<(N_FF+255)/256, 256, 0, shexp_stream>>>( &
-               d_shexp_g_out, d_shexp_u_out, d_shexp_inter, N_FF)
-          call q8_1_quant_k<<<nb_ff, 32, 0, shexp_stream>>>(d_shexp_inter, d_q8_inter, nb_ff)
-          call gpu_launch_gemv_s(d_shexp_down((il-1)*shexp_d_bytes+1), d_q8_inter, &
-               d_shexp_out, nb_ff, N_EMBD, shexp_stream)
-
           do ww = 1, n_workers
             call c_f_pointer(rflag_w_cps(ww), rflag_w2, [1])
             call shmem_int32_wait_until(rflag_w2(1), SHMEM_CMP_GE, &
@@ -649,22 +654,15 @@ contains
           end do
           call shmem_quiet()
 
-          n_active = 0
-          do ww = 1, n_workers
-            if (w_nsel(ww) > 0) then
-              n_active = n_active + 1
-              base2 = (n_active - 1) * N_EMBD
-              call shmem_float_get(h_worker_buf(base2 + 1), resp_out, out_n, int(ww, c_int))
-            end if
-          end do
+          ! Workers already put results into resp_out on PE 0 (no get needed)
           istat = cudaStreamSynchronize(shexp_stream)
-          d_worker_buf(1:n_active * N_EMBD) = h_worker_buf(1:n_active * N_EMBD)
+          d_worker_buf(1:n_workers * N_EMBD) = resp_out(1:n_workers * N_EMBD)
           if (cur_buf == 1) then
             call merge_workers_k<<<blks, 256, 0, eng%stream>>>( &
-                 d_worker_buf, d_shexp_out, eng%d_ping, N_EMBD, n_active)
+                 d_worker_buf, d_shexp_out, eng%d_ping, N_EMBD, n_workers)
           else
             call merge_workers_k<<<blks, 256, 0, eng%stream>>>( &
-                 d_worker_buf, d_shexp_out, eng%d_pong, N_EMBD, n_active)
+                 d_worker_buf, d_shexp_out, eng%d_pong, N_EMBD, n_workers)
           end if
         end do  ! layers
 
@@ -888,8 +886,9 @@ contains
         end do
       end if
 
-      resp_out(1:N_EMBD) = partial(1:N_EMBD)
-      call shmem_quiet()
+      ! Put result directly to PE 0's merge buffer (slot w_id-1)
+      call shmem_float_put_nbi(resp_out((w_id - 1) * N_EMBD + 1), &
+           partial, out_n, 0_c_int)
       fbuf(1) = global_layer
       call shmem_putmem_nbi(my_rflag, fbuf, 4_c_size_t, 0_c_int)
       call shmem_quiet()
