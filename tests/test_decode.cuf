@@ -509,6 +509,7 @@ contains
       global_layer = 0
 
       do it = 1, n_prompt
+        if (it == n_prompt) call system_clock(t0)
         call embed_token(mdl, prompt_ids(it), d_hidden, N_EMBD)
 
         ! --- Layer 0: attention + dense FFN ---
@@ -651,6 +652,10 @@ contains
 
     if (it < n_prompt) then
       write(*,'(a,i0,a,i0)') '  token ', it, ' / ', n_prompt
+    else
+      call system_clock(t1)
+      write(*,'(a,f8.1,a)') '  last token (warm): ', &
+           real(t1 - t0) / real(trate) * 1e3, ' ms'
     end if
       end do  ! tokens (prefill)
 
