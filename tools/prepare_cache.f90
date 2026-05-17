@@ -221,9 +221,8 @@ contains
       else
         r = local_id - moe_cfg%n_primary
         delta = mod(r, 7)
-        idx = r / 7
         foreign_w = mod((w_id - 1) + 1 + delta, n_workers)
-        global_eid = foreign_w * moe_cfg%n_primary + idx
+        global_eid = foreign_w * moe_cfg%n_primary + r
       end if
 
       ! Destination in tmpfs

@@ -281,6 +281,7 @@ contains
     integer :: blks, nb_gu, nb_d, nb_embd, nb_ff
     real(4) :: max_val, l2
     integer :: argmax
+    integer :: ml_hist(0:N_USED), ml_max_layer, n_replicas_used, n_total_dispatches
     integer(int64) :: t0, t1, trate
     character(len=80) :: tname
     real(real32), pointer :: norm_w(:), gi(:), ep(:)
@@ -495,6 +496,8 @@ contains
       ! =============================================================
       global_layer = 0
 
+      ml_hist = 0; n_replicas_used = 0; n_total_dispatches = 0
+
       do it = 1, n_prompt
         if (it == n_prompt) call system_clock(t0)
         call embed_token(mdl, prompt_ids(it), d_hidden, N_EMBD)
@@ -557,6 +560,18 @@ contains
            sel_ids, sel_wts)
       call moe_partition_routes(moe_cfg, sel_ids, sel_wts, N_USED, N_EXPERT, &
            n_workers, w_nsel, w_lids, w_wts)
+
+      if (it == n_prompt) then
+        ml_max_layer = maxval(w_nsel(1:n_workers))
+        ml_hist(ml_max_layer) = ml_hist(ml_max_layer) + 1
+        do ww = 1, n_workers
+          do k = 1, w_nsel(ww)
+            n_total_dispatches = n_total_dispatches + 1
+            if (w_lids(k, ww) >= moe_cfg%n_primary) &
+                 n_replicas_used = n_replicas_used + 1
+          end do
+        end do
+      end if
 
       ! SHMEM dispatch
       global_layer = global_layer + 1
@@ -673,6 +688,15 @@ contains
     l2 = sqrt(l2)
 
     write(*,'(a)') '================================================'
+    write(*,'(a)') '  Dispatch stats (last token, 60 MoE layers):'
+    do k = 0, N_USED
+      if (ml_hist(k) > 0) write(*,'(a,i0,a,i0,a,f5.1,a)') &
+           '    max_load=', k, ': ', ml_hist(k), ' layers (', &
+           real(ml_hist(k)) / real(N_MOE_LAYERS) * 100, '%)'
+    end do
+    write(*,'(a,i0,a,i0,a,f5.1,a)') '    replicas used: ', n_replicas_used, &
+         ' / ', n_total_dispatches, ' dispatches (', &
+         real(n_replicas_used) / max(n_total_dispatches, 1) * 100, '%)'
     write(*,'(a,f10.1,a)') '  decode time: ', &
          real(t1 - t0) / real(trate) * 1.0e3, ' ms'
     write(*,'(a,i0,a,f10.4)') '  argmax = ', argmax - 1, '  val = ', max_val

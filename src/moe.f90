@@ -143,15 +143,16 @@ contains
   pure function moe_replica_local_id(eid, w, n_primary, n_replicas) result(lid)
     integer, intent(in) :: eid, w, n_primary, n_replicas
     integer :: lid
-    integer :: p, idx, delta, r
+    integer :: p, idx, delta
 
     p = eid / n_primary
     idx = mod(eid, n_primary)
     lid = -1
-    if (p == w) return  ! it's primary, not a replica
-    delta = mod(p - w - 1 + 8, 8)  ! 0..6 (which slot in the round-robin)
-    r = idx * 7 + delta
-    if (r < n_replicas) lid = n_primary + r
+    if (p == w) return
+    if (idx >= n_replicas) return
+    delta = mod(p - w - 1 + 8, 8)
+    if (mod(idx, 7) /= delta) return
+    lid = n_primary + idx
   end function
 
   subroutine moe_partition_routes(cfg, selected_ids, selected_weights, n_used, &
