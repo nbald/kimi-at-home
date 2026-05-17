@@ -79,6 +79,7 @@ module attention
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: vec_add_k, vec_iadd_k
   public :: topk_select_k
+  public :: merge_workers_k
 
 contains
 
@@ -295,6 +296,28 @@ contains
         sel_wts(k) = sel_wts(k) / wsum * scaling
       end do
     end if
+  end subroutine
+
+  ! GPU merge+residual: accumulate worker outputs from flat buffer and add
+  ! shared expert + residual in one pass. Replaces CPU merge + H2D + 2× vec_iadd.
+  ! worker_buf[n_embd, n_active]: worker outputs (H2D'd as one block)
+  ! shared[n_embd]: shared expert output (already on GPU)
+  ! hidden[n_embd]: residual (in-place add)
+  ! Grid = ((n_embd+255)/256), Block = 256.
+  attributes(global) subroutine merge_workers_k(worker_buf, shared, hidden, n_embd, n_active)
+    real(4), intent(in)    :: worker_buf(*), shared(*)
+    real(4), intent(inout) :: hidden(*)
+    integer, value :: n_embd, n_active
+    integer :: i, w
+    real(4) :: acc
+
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i > n_embd) return
+    acc = 0.0
+    do w = 1, n_active
+      acc = acc + worker_buf((w - 1) * n_embd + i)
+    end do
+    hidden(i) = hidden(i) + acc + shared(i)
   end subroutine
 
   ! Extract Q_pe from q_full: q_pe[h*qk_rope+i] = q[h*head_k + qk_nope + i]
