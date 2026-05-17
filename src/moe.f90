@@ -4,17 +4,17 @@ module moe
   private
 
   type, public :: moe_config_t
-    integer :: experts_per_node = 96
-    integer :: experts_local = 63
-    integer :: ovl_start = 33
-    integer :: cross_per_node = 0  ! cross-node data loading not yet implemented
-    integer :: n_nodes = 4
+    integer :: n_primary = 48     ! 384 / 8 workers
+    integer :: n_replicas = 32    ! extra experts per worker (from foreign workers)
+    integer :: n_total = 80       ! n_primary + n_replicas
   end type
 
   public :: moe_router
   public :: moe_router_select
   public :: moe_partition_routes
   public :: moe_config_hash
+  public :: moe_expert_owner
+  public :: moe_replica_local_id
   public :: rmsnorm
 
 contains
@@ -131,6 +131,29 @@ contains
     end do
   end subroutine
 
+  ! Primary worker for expert E (0-based worker index)
+  pure function moe_expert_owner(eid, n_primary) result(w)
+    integer, intent(in) :: eid, n_primary
+    integer :: w
+    w = eid / n_primary
+  end function
+
+  ! Check if worker W (0-based) has expert E as a replica.
+  ! If yes, return local_id (>= n_primary). If no, return -1.
+  pure function moe_replica_local_id(eid, w, n_primary, n_replicas) result(lid)
+    integer, intent(in) :: eid, w, n_primary, n_replicas
+    integer :: lid
+    integer :: p, idx, delta, r
+
+    p = eid / n_primary
+    idx = mod(eid, n_primary)
+    lid = -1
+    if (p == w) return  ! it's primary, not a replica
+    delta = mod(p - w - 1 + 8, 8)  ! 0..6 (which slot in the round-robin)
+    r = idx * 7 + delta
+    if (r < n_replicas) lid = n_primary + r
+  end function
+
   subroutine moe_partition_routes(cfg, selected_ids, selected_weights, n_used, &
                                    n_expert, n_workers, &
                                    worker_nsel, worker_local_ids, worker_wts)
@@ -146,7 +169,7 @@ contains
     integer :: all_cw(MAX_CANDS, MAX_USED), all_cl(MAX_CANDS, MAX_USED)
     integer :: all_nc(MAX_USED)
     integer :: order(MAX_USED)
-    integer :: assign(MAX_USED)
+    integer :: assign_idx(MAX_USED)
     integer :: best_assign(MAX_USED)
     integer :: wload(MAX_USED)
     integer :: best_max, k, ns, eid, orig_k
@@ -157,9 +180,10 @@ contains
 
     if (n_used == 0) return
 
+    ! Build candidate lists for each expert
     do k = 1, n_used
-      eid = selected_ids(k) - 1
-      call get_expert_candidates(cfg, eid, n_expert, n_workers, &
+      eid = selected_ids(k) - 1  ! 0-based
+      call get_expert_candidates(cfg, eid, n_workers, &
            all_nc(k), all_cw(1, k), all_cl(1, k))
       order(k) = k
     end do
@@ -169,7 +193,7 @@ contains
 
     ! Backtrack to find assignment minimizing max worker load
     wload = 0
-    assign = 0
+    assign_idx = 0
     best_assign = 1
     best_max = n_used
     call solve(1, 0)
@@ -193,7 +217,7 @@ contains
       if (depth > n_used) then
         if (cur_max < best_max) then
           best_max = cur_max
-          best_assign(1:n_used) = assign(1:n_used)
+          best_assign(1:n_used) = assign_idx(1:n_used)
         end if
         return
       end if
@@ -204,13 +228,43 @@ contains
         wload(w) = wload(w) + 1
         new_max = max(cur_max, wload(w))
         if (new_max < best_max) then
-          assign(depth) = i
+          assign_idx(depth) = i
           call solve(depth + 1, new_max)
         end if
         wload(w) = wload(w) - 1
       end do
     end subroutine
 
+  end subroutine
+
+  subroutine get_expert_candidates(cfg, eid, n_workers, &
+       n_cands, cand_w, cand_lid)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: eid, n_workers
+    integer, intent(out) :: n_cands, cand_w(16), cand_lid(16)
+
+    integer :: w, p, idx, lid
+
+    n_cands = 0
+    p = eid / cfg%n_primary
+    idx = mod(eid, cfg%n_primary)
+
+    do w = 0, n_workers - 1
+      if (w == p) then
+        ! Primary
+        n_cands = n_cands + 1
+        cand_w(n_cands) = w + 1  ! 1-based PE
+        cand_lid(n_cands) = idx
+      else
+        ! Check replica
+        lid = moe_replica_local_id(eid, w, cfg%n_primary, cfg%n_replicas)
+        if (lid >= 0) then
+          n_cands = n_cands + 1
+          cand_w(n_cands) = w + 1
+          cand_lid(n_cands) = lid
+        end if
+      end if
+    end do
   end subroutine
 
   subroutine sort_by_ncands(order, ncands, n)
@@ -227,74 +281,14 @@ contains
     end do
   end subroutine
 
-  subroutine get_expert_candidates(cfg, eid, n_expert, n_workers, &
-       n_cands, cand_w, cand_lid)
+  function moe_config_hash(cfg, n_workers, w_id) result(h)
     type(moe_config_t), intent(in) :: cfg
-    integer, intent(in) :: eid, n_expert, n_workers
-    integer, intent(out) :: n_cands, cand_w(16), cand_lid(16)
-
-    integer :: node, local, w0, w1, foreign_node, fw, cn
-    integer :: cross_local_base
-
-    n_cands = 0
-    node = eid / cfg%experts_per_node
-    local = mod(eid, cfg%experts_per_node)
-    w0 = node * 2 + 1
-    w1 = node * 2 + 2
-
-    if (local < cfg%experts_local) then
-      n_cands = n_cands + 1
-      cand_w(n_cands) = w0
-      cand_lid(n_cands) = local
-    end if
-    if (local >= cfg%ovl_start) then
-      n_cands = n_cands + 1
-      cand_w(n_cands) = w1
-      cand_lid(n_cands) = local - cfg%ovl_start
-    end if
-
-    if (local < cfg%cross_per_node) then
-      do foreign_node = 0, cfg%n_nodes - 1
-        if (foreign_node == node) cycle
-        fw = foreign_node * 2 + 1
-        cn = cross_node_rank(node, foreign_node, cfg%n_nodes)
-        cross_local_base = cfg%experts_local + cn * cfg%cross_per_node
-        if (fw <= n_workers) then
-          n_cands = n_cands + 1
-          cand_w(n_cands) = fw
-          cand_lid(n_cands) = cross_local_base + local
-        end if
-        if (fw + 1 <= n_workers) then
-          n_cands = n_cands + 1
-          cand_w(n_cands) = fw + 1
-          cand_lid(n_cands) = cross_local_base + local
-        end if
-      end do
-    end if
-  end subroutine
-
-  function cross_node_rank(source_node, dest_node, n_nodes) result(rank)
-    integer, intent(in) :: source_node, dest_node, n_nodes
-    integer :: rank, n
-    rank = 0
-    do n = 0, n_nodes - 1
-      if (n == dest_node) cycle
-      if (n == source_node) return
-      rank = rank + 1
-    end do
-  end function
-
-  function moe_config_hash(cfg, n_workers, w_id, first_exp) result(h)
-    type(moe_config_t), intent(in) :: cfg
-    integer, intent(in) :: n_workers, w_id, first_exp
+    integer, intent(in) :: n_workers, w_id
     integer(int64) :: h
-    integer :: vals(6), i
-    ! Hash only data-layout params (what's IN the cache file).
-    ! cross_per_node affects dispatch logic, not stored data.
-    vals = [n_workers, w_id, first_exp, cfg%experts_local, &
-            cfg%experts_per_node, cfg%n_nodes]
+    integer :: vals(5), i
+    vals = [n_workers, w_id, cfg%n_primary, cfg%n_replicas, cfg%n_total]
     h = int(Z'CBF29CE484222325', int64)
-    do i = 1, 6
+    do i = 1, 5
       h = ieor(h, int(vals(i), int64))
       h = h * int(Z'100000001B3', int64)
     end do

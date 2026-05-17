@@ -82,8 +82,8 @@ program bench_moe_real
   me = shmem_my_pe()
   npes = shmem_n_pes()
   n_workers = npes - 1
-  moe_cfg%experts_per_node = N_EXPERT / max(n_workers / 2, 1)
-  moe_cfg%n_nodes = max(n_workers / 2, 1)
+  moe_cfg%n_primary = N_EXPERT / max(n_workers, 1)
+  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
 
   if (n_workers < 1 .or. n_workers > MAX_WORKERS) then
     if (me == 0) write(*, '(a,i0)') 'ERROR: need 2-9 PEs, got ', npes

@@ -40,11 +40,7 @@ program test_decode
   type(moe_config_t) :: moe_cfg
   character(len=512) :: gguf_path
   integer :: token_id
-  ! Expert placement config (CLI-overridable, defaults = our cluster)
-  integer :: cfg_experts_local = 63
-  integer :: cfg_experts_cross = 18
-  integer :: cfg_cross_per_node = 0  ! cross-node data loading not yet implemented
-  integer :: cfg_ovl_start = 33
+  integer :: cfg_n_total = 80
 
   ! SHMEM symmetric heap
   type(c_ptr) :: flag_cp, act_cp, nsel_cp, ids_cp, wts_cp, layer_cp
@@ -72,8 +68,7 @@ program test_decode
 
   if (command_argument_count() < 1) then
     if (me == 0) write(*,'(a)') &
-      'Usage: test_decode <shard-1.gguf> [--experts-local N] [--experts-cross N] ' // &
-      '[--cross-per-node N] [--ovl-start N] [token_id]'
+      'Usage: test_decode <shard-1.gguf> [--n-total N] [token_id]'
     call shmem_finalize(); stop
   end if
   call get_command_argument(1, gguf_path)
@@ -84,27 +79,19 @@ program test_decode
     i = 2
     do while (i <= command_argument_count())
       call get_command_argument(i, arg)
-      if (arg == '--experts-local') then
-        call get_command_argument(i + 1, arg); read(arg, *) cfg_experts_local; i = i + 2
-      else if (arg == '--experts-cross') then
-        call get_command_argument(i + 1, arg); read(arg, *) cfg_experts_cross; i = i + 2
-      else if (arg == '--cross-per-node') then
-        call get_command_argument(i + 1, arg); read(arg, *) cfg_cross_per_node; i = i + 2
-      else if (arg == '--ovl-start') then
-        call get_command_argument(i + 1, arg); read(arg, *) cfg_ovl_start; i = i + 2
+      if (arg == '--n-total') then
+        call get_command_argument(i + 1, arg); read(arg, *) cfg_n_total; i = i + 2
       else
         read(arg, *, iostat=k) token_id; i = i + 1
       end if
     end do
   end block
-  moe_cfg%experts_local = cfg_experts_local
-  moe_cfg%ovl_start = cfg_ovl_start
-  moe_cfg%cross_per_node = cfg_cross_per_node
-  moe_cfg%experts_per_node = N_EXPERT / (n_workers / 2)
-  moe_cfg%n_nodes = n_workers / 2
-  if (me == 0) write(*,'(a,i0,a,i0,a,i0,a,i0)') &
-    '  expert config: local=', cfg_experts_local, ' cross=', cfg_experts_cross, &
-    ' cross/node=', cfg_cross_per_node, ' ovl_start=', cfg_ovl_start
+  moe_cfg%n_total = cfg_n_total
+  moe_cfg%n_primary = N_EXPERT / n_workers
+  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
+  if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
+    '  expert config: primary=', moe_cfg%n_primary, &
+    ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
 
   ! --- SHMEM symmetric heap (collective) ---
   act_n = int(N_EMBD, c_size_t)
@@ -733,7 +720,7 @@ contains
     integer(int64) :: layer_gate_bytes, layer_up_bytes, layer_down_bytes
     integer(int64) :: total_gate, total_up, total_down
 
-    integer :: il, k, ns, lid, w_id, my_first_expert, my_n_local
+    integer :: il, k, ns, lid, w_id, my_n_local
     integer :: base_epw, rem_epw, global_layer, moe_layer
     real(real32), allocatable :: partial(:), local_out(:)
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
@@ -753,19 +740,7 @@ contains
     my_rflag_cp = c_ptr_add(rflag_cp, int(w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
-    ! Expert ownership: from moe_cfg (host-associated from main program)
-    block
-      integer :: node_id, socket_id, epn
-      epn = moe_cfg%experts_per_node
-      node_id = (w_id - 1) / 2
-      socket_id = mod(w_id - 1, 2)
-      if (socket_id == 0) then
-        my_first_expert = node_id * epn
-      else
-        my_first_expert = node_id * epn + moe_cfg%ovl_start
-      end if
-      my_n_local = moe_cfg%experts_local
-    end block
+    my_n_local = moe_cfg%n_total
 
     ! Per-expert byte sizes
     gate_exp_bytes = int(q4_0_row_bytes(N_EMBD), int64) * int(N_FF, int64)
@@ -784,9 +759,8 @@ contains
 
     copy_gb = real(total_gate + total_up + total_down) / 1.0e9
     if (me == 1) then
-      write(*,'(a,i0,a,i0,a,f5.1,a)') &
-        '  worker 1: ', my_n_local, ' experts/layer, first=', my_first_expert, &
-        ', copying ', copy_gb, ' GB to local RAM...'
+      write(*,'(a,i0,a,f5.1,a)') &
+        '  worker 1: ', my_n_local, ' experts/layer, ', copy_gb, ' GB'
     end if
 
     ! Load experts: try /dev/shm cache first, fall back to NFS copy
@@ -794,96 +768,34 @@ contains
       type(mmap_t) :: shm_cache
       character(len=128) :: shm_path
       integer(c_size_t) :: total_bytes
-      integer(int8), pointer :: shm_ptr(:)
       integer(int32), pointer :: hdr_i32(:)
       integer(int64), pointer :: hdr_i64(:)
-      logical :: cache_hit
       integer(c_intptr_t) :: base_addr
       integer(int64) :: my_hash, file_hash, payload_size
-      
 
       total_bytes = int(total_gate + total_up + total_down + CACHE_HEADER_SIZE, c_size_t)
-      my_hash = moe_config_hash(moe_cfg, n_workers, w_id, my_first_expert)
+      my_hash = moe_config_hash(moe_cfg, n_workers, w_id)
       write(shm_path, '(a,i0,a,i0,a)') '/dev/shm/numa', mod(w_id - 1, 2), &
            '/kimi-w', w_id - 1, '-experts.bin'
 
       shm_cache = mmap_open_populate(trim(shm_path))
-      cache_hit = .false.
-      if (int(shm_cache%len, int64) == int(total_bytes, int64)) then
-        ! Check header magic + hash
-        call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
-        call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
-        file_hash = hdr_i64(2)  ! bytes 8-15
-        if (hdr_i32(1) == CACHE_MAGIC .and. file_hash == my_hash) then
-          cache_hit = .true.
-        end if
-      end if
-
-      call system_clock(count_rate=trate_w)
-      call system_clock(t_copy_0)
-
       payload_size = total_gate + total_up + total_down
 
-      if (cache_hit) then
-        ! Cache hit: payload starts after 64-byte header
-        base_addr = transfer(shm_cache%ptr, base_addr) + CACHE_HEADER_SIZE
-        cache_pp = transfer(base_addr, cache_pp)
-        call c_f_pointer(cache_pp, shm_ptr, [payload_size])
-        if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
-      else
-        ! Cache miss: close failed attempt, create new file with header
-        if (shm_cache%len > 0) call mmap_close(shm_cache)
-        shm_cache = mmap_open_rw(trim(shm_path), total_bytes)
-        if (shm_cache%len == 0) then
-          write(*,'(a,i0,a)') 'PE ', me, ': failed to create shm cache'
-          call shmem_finalize(); error stop
-        end if
-        ! Write header
-        call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
-        call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
-        hdr_i32(1) = CACHE_MAGIC
-        hdr_i32(2) = CACHE_VERSION
-        hdr_i64(2) = my_hash  ! bytes 8-15
-        hdr_i32(5) = my_n_local
-        hdr_i32(6) = cfg_experts_cross
-        hdr_i32(7) = my_first_expert
-        hdr_i32(8) = N_MOE_LAYERS
-        ! Payload pointer after header
-        base_addr = transfer(shm_cache%ptr, base_addr) + CACHE_HEADER_SIZE
-        cache_pp = transfer(base_addr, cache_pp)
-        call c_f_pointer(cache_pp, shm_ptr, [payload_size])
-        if (me == 1) write(*,'(a,a)') '  /dev/shm cache MISS, copying: ', trim(shm_path)
-
-        do il = 1, N_MOE_LAYERS
-          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_exps.weight'
-          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-          if (transfer(mmap_ptr, 1_c_intptr_t) == 0) then
-            write(*,'(a,i0,a,i0)') 'PE ', me, ': gate_exps missing blk.', il
-            call shmem_finalize(); error stop
-          end if
-          call copy_region_i64(mmap_ptr, my_first_expert, gate_exp_bytes, &
-               shm_ptr, int(il - 1, int64) * layer_gate_bytes, layer_gate_bytes)
-
-          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_exps.weight'
-          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-          call copy_region_i64(mmap_ptr, my_first_expert, up_exp_bytes, &
-               shm_ptr, int(il - 1, int64) * layer_up_bytes + total_gate, layer_up_bytes)
-
-          write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_exps.weight'
-          mmap_ptr = model_tensor_ptr(mdl, trim(tname))
-          call copy_region_i64(mmap_ptr, my_first_expert, down_exp_bytes, &
-               shm_ptr, int(il - 1, int64) * layer_down_bytes + total_gate + total_up, &
-               layer_down_bytes)
-
-          if (me == 1 .and. mod(il, 10) == 0) &
-            write(*,'(a,i0,a,i0)') '    copied ', il, ' / ', N_MOE_LAYERS
-        end do
+      ! Validate cache (must be prepared by prepare_cache before oshrun)
+      if (int(shm_cache%len, int64) /= int(total_bytes, int64)) then
+        write(*,'(a,i0,a,a)') 'PE ', me, ': cache wrong size or missing: ', trim(shm_path)
+        write(*,'(a)') '  Run prepare_cache before oshrun.'
+        call shmem_finalize(); error stop
       end if
-
-      call system_clock(t_copy_1)
-      if (me == 1) write(*,'(a,f6.1,a,f5.2,a)') '    done in ', &
-        real(t_copy_1 - t_copy_0) / real(trate_w), ' s (', &
-        copy_gb / max(real(t_copy_1 - t_copy_0) / real(trate_w), 0.001), ' GB/s)'
+      call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
+      call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
+      file_hash = hdr_i64(2)
+      if (hdr_i32(1) /= CACHE_MAGIC .or. file_hash /= my_hash) then
+        write(*,'(a,i0,a)') 'PE ', me, ': cache hash mismatch (config changed?)'
+        write(*,'(a)') '  Re-run prepare_cache.'
+        call shmem_finalize(); error stop
+      end if
+      if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
 
       ! Store c_ptr offsets for int64-safe access via get_slice_cp
       base_addr = transfer(shm_cache%ptr, base_addr) + int(CACHE_HEADER_SIZE, c_intptr_t)
