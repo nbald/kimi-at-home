@@ -142,35 +142,88 @@ contains
     integer, intent(out) :: worker_local_ids(:,:)
     real(real32), intent(out) :: worker_wts(:,:)
 
-    integer :: k, eid, w, ns, best_w, best_lid
-    integer :: n_cands, cand_w(16), cand_lid(16)
-    integer :: min_load
+    integer, parameter :: MAX_USED = 16, MAX_CANDS = 16
+    integer :: all_cw(MAX_CANDS, MAX_USED), all_cl(MAX_CANDS, MAX_USED)
+    integer :: all_nc(MAX_USED)
+    integer :: order(MAX_USED)
+    integer :: assign(MAX_USED)
+    integer :: best_assign(MAX_USED)
+    integer :: wload(MAX_USED)
+    integer :: best_max, k, ns, eid, orig_k
 
     worker_nsel = 0
     worker_local_ids = 0
     worker_wts = 0.0_real32
 
+    if (n_used == 0) return
+
     do k = 1, n_used
       eid = selected_ids(k) - 1
-
       call get_expert_candidates(cfg, eid, n_expert, n_workers, &
-           n_cands, cand_w, cand_lid)
+           all_nc(k), all_cw(1, k), all_cl(1, k))
+      order(k) = k
+    end do
 
-      min_load = huge(0)
-      best_w = cand_w(1)
-      best_lid = cand_lid(1)
-      do w = 1, n_cands
-        if (worker_nsel(cand_w(w)) < min_load) then
-          min_load = worker_nsel(cand_w(w))
-          best_w = cand_w(w)
-          best_lid = cand_lid(w)
+    ! Sort by number of candidates (ascending) — most constrained first
+    call sort_by_ncands(order, all_nc, n_used)
+
+    ! Backtrack to find assignment minimizing max worker load
+    wload = 0
+    assign = 0
+    best_assign = 1
+    best_max = n_used
+    call solve(1, 0)
+
+    ! Fill output arrays from best assignment
+    do k = 1, n_used
+      orig_k = order(k)
+      ns = worker_nsel(all_cw(best_assign(k), orig_k)) + 1
+      worker_nsel(all_cw(best_assign(k), orig_k)) = ns
+      worker_local_ids(ns, all_cw(best_assign(k), orig_k)) = &
+           all_cl(best_assign(k), orig_k)
+      worker_wts(ns, all_cw(best_assign(k), orig_k)) = selected_weights(orig_k)
+    end do
+
+  contains
+
+    recursive subroutine solve(depth, cur_max)
+      integer, intent(in) :: depth, cur_max
+      integer :: i, w, new_max, orig
+
+      if (depth > n_used) then
+        if (cur_max < best_max) then
+          best_max = cur_max
+          best_assign(1:n_used) = assign(1:n_used)
+        end if
+        return
+      end if
+
+      orig = order(depth)
+      do i = 1, all_nc(orig)
+        w = all_cw(i, orig)
+        wload(w) = wload(w) + 1
+        new_max = max(cur_max, wload(w))
+        if (new_max < best_max) then
+          assign(depth) = i
+          call solve(depth + 1, new_max)
+        end if
+        wload(w) = wload(w) - 1
+      end do
+    end subroutine
+
+  end subroutine
+
+  subroutine sort_by_ncands(order, ncands, n)
+    integer, intent(inout) :: order(:)
+    integer, intent(in) :: ncands(:)
+    integer, intent(in) :: n
+    integer :: i, j, tmp
+    do i = 1, n - 1
+      do j = i + 1, n
+        if (ncands(order(j)) < ncands(order(i))) then
+          tmp = order(i); order(i) = order(j); order(j) = tmp
         end if
       end do
-
-      ns = worker_nsel(best_w) + 1
-      worker_nsel(best_w) = ns
-      worker_local_ids(ns, best_w) = best_lid
-      worker_wts(ns, best_w) = selected_weights(k)
     end do
   end subroutine
 
