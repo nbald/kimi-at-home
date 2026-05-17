@@ -7,7 +7,7 @@ module moe
     integer :: experts_per_node = 96
     integer :: experts_local = 63
     integer :: ovl_start = 33
-    integer :: cross_per_node = 6
+    integer :: cross_per_node = 0  ! cross-node data loading not yet implemented
     integer :: n_nodes = 4
   end type
 

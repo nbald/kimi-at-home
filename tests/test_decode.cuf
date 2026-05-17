@@ -43,7 +43,7 @@ program test_decode
   ! Expert placement config (CLI-overridable, defaults = our cluster)
   integer :: cfg_experts_local = 63
   integer :: cfg_experts_cross = 18
-  integer :: cfg_cross_per_node = 6
+  integer :: cfg_cross_per_node = 0  ! cross-node data loading not yet implemented
   integer :: cfg_ovl_start = 33
 
   ! SHMEM symmetric heap
