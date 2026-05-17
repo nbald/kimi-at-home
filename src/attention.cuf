@@ -78,6 +78,7 @@ module attention
   public :: attn_q_proj, attn_forward
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: vec_add_k, vec_iadd_k
+  public :: topk_select_k
 
 contains
 
@@ -233,6 +234,66 @@ contains
       s = 1.0 / (1.0 + exp(-x(i)))
       scores(i) = s
       biased(i) = s + bias(i)
+    end if
+  end subroutine
+
+  ! GPU top-8 selection: find top-N from biased scores, weights from raw scores,
+  ! L1-normalize, scale. Replaces CPU moe_router_select. 1 block × 32 threads.
+  ! Pattern: ggml build_moe_ffn topk (serial per-expert, negligible on GPU).
+  attributes(global) subroutine topk_select_k(biased, scores, sel_ids, sel_wts, &
+       n_expert, n_used, scaling)
+    real(4), intent(in)  :: biased(*), scores(*)
+    integer, intent(out) :: sel_ids(*)
+    real(4), intent(out) :: sel_wts(*)
+    integer, value :: n_expert, n_used
+    real(4), value :: scaling
+
+    real(4), shared :: s_biased(512)
+    real(4), shared :: wv(32)
+    integer, shared :: wi(32)
+    integer :: tid, k, i, best_idx
+    real(4) :: my_val, best_val, wsum
+
+    tid = threadIdx%x
+    do i = tid, n_expert, 32
+      s_biased(i) = biased(i)
+    end do
+    call syncthreads()
+
+    wsum = 0.0
+    do k = 1, n_used
+      my_val = -1.0e30
+      best_idx = 1
+      do i = tid, n_expert, 32
+        if (s_biased(i) > my_val) then
+          my_val = s_biased(i)
+          best_idx = i
+        end if
+      end do
+      wv(tid) = my_val
+      wi(tid) = best_idx
+      call syncthreads()
+      if (tid == 1) then
+        best_val = wv(1)
+        best_idx = wi(1)
+        do i = 2, 32
+          if (wv(i) > best_val) then
+            best_val = wv(i)
+            best_idx = wi(i)
+          end if
+        end do
+        sel_ids(k) = best_idx
+        sel_wts(k) = scores(best_idx)
+        wsum = wsum + scores(best_idx)
+        s_biased(best_idx) = -1.0e30
+      end if
+      call syncthreads()
+    end do
+
+    if (tid == 1 .and. wsum > 1.0e-20) then
+      do k = 1, n_used
+        sel_wts(k) = sel_wts(k) / wsum * scaling
+      end do
     end if
   end subroutine
 

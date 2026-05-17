@@ -35,8 +35,12 @@ echo "=== Preparing engine cache ==="
 ssh $ENGINE "$BUILDDIR/prepare_engine $GGUF"
 echo "  engine ready."
 
+HPCX=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi
+
 echo "=== Launching inference (9 PEs) ==="
-ssh $ENGINE "OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_BIND=false \
+ssh $ENGINE "PATH=$HPCX/bin:\$PATH LD_LIBRARY_PATH=$HPCX/lib:\$LD_LIBRARY_PATH \
+  UCX_WARN_UNUSED_ENV_VARS=n \
+  OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_BIND=false \
   oshrun -np 9 \
   --host gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2 \
   --wdir /home/nicolas/kimi-engine \

@@ -12,7 +12,7 @@ program test_decode
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
   use infer, only: engine_t, engine_load, engine_free, embed_token, engine_lm_head
   use attention, only: attn_forward, attn_scratch_t, vec_iadd_k, rms_norm_k, &
-       f32_gemv_k, sigmoid_bias_k, silu_mul_k
+       f32_gemv_k, sigmoid_bias_k, silu_mul_k, topk_select_k
   use gpu_launch, only: gpu_launch_gemv_s
   use moe, only: moe_router, moe_router_select, moe_partition_routes, rmsnorm, &
        moe_config_t, moe_config_hash
@@ -266,7 +266,8 @@ contains
     real(4), device, allocatable :: d_router_scores(:)
     real(4), device, allocatable :: d_router_biased(:)
     real(4), device, allocatable :: d_norm_buf(:)
-    real(4), allocatable :: h_scores(:), h_biased(:)
+    integer, device, allocatable :: d_sel_ids(:)
+    real(4), device, allocatable :: d_sel_wts(:)
     ! GPU shared expert (overlapped with SHMEM wait)
     integer(1), device, allocatable :: d_shexp_gate(:), d_shexp_up(:), d_shexp_down(:)
     integer(1), device, allocatable :: d_q8_norm(:), d_q8_inter(:)
@@ -424,10 +425,11 @@ contains
     allocate(d_router_scores(N_EXPERT))
     allocate(d_router_biased(N_EXPERT))
     allocate(d_norm_buf(N_EMBD))
-    allocate(h_scores(N_EXPERT), h_biased(N_EXPERT))
+    allocate(d_sel_ids(N_USED), d_sel_wts(N_USED))
     d_ffn_norm = local_ffn_norm
     d_gate_inp = local_gate_inp
     d_exp_probs = local_exp_probs
+    d_sel_ids = 0; d_sel_wts = 0.0
     write(*,'(a,f5.2,a)') '  router+norm uploaded to GPU: ', &
          real(N_EMBD*N_LAYERS*4 + N_EMBD*N_EXPERT*N_MOE_LAYERS*4 + &
               N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'; flush(6)
@@ -549,15 +551,14 @@ contains
            d_router_logits, d_exp_probs((il-1)*N_EXPERT+1), &
            d_router_scores, d_router_biased, N_EXPERT)
 
-      ! D2H: sync and copy scores + biased (3 KB) + h_norm (28 KB)
+      ! GPU top-8: selection + L1-norm + scale in one kernel (no D2H of scores)
+      call topk_select_k<<<1, 32, 0, eng%stream>>>( &
+           d_router_biased, d_router_scores, d_sel_ids, d_sel_wts, &
+           N_EXPERT, N_USED, SCALING)
       istat = cudaStreamSynchronize(eng%stream)
-      h_scores(1:N_EXPERT) = d_router_scores(1:N_EXPERT)
-      h_biased(1:N_EXPERT) = d_router_biased(1:N_EXPERT)
+      sel_ids(1:N_USED) = d_sel_ids(1:N_USED)
+      sel_wts(1:N_USED) = d_sel_wts(1:N_USED)
       h_norm(1:N_EMBD) = d_norm_buf(1:N_EMBD)
-
-      ! CPU top-8 on biased scores, weights from raw scores
-      call moe_router_select(h_biased, h_scores, N_EXPERT, N_USED, SCALING, &
-           sel_ids, sel_wts)
       call moe_partition_routes(moe_cfg, sel_ids, sel_wts, N_USED, N_EXPERT, &
            n_workers, w_nsel, w_lids, w_wts)
 
@@ -646,7 +647,6 @@ contains
         call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_pong, d_moe_buf, N_EMBD)
         call vec_iadd_k<<<blks, 256, 0, eng%stream>>>(eng%d_pong, d_shexp_out, N_EMBD)
       end if
-      istat = cudaStreamSynchronize(eng%stream)
 
       if (mod(il, 10) == 0 .and. it == n_prompt) &
         write(*,'(a,i0,a,i0)') '  layer ', il, ' / ', N_MOE_LAYERS
@@ -726,7 +726,7 @@ contains
     deallocate(sel_ids, sel_wts, w_nsel, w_lids, w_wts)
     deallocate(d_ffn_norm, d_gate_inp, d_exp_probs)
     deallocate(d_router_logits, d_router_scores, d_router_biased, d_norm_buf)
-    deallocate(h_scores, h_biased)
+    deallocate(d_sel_ids, d_sel_wts)
     call engine_free(eng)
   end subroutine run_engine
 
@@ -872,7 +872,7 @@ contains
       call shmem_quiet()
     end do
 
-    deallocate(partial, local_out, local_gate, local_up, local_down)
+    deallocate(partial, local_out)
   end subroutine run_worker
 
 end program test_decode
