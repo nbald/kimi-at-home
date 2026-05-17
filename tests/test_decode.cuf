@@ -114,8 +114,7 @@ contains
     n_prompt = 5
     if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
 
-    call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, &
-         n_workers, moe_cfg)
+    call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
     call engine_free(eng)
   end subroutine
 

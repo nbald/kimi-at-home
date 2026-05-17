@@ -46,6 +46,10 @@ module infer
     real(4), device, allocatable :: d_dense_inter(:), d_dense_out(:)
     ! KV caches
     type(kv_cache_t), allocatable :: kv_caches(:)
+    ! Scratch for dispatch (pre-allocated, avoids per-call alloc)
+    integer, allocatable :: sel_ids(:), w_nsel(:), w_lids(:,:)
+    real(real32), allocatable :: sel_wts(:), w_wts(:,:)
+    real(real32), allocatable :: h_norm(:)
     ! Dimensions
     integer :: n_layers = 0
     integer :: n_embd   = 0
@@ -58,9 +62,11 @@ module infer
     integer :: nb_embd = 0
     integer :: nb_ff = 0
     integer :: nb_ff_dense = 0
+    integer :: n_workers = 0
     real(4) :: scaling = 0.0
     integer(int64) :: shexp_gu_bytes = 0, shexp_d_bytes = 0
     integer :: max_ctx = 0
+    integer :: cur_buf = 1
     logical :: loaded = .false.
     logical :: moe_loaded = .false.
   end type
@@ -162,7 +168,50 @@ contains
     if (allocated(eng%d_lm_head))    deallocate(eng%d_lm_head)
     if (allocated(eng%d_ping))       deallocate(eng%d_ping)
     if (allocated(eng%d_pong))       deallocate(eng%d_pong)
+    ! MoE/FFN GPU state
+    if (allocated(eng%d_ffn_norm))      deallocate(eng%d_ffn_norm)
+    if (allocated(eng%d_gate_inp))      deallocate(eng%d_gate_inp)
+    if (allocated(eng%d_exp_probs))     deallocate(eng%d_exp_probs)
+    if (allocated(eng%d_router_logits)) deallocate(eng%d_router_logits)
+    if (allocated(eng%d_router_scores)) deallocate(eng%d_router_scores)
+    if (allocated(eng%d_router_biased)) deallocate(eng%d_router_biased)
+    if (allocated(eng%d_norm_buf))      deallocate(eng%d_norm_buf)
+    if (allocated(eng%d_sel_ids))       deallocate(eng%d_sel_ids)
+    if (allocated(eng%d_sel_wts))       deallocate(eng%d_sel_wts)
+    if (allocated(eng%d_worker_buf))    deallocate(eng%d_worker_buf)
+    if (allocated(eng%d_shexp_gate))    deallocate(eng%d_shexp_gate)
+    if (allocated(eng%d_shexp_up))      deallocate(eng%d_shexp_up)
+    if (allocated(eng%d_shexp_down))    deallocate(eng%d_shexp_down)
+    if (allocated(eng%d_q8_norm))       deallocate(eng%d_q8_norm)
+    if (allocated(eng%d_q8_inter))      deallocate(eng%d_q8_inter)
+    if (allocated(eng%d_shexp_g_out))   deallocate(eng%d_shexp_g_out)
+    if (allocated(eng%d_shexp_u_out))   deallocate(eng%d_shexp_u_out)
+    if (allocated(eng%d_shexp_inter))   deallocate(eng%d_shexp_inter)
+    if (allocated(eng%d_shexp_out))     deallocate(eng%d_shexp_out)
+    if (allocated(eng%d_dense_gate))    deallocate(eng%d_dense_gate)
+    if (allocated(eng%d_dense_up))      deallocate(eng%d_dense_up)
+    if (allocated(eng%d_dense_down))    deallocate(eng%d_dense_down)
+    if (allocated(eng%d_q8_dense_inter)) deallocate(eng%d_q8_dense_inter)
+    if (allocated(eng%d_dense_g_out))   deallocate(eng%d_dense_g_out)
+    if (allocated(eng%d_dense_u_out))   deallocate(eng%d_dense_u_out)
+    if (allocated(eng%d_dense_inter))   deallocate(eng%d_dense_inter)
+    if (allocated(eng%d_dense_out))     deallocate(eng%d_dense_out)
+    ! Scratch
+    if (allocated(eng%sel_ids)) deallocate(eng%sel_ids)
+    if (allocated(eng%sel_wts)) deallocate(eng%sel_wts)
+    if (allocated(eng%w_nsel))  deallocate(eng%w_nsel)
+    if (allocated(eng%w_lids))  deallocate(eng%w_lids)
+    if (allocated(eng%w_wts))   deallocate(eng%w_wts)
+    if (allocated(eng%h_norm))  deallocate(eng%h_norm)
+    ! KV caches
+    if (allocated(eng%kv_caches)) then
+      do il = 1, size(eng%kv_caches)
+        call kv_cache_free(eng%kv_caches(il))
+      end do
+      deallocate(eng%kv_caches)
+    end if
     eng%loaded = .false.
+    eng%moe_loaded = .false.
   end subroutine
 
   subroutine embed_token(mdl, token_id, d_hidden, n_embd)
@@ -312,6 +361,7 @@ contains
     real(real32), pointer :: lfn(:), lgi(:), lep(:)
     character(len=*), parameter :: ENG_SHM = '/dev/shm/kimi-engine.bin'
 
+    eng%n_workers = n_workers
     eng%n_expert = n_expert
     eng%n_used = n_used
     eng%n_moe_layers = n_moe_layers
@@ -393,12 +443,18 @@ contains
       call kv_cache_alloc(eng%kv_caches(il), kv_dim, max_ctx)
     end do
 
+    ! Pre-allocate dispatch scratch
+    allocate(eng%sel_ids(n_used), eng%sel_wts(n_used))
+    allocate(eng%w_nsel(n_workers), eng%w_lids(n_used, n_workers), eng%w_wts(n_used, n_workers))
+    allocate(eng%h_norm(eng%n_embd))
+
     eng%moe_loaded = .true.
   end subroutine
 
-  ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE)
-  subroutine engine_decode_token(eng, disp, mdl, token_id, pos, n_workers, &
-       moe_cfg, sel_ids, sel_wts, w_nsel, w_lids, w_wts, h_norm)
+  ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE).
+  ! Result is in eng%d_ping (cur_buf=1) or eng%d_pong (cur_buf=2),
+  ! tracked by eng%cur_buf.
+  subroutine engine_decode_token(eng, disp, mdl, token_id, pos, moe_cfg)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
     use moe, only: moe_config_t, moe_partition_routes
@@ -406,13 +462,10 @@ contains
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
     type(model_t), intent(in) :: mdl
-    integer, intent(in) :: token_id, pos, n_workers
+    integer, intent(in) :: token_id, pos
     type(moe_config_t), intent(in) :: moe_cfg
-    integer, intent(inout) :: sel_ids(:), w_nsel(:), w_lids(:,:)
-    real(real32), intent(inout) :: sel_wts(:), w_wts(:,:)
-    real(real32), intent(inout) :: h_norm(:)
 
-    integer :: il, cur_buf, istat, blks
+    integer :: il, istat, blks
 
     blks = (eng%n_embd + 255) / 256
 
@@ -434,21 +487,21 @@ contains
     call gpu_launch_gemv_s(eng%d_dense_down, eng%d_q8_dense_inter, eng%d_dense_out, &
          eng%nb_ff_dense, eng%n_embd, eng%stream)
     call vec_iadd_k<<<blks,256,0,eng%stream>>>(eng%d_ping, eng%d_dense_out, eng%n_embd)
-    cur_buf = 1
+    eng%cur_buf = 1
 
     ! Layers 1-60: attention + MoE
     do il = 1, eng%n_moe_layers
-      if (cur_buf == 1) then
+      if (eng%cur_buf == 1) then
         call attn_forward(eng%layers(il+1), eng%d_ping, eng%d_pong, pos, &
              eng%scratch, eng%stream, eng%kv_caches(il+1))
-        cur_buf = 2
+        eng%cur_buf = 2
       else
         call attn_forward(eng%layers(il+1), eng%d_pong, eng%d_ping, pos, &
              eng%scratch, eng%stream, eng%kv_caches(il+1))
-        cur_buf = 1
+        eng%cur_buf = 1
       end if
 
-      if (cur_buf == 1) then
+      if (eng%cur_buf == 1) then
         call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_ping, &
              eng%d_ffn_norm(il*eng%n_embd+1), eng%d_norm_buf, eng%n_embd)
       else
@@ -481,51 +534,47 @@ contains
            eng%d_shexp_out, eng%nb_ff, eng%n_embd, eng%shexp_stream)
 
       ! D2H routing + partition + dispatch
-      sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
-      sel_wts(1:eng%n_used) = eng%d_sel_wts(1:eng%n_used)
-      h_norm(1:eng%n_embd) = eng%d_norm_buf(1:eng%n_embd)
-      call moe_partition_routes(moe_cfg, sel_ids, sel_wts, eng%n_used, eng%n_expert, &
-           n_workers, w_nsel, w_lids, w_wts)
-      call dispatch_send(disp, h_norm, w_nsel, w_lids, w_wts, il)
+      eng%sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
+      eng%sel_wts(1:eng%n_used) = eng%d_sel_wts(1:eng%n_used)
+      eng%h_norm(1:eng%n_embd) = eng%d_norm_buf(1:eng%n_embd)
+      call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
+           eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
+      call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
       call dispatch_wait(disp)
 
       ! Merge
       istat = cudaStreamSynchronize(eng%shexp_stream)
-      eng%d_worker_buf(1:n_workers*eng%n_embd) = disp%resp_out(1:n_workers*eng%n_embd)
-      if (cur_buf == 1) then
+      eng%d_worker_buf(1:eng%n_workers*eng%n_embd) = &
+           disp%resp_out(1:eng%n_workers*eng%n_embd)
+      if (eng%cur_buf == 1) then
         call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-             eng%d_worker_buf, eng%d_shexp_out, eng%d_ping, eng%n_embd, n_workers)
+             eng%d_worker_buf, eng%d_shexp_out, eng%d_ping, eng%n_embd, eng%n_workers)
       else
         call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-             eng%d_worker_buf, eng%d_shexp_out, eng%d_pong, eng%n_embd, n_workers)
+             eng%d_worker_buf, eng%d_shexp_out, eng%d_pong, eng%n_embd, eng%n_workers)
       end if
     end do
   end subroutine
 
   ! Prefill + auto-regressive generation loop
-  subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, &
-       n_workers, moe_cfg)
+  subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_shutdown
     use moe, only: moe_config_t
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
     type(model_t), intent(in) :: mdl
-    integer, intent(in) :: prompt_ids(:), n_prompt, n_generate, n_workers
+    integer, intent(in) :: prompt_ids(:), n_prompt, n_generate
     type(moe_config_t), intent(in) :: moe_cfg
 
     real(4), device, allocatable :: d_logits(:)
-    real(4), allocatable :: h_logits(:), h_norm(:)
-    integer, allocatable :: sel_ids(:), w_nsel(:), w_lids(:,:)
-    real(real32), allocatable :: sel_wts(:), w_wts(:,:)
+    real(4), allocatable :: h_logits(:)
     integer :: it, n_total, pos, cur_token, argmax, k
     real(4) :: max_val
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
     logical :: is_last_prefill
 
-    allocate(d_logits(eng%n_vocab), h_logits(eng%n_vocab), h_norm(eng%n_embd))
-    allocate(sel_ids(eng%n_used), sel_wts(eng%n_used))
-    allocate(w_nsel(n_workers), w_lids(eng%n_used, n_workers), w_wts(eng%n_used, n_workers))
+    allocate(d_logits(eng%n_vocab), h_logits(eng%n_vocab))
 
     n_total = n_prompt + n_generate
     pos = 0; argmax = 0
@@ -542,11 +591,14 @@ contains
       if (is_last_prefill) call system_clock(t0)
       if (it == n_prompt + 1) call system_clock(t_gen_start)
 
-      call engine_decode_token(eng, disp, mdl, cur_token, pos, n_workers, &
-           moe_cfg, sel_ids, sel_wts, w_nsel, w_lids, w_wts, h_norm)
+      call engine_decode_token(eng, disp, mdl, cur_token, pos, moe_cfg)
 
-      ! lm_head + greedy argmax
-      call engine_lm_head(eng, eng%d_ping, d_logits)
+      ! lm_head from correct buffer (tracked by eng%cur_buf)
+      if (eng%cur_buf == 1) then
+        call engine_lm_head(eng, eng%d_ping, d_logits)
+      else
+        call engine_lm_head(eng, eng%d_pong, d_logits)
+      end if
       h_logits = d_logits
       max_val = -1e30; argmax = 1
       do k = 1, eng%n_vocab
@@ -581,7 +633,7 @@ contains
     end if
     write(*,'(a)') 'PASS: inference complete'
 
-    deallocate(d_logits, h_logits, h_norm, sel_ids, sel_wts, w_nsel, w_lids, w_wts)
+    deallocate(d_logits, h_logits)
     call dispatch_shutdown(disp)
   end subroutine
 
