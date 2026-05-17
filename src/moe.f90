@@ -5,8 +5,8 @@ module moe
 
   type, public :: moe_config_t
     integer :: n_primary = 48     ! 384 / 8 workers
-    integer :: n_replicas = 35    ! extra experts per worker (from foreign workers)
-    integer :: n_total = 83       ! n_primary + n_replicas
+    integer :: n_replicas = 38    ! extra experts per worker (from foreign workers)
+    integer :: n_total = 86       ! n_primary + n_replicas
   end type
 
   public :: moe_router
