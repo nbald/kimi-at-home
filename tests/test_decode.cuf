@@ -275,14 +275,9 @@ contains
     type(c_ptr) :: shexp_up_cps(N_MOE_LAYERS), shexp_down_cps(N_MOE_LAYERS)
     type(c_ptr) :: dense_gate_cp, dense_up_cp, dense_down_cp
     ! Local copies of shared expert + dense FFN (avoid NFS latency)
-    integer(int8), allocatable, target :: local_shexp_gate(:)
-    integer(int8), allocatable, target :: local_shexp_up(:), local_shexp_down(:)
-    integer(int8), allocatable, target :: local_dense_g(:)
-    integer(int8), allocatable, target :: local_dense_u(:), local_dense_d(:)
-    ! Local copies of router + FFN norm (avoid NFS mmap page faults per layer)
-    real(real32), allocatable, target :: local_ffn_norm(:)
-    real(real32), allocatable, target :: local_gate_inp(:)
-    real(real32), allocatable, target :: local_exp_probs(:)
+    integer(int8), pointer :: local_shexp_gate(:), local_shexp_up(:), local_shexp_down(:)
+    integer(int8), pointer :: local_dense_g(:), local_dense_u(:), local_dense_d(:)
+    real(real32), pointer :: local_ffn_norm(:), local_gate_inp(:), local_exp_probs(:)
     ! GPU copies for router path (eliminate D2H sync bottleneck)
     real(4), device, allocatable :: d_ffn_norm(:)
     real(4), device, allocatable :: d_gate_inp(:)
@@ -299,6 +294,7 @@ contains
     real(4), device, allocatable :: d_shexp_inter(:), d_shexp_out(:)
     integer(cuda_stream_kind) :: shexp_stream
 
+    type(mmap_t) :: shm_eng
     integer(int64) :: shexp_gu_bytes, shexp_d_bytes
     integer(int64) :: dense_gu_bytes, dense_d_bytes
     integer :: il, ww, k, n_vocab, cur_buf, global_layer, istat
@@ -376,50 +372,68 @@ contains
     end do
     write(*,'(a)') '  MoE layer pointers loaded (60 layers)'
 
-    ! Copy shared expert + dense FFN to local RAM (streaming from NFS mmap)
-    write(*,'(a,f5.2,a)') '  copying shared expert (', &
-         real(shexp_gu_bytes*2 + shexp_d_bytes) * N_MOE_LAYERS / 1.0e9, ' GB)...'
-    allocate(local_shexp_gate(shexp_gu_bytes * N_MOE_LAYERS))
-    allocate(local_shexp_up(shexp_gu_bytes * N_MOE_LAYERS))
-    allocate(local_shexp_down(shexp_d_bytes * N_MOE_LAYERS))
-    do il = 1, N_MOE_LAYERS
-      call c_f_pointer(shexp_gate_cps(il), sg, [shexp_gu_bytes])
-      local_shexp_gate((il-1)*shexp_gu_bytes+1 : il*shexp_gu_bytes) = sg(1:shexp_gu_bytes)
-      call c_f_pointer(shexp_up_cps(il), su, [shexp_gu_bytes])
-      local_shexp_up((il-1)*shexp_gu_bytes+1 : il*shexp_gu_bytes) = su(1:shexp_gu_bytes)
-      call c_f_pointer(shexp_down_cps(il), sd, [shexp_d_bytes])
-      local_shexp_down((il-1)*shexp_d_bytes+1 : il*shexp_d_bytes) = sd(1:shexp_d_bytes)
-    end do
-    ! Dense FFN layer 0
-    allocate(local_dense_g(dense_gu_bytes))
-    allocate(local_dense_u(dense_gu_bytes))
-    allocate(local_dense_d(dense_d_bytes))
-    call c_f_pointer(dense_gate_cp, sg, [dense_gu_bytes])
-    local_dense_g = sg(1:dense_gu_bytes)
-    call c_f_pointer(dense_up_cp, su, [dense_gu_bytes])
-    local_dense_u = su(1:dense_gu_bytes)
-    call c_f_pointer(dense_down_cp, sd, [dense_d_bytes])
-    local_dense_d = sd(1:dense_d_bytes)
-    write(*,'(a)') '  local copies done'; flush(6)
+    ! Load engine data from /dev/shm cache (prepared by prepare_engine)
+    block
+      integer(int64) :: off
+      integer(c_intptr_t) :: ba
+      type(c_ptr) :: cp
+      character(len=*), parameter :: ENG_SHM = '/dev/shm/kimi-engine.bin'
 
-    ! Copy router weights + FFN norms to local RAM (660 MB total)
-    allocate(local_ffn_norm(N_EMBD * N_LAYERS))
-    allocate(local_gate_inp(N_EMBD * N_EXPERT * N_MOE_LAYERS))
-    allocate(local_exp_probs(N_EXPERT * N_MOE_LAYERS))
-    do il = 1, N_LAYERS
-      call c_f_pointer(ffn_norm_cps(il), norm_w, [N_EMBD])
-      local_ffn_norm((il-1)*N_EMBD+1 : il*N_EMBD) = norm_w(1:N_EMBD)
-    end do
-    do il = 1, N_MOE_LAYERS
-      call c_f_pointer(gate_inp_cps(il), gi, [N_EMBD * N_EXPERT])
-      local_gate_inp((il-1)*N_EMBD*N_EXPERT+1 : il*N_EMBD*N_EXPERT) = &
-           gi(1:N_EMBD*N_EXPERT)
-      call c_f_pointer(exp_probs_cps(il), ep, [N_EXPERT])
-      local_exp_probs((il-1)*N_EXPERT+1 : il*N_EXPERT) = ep(1:N_EXPERT)
-    end do
-    write(*,'(a,f5.2,a)') '  router+norm local copy: ', &
-         real(N_EMBD*N_LAYERS*4 + N_EMBD*N_EXPERT*N_MOE_LAYERS*4 + &
-              N_EXPERT*N_MOE_LAYERS*4) / 1.0e9, ' GB'
+      shm_eng = mmap_open_populate(ENG_SHM)
+      if (shm_eng%len == 0) then
+        write(*,'(a)') 'FATAL: '//ENG_SHM//' not found. Run prepare_engine first.'
+        call shmem_finalize(); error stop
+      end if
+      write(*,'(a,f5.2,a)') '  engine cache: ', real(shm_eng%len)/1e9, ' GB'; flush(6)
+
+      ! Layout: [hdr 64] [shexp_gate 60L] [shexp_up 60L] [shexp_down 60L]
+      !         [dense_g] [dense_u] [dense_d] [ffn_norm 61L] [gate_inp 60L] [exp_probs 60L]
+      off = 64  ! skip header
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_shexp_gate, [shexp_gu_bytes * N_MOE_LAYERS])
+      off = off + shexp_gu_bytes * N_MOE_LAYERS
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_shexp_up, [shexp_gu_bytes * N_MOE_LAYERS])
+      off = off + shexp_gu_bytes * N_MOE_LAYERS
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_shexp_down, [shexp_d_bytes * N_MOE_LAYERS])
+      off = off + shexp_d_bytes * N_MOE_LAYERS
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_dense_g, [dense_gu_bytes])
+      off = off + dense_gu_bytes
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_dense_u, [dense_gu_bytes])
+      off = off + dense_gu_bytes
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_dense_d, [dense_d_bytes])
+      off = off + dense_d_bytes
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_ffn_norm, [N_EMBD * N_LAYERS])
+      off = off + int(N_EMBD, int64) * 4 * int(N_LAYERS, int64)
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_gate_inp, [N_EMBD * N_EXPERT * N_MOE_LAYERS])
+      off = off + int(N_EMBD, int64) * int(N_EXPERT, int64) * 4 * int(N_MOE_LAYERS, int64)
+
+      ba = transfer(shm_eng%ptr, ba) + int(off, c_intptr_t)
+      cp = transfer(ba, cp)
+      call c_f_pointer(cp, local_exp_probs, [N_EXPERT * N_MOE_LAYERS])
+    end block
+    write(*,'(a)') '  engine data mapped from /dev/shm'; flush(6)
 
     ! Upload router + FFN norm to GPU (eliminate D2H sync for router)
     allocate(d_ffn_norm(N_EMBD * N_LAYERS))
@@ -701,12 +715,9 @@ contains
     deallocate(d_hidden, d_logits, d_moe_buf)
     deallocate(h_hidden, h_norm, h_merged, h_shared, h_local_out, h_logits)
     deallocate(sel_ids, sel_wts, w_nsel, w_lids, w_wts)
-    deallocate(local_shexp_gate, local_shexp_up, local_shexp_down)
-    deallocate(local_ffn_norm, local_gate_inp, local_exp_probs)
     deallocate(d_ffn_norm, d_gate_inp, d_exp_probs)
     deallocate(d_router_logits, d_router_scores, d_router_biased, d_norm_buf)
     deallocate(h_scores, h_biased)
-    deallocate(local_dense_g, local_dense_u, local_dense_d)
     call engine_free(eng)
   end subroutine run_engine
 
