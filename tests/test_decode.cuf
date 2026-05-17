@@ -881,7 +881,7 @@ contains
         copy_gb / max(real(t_copy_1 - t_copy_0) / real(trate_w), 0.001), ' GB/s)'
 
       ! Store c_ptr offsets for int64-safe access via get_slice_cp
-      base_addr = transfer(shm_cache%ptr, base_addr)
+      base_addr = transfer(shm_cache%ptr, base_addr) + int(CACHE_HEADER_SIZE, c_intptr_t)
       local_gate_cp = transfer(base_addr, local_gate_cp)
       base_addr = base_addr + int(total_gate, c_intptr_t)
       local_up_cp = transfer(base_addr, local_up_cp)

@@ -2,7 +2,7 @@ module utils
   use iso_c_binding
   implicit none
   private
-  public :: stdout_line_buffered
+  public :: stdout_line_buffered, get_bindir
 
   interface
     type(c_ptr) function c_fdopen(fd, mode) bind(C, name='fdopen')
@@ -19,6 +19,18 @@ module utils
   end interface
 
 contains
+
+  function get_bindir() result(dir)
+    character(len=512) :: argv0, dir
+    integer :: i
+    call get_command_argument(0, argv0)
+    i = index(argv0, '/', back=.true.)
+    if (i > 0) then
+      dir = argv0(1:i)
+    else
+      dir = './'
+    end if
+  end function
 
   subroutine stdout_line_buffered()
     integer(c_int) :: rc
