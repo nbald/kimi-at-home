@@ -70,15 +70,17 @@ program prepare_cache
   if (node_id < 0) then
     block
       interface
-        integer(c_int) function gethostname(buf, len) bind(C)
+        integer(c_int) function gethostname_c(buf, buflen) bind(C, name='gethostname')
           import :: c_int, c_size_t
           character, intent(out) :: buf(*)
-          integer(c_size_t), value :: len
+          integer(c_size_t), value :: buflen
         end function
       end interface
+      integer(c_size_t) :: hlen
       integer(c_int) :: rc
       hostname = ' '
-      rc = gethostname(hostname, int(len(hostname), c_size_t))
+      hlen = 512_c_size_t
+      rc = gethostname_c(hostname, hlen)
     end block
     if (index(hostname, 'h262-1') > 0) then; node_id = 0
     else if (index(hostname, 'h262-2') > 0) then; node_id = 1
