@@ -53,8 +53,19 @@ contains
       write(*,'(a,i0)') 'FAIL: cudaStreamCreate rc=', istat; return
     end if
 
-    call gpu_launch_init('build/q8_gemv.cubin')
-    call gpu_launch_attn_init('build/mla_attn.cubin')
+    block
+      character(len=512) :: argv0, bindir
+      integer :: last_slash
+      call get_command_argument(0, argv0)
+      last_slash = index(argv0, '/', back=.true.)
+      if (last_slash > 0) then
+        bindir = argv0(1:last_slash)
+      else
+        bindir = './'
+      end if
+      call gpu_launch_init(trim(bindir)//'q8_gemv.cubin')
+      call gpu_launch_attn_init(trim(bindir)//'mla_attn.cubin')
+    end block
 
     allocate(eng%layers(eng%n_layers))
 
