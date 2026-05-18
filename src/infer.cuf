@@ -1,5 +1,6 @@
 module infer
   use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use attention
@@ -82,7 +83,7 @@ contains
     use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
     type(engine_t), intent(inout) :: eng
     type(model_t), intent(in) :: mdl
-    integer :: il, istat
+    integer :: il
     type(c_ptr) :: p
     real(real32), pointer :: hp_f32(:)
     integer(int8), pointer :: hp_bytes(:)
@@ -92,10 +93,7 @@ contains
     eng%n_embd   = mdl%params%n_embd
     eng%n_vocab  = mdl%params%vocab_size
 
-    istat = cudaStreamCreate(eng%stream)
-    if (istat /= 0) then
-      write(*,'(a,i0)') 'FAIL: cudaStreamCreate rc=', istat; return
-    end if
+    call cuda_check(cudaStreamCreate(eng%stream), 'engine_load cudaStreamCreate')
 
     block
       use utils, only: get_bindir
@@ -151,10 +149,10 @@ contains
 
   subroutine engine_free(eng)
     type(engine_t), intent(inout) :: eng
-    integer :: il, istat
+    integer :: il
     if (eng%cg_ready) then
-      istat = cudaGraphExecDestroy(eng%cg_exec)
-      istat = cudaGraphDestroy(eng%cg_graph)
+      call cuda_check(cudaGraphExecDestroy(eng%cg_exec), 'engine_free cudaGraphExecDestroy')
+      call cuda_check(cudaGraphDestroy(eng%cg_graph), 'engine_free cudaGraphDestroy')
       eng%cg_ready = .false.
     end if
     if (allocated(eng%layers)) then
@@ -284,31 +282,40 @@ contains
     if (eng%cg_warmup < 1) then
       eng%cg_warmup = eng%cg_warmup + 1
       call run_attn_layers(eng, d_hidden)
-      istat = cudaStreamSynchronize(eng%stream)
+      call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn warmup sync')
 
     else if (.not. eng%cg_ready) then
       istat = cudaStreamBeginCapture(eng%stream, cudaStreamCaptureModeRelaxed)
+      if (istat /= cudaSuccess) then
+        write(*,'(a,i0,a,a)') 'WARN: graph begin capture failed rc=', &
+             istat, ' ', trim(cudaGetErrorString(istat))
+        call run_attn_layers(eng, d_hidden)
+        call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn begin-capture fallback sync')
+        goto 100
+      end if
       call run_attn_layers(eng, d_hidden)
       istat = cudaStreamEndCapture(eng%stream, eng%cg_graph)
-      if (istat /= 0) then
-        write(*,'(a,i0)') 'WARN: graph capture failed rc=', istat
+      if (istat /= cudaSuccess) then
+        write(*,'(a,i0,a,a)') 'WARN: graph capture failed rc=', &
+             istat, ' ', trim(cudaGetErrorString(istat))
         call run_attn_layers(eng, d_hidden)
-        istat = cudaStreamSynchronize(eng%stream)
+        call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn capture fallback sync')
         goto 100
       end if
       istat = cudaGraphInstantiate(eng%cg_exec, eng%cg_graph, 0_8)
-      if (istat /= 0) then
-        write(*,'(a,i0)') 'WARN: graph instantiate failed rc=', istat
+      if (istat /= cudaSuccess) then
+        write(*,'(a,i0,a,a)') 'WARN: graph instantiate failed rc=', &
+             istat, ' ', trim(cudaGetErrorString(istat))
         call run_attn_layers(eng, d_hidden)
-        istat = cudaStreamSynchronize(eng%stream)
+        call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn instantiate fallback sync')
         goto 100
       end if
       eng%cg_ready = .true.
-      istat = cudaGraphLaunch(eng%cg_exec, eng%stream)
-      istat = cudaStreamSynchronize(eng%stream)
+      call cuda_check(cudaGraphLaunch(eng%cg_exec, eng%stream), 'engine_decode_attn graph launch')
+      call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn graph sync')
     else
-      istat = cudaGraphLaunch(eng%cg_exec, eng%stream)
-      istat = cudaStreamSynchronize(eng%stream)
+      call cuda_check(cudaGraphLaunch(eng%cg_exec, eng%stream), 'engine_decode_attn graph replay')
+      call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn replay sync')
     end if
 
 100 continue
@@ -318,9 +325,10 @@ contains
          eng%scratch%normed, n_embd)
     nb = n_embd / QK
     call q8_1_quant_k<<<nb, 32, 0, eng%stream>>>(eng%scratch%normed, eng%scratch%q8_embd, nb)
-    istat = cudaStreamSynchronize(eng%stream)
+    call cuda_check_last('engine_decode_attn lm_head prep launch')
+    call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_attn lm_head prep sync')
     call gpu_launch_gemv(eng%d_lm_head, eng%scratch%q8_embd, d_logits, nb, n_vocab)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'engine_decode_attn lm_head sync')
   end subroutine
 
   subroutine engine_lm_head(eng, d_hidden, d_logits)
@@ -328,17 +336,18 @@ contains
     type(engine_t), intent(inout) :: eng
     real(4), device, intent(in)  :: d_hidden(*)
     real(4), device, intent(out) :: d_logits(*)
-    integer :: nb, istat
+    integer :: nb
 
     nb = eng%n_embd / QK
     call rms_norm_k<<<1, 256, 0, eng%stream>>>(d_hidden, eng%d_output_norm, &
          eng%scratch%normed, eng%n_embd)
     call q8_1_quant_k<<<nb, 32, 0, eng%stream>>>(eng%scratch%normed, &
          eng%scratch%q8_embd, nb)
-    istat = cudaStreamSynchronize(eng%stream)
+    call cuda_check_last('engine_lm_head prep launch')
+    call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_lm_head prep sync')
     call gpu_launch_gemv(eng%d_lm_head, eng%scratch%q8_embd, d_logits, &
          nb, eng%n_vocab)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'engine_lm_head gemv sync')
   end subroutine
 
   ! Load MoE/FFN GPU state from /dev/shm engine cache + allocate KV caches
@@ -350,7 +359,7 @@ contains
     integer, intent(in) :: n_workers, max_ctx
     type(model_params_t), intent(in) :: params
 
-    integer :: il, istat, kv_dim, n_expert, n_used, n_moe_layers, n_ff, n_ff_dense
+    integer :: il, kv_dim, n_expert, n_used, n_moe_layers, n_ff, n_ff_dense
     real(4) :: scaling
     integer(int64) :: dense_gu_bytes, dense_d_bytes
     type(mmap_t) :: shm
@@ -433,7 +442,7 @@ contains
     allocate(eng%d_q8_inter(eng%nb_ff * Q8_0_BLOCK_BYTES))
     allocate(eng%d_shexp_g_out(n_ff), eng%d_shexp_u_out(n_ff))
     allocate(eng%d_shexp_inter(n_ff), eng%d_shexp_out(eng%n_embd))
-    istat = cudaStreamCreate(eng%shexp_stream)
+    call cuda_check(cudaStreamCreate(eng%shexp_stream), 'engine_load_moe shexp cudaStreamCreate')
 
     allocate(eng%d_dense_gate(dense_gu_bytes)); eng%d_dense_gate = ldg
     allocate(eng%d_dense_up(dense_gu_bytes)); eng%d_dense_up = ldu
@@ -473,7 +482,7 @@ contains
     integer, intent(in) :: token_id, pos
     type(moe_config_t), intent(in) :: moe_cfg
 
-    integer :: il, istat, blks
+    integer :: il, blks
 
     blks = (eng%n_embd + 255) / 256
 
@@ -501,6 +510,7 @@ contains
     call gpu_launch_gemv_s(eng%d_dense_down, eng%d_q8_dense_inter, eng%d_dense_out, &
          eng%nb_ff_dense, eng%n_embd, eng%stream)
     call vec_iadd_k<<<blks,256,0,eng%stream>>>(eng%d_ping, eng%d_dense_out, eng%n_embd)
+    call cuda_check_last('engine_decode_token dense ffn launch')
     if (pos <= 1) then
       call dump_d('ffn0', eng%d_ping, eng%n_embd, eng%stream)
     end if
@@ -534,7 +544,8 @@ contains
       call topk_select_k<<<1,32,0,eng%stream>>>( &
            eng%d_router_biased, eng%d_router_scores, eng%d_sel_ids, eng%d_sel_wts, &
            eng%n_expert, eng%n_used, eng%scaling)
-      istat = cudaStreamSynchronize(eng%stream)
+      call cuda_check_last('engine_decode_token router launch')
+      call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_token router sync')
 
       ! Shared expert (overlapped with dispatch + worker compute)
       call q8_1_quant_k<<<eng%nb_embd,32,0,eng%shexp_stream>>>( &
@@ -560,7 +571,7 @@ contains
       call dispatch_wait(disp)
 
       ! Merge
-      istat = cudaStreamSynchronize(eng%shexp_stream)
+      call cuda_check(cudaStreamSynchronize(eng%shexp_stream), 'engine_decode_token shared expert sync')
       eng%d_worker_buf(1:eng%n_workers*eng%n_embd) = &
            disp%resp_out(1:eng%n_workers*eng%n_embd)
       if (eng%cur_buf == 1) then
@@ -582,6 +593,7 @@ contains
           end block
         end if
       end if
+      call cuda_check_last('engine_decode_token merge launch')
     end do
   end subroutine
 

@@ -1,0 +1,28 @@
+module cuda_checks
+  use cudafor
+  use iso_fortran_env, only: error_unit
+  implicit none
+  private
+
+  public :: cuda_check, cuda_check_last
+
+contains
+
+  subroutine cuda_check(rc, where)
+    integer, intent(in) :: rc
+    character(len=*), intent(in) :: where
+
+    if (rc /= cudaSuccess) then
+      write(error_unit,'(a,": CUDA error ",i0,": ",a)') &
+           trim(where), rc, trim(cudaGetErrorString(rc))
+      error stop 1
+    end if
+  end subroutine cuda_check
+
+  subroutine cuda_check_last(where)
+    character(len=*), intent(in) :: where
+
+    call cuda_check(cudaGetLastError(), where)
+  end subroutine cuda_check_last
+
+end module cuda_checks

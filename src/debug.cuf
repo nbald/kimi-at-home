@@ -1,5 +1,6 @@
 module debug
   use cudafor
+  use cuda_checks, only: cuda_check
   implicit none
   private
   public :: dump_d
@@ -14,8 +15,8 @@ contains
     real(4) :: h(8)
     real(4), allocatable :: all(:)
     real(4) :: l2
-    integer :: i, istat, nn
-    istat = cudaStreamSynchronize(stream)
+    integer :: i, nn
+    call cuda_check(cudaStreamSynchronize(stream), 'dump_d stream sync')
     nn = min(n, 8)
     h = 0.0
     h(1:nn) = d_arr(1:nn)

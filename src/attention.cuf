@@ -1,5 +1,6 @@
 module attention
   use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
@@ -128,9 +129,9 @@ contains
     real(4), device, intent(in)  :: d_x(*), d_w(*)
     real(4), device, intent(out) :: d_y(*)
     integer, intent(in) :: n
-    integer :: istat
     call rms_norm_k<<<1, 256>>>(d_x, d_w, d_y, n)
-    istat = cudaDeviceSynchronize()
+    call cuda_check_last('rms_norm_gpu rms_norm_k launch')
+    call cuda_check(cudaDeviceSynchronize(), 'rms_norm_gpu sync')
   end subroutine
 
   ! --- RoPE kernel ---
@@ -629,6 +630,7 @@ contains
     ! --- 9. Residual ---
     call vec_add_k<<<(layer%n_embd + 255) / 256, 256, 0, stream>>>( &
          d_hidden, sc%wo_out, d_output, layer%n_embd)
+    call cuda_check_last('attn_forward kernel launch')
   end subroutine
 
   ! --- MLA attention with KV cache (CPU-based for correctness) ---
@@ -643,7 +645,7 @@ contains
     type(kv_cache_t), intent(inout) :: kv
     integer, intent(in) :: pos
 
-    integer :: istat, n_ctx, kv_dim, kv_lr, qk_r, n_head, head_k, nb_kv
+    integer :: n_ctx, kv_dim, kv_lr, qk_r, n_head, head_k, nb_kv
     real(4) :: scale
 
     kv_lr = layer%kv_lora_rank   ! 512
@@ -681,6 +683,7 @@ contains
          layer%v_head * nb_kv * BB0, &
          nb_kv * BB1, &
          layer%v_head, stream)
+    call cuda_check_last('attn_with_kv_cache kernel launch')
   end subroutine
 
   ! --- Private helpers ---

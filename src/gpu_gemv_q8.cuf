@@ -1,5 +1,6 @@
 module gpu_gemv_q8
   use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding, only: c_float, c_int
   implicit none
   private
@@ -204,14 +205,15 @@ contains
     real(4),    device, intent(in)    :: d_x(*)
     real(4),    device, intent(inout) :: d_y(*)
     integer, intent(in) :: n_cols, n_rows
-    integer :: nb, istat
+    integer :: nb
     integer(1), device, allocatable :: d_q(:)
 
     nb = n_cols / QK
     allocate(d_q(nb * BB1))
     call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
     call q8_0_q8_1_gemv_k<<<n_rows, dim3(WS, NWARPS, 1)>>>(d_w, d_q, d_y, nb, n_rows)
-    istat = cudaDeviceSynchronize()
+    call cuda_check_last('q8_gemv kernel launch')
+    call cuda_check(cudaDeviceSynchronize(), 'q8_gemv sync')
     deallocate(d_q)
   end subroutine
 
@@ -222,20 +224,20 @@ contains
     integer, intent(in) :: n_cols, n_rows, n_iters
     real(4), intent(out) :: elapsed_ms
     type(cudaEvent) :: ev_start, ev_stop
-    integer :: istat, it
+    integer :: it
 
-    istat = cudaEventCreate(ev_start)
-    istat = cudaEventCreate(ev_stop)
-    istat = cudaEventRecord(ev_start, 0)
+    call cuda_check(cudaEventCreate(ev_start), 'q8_gemv_bench create start event')
+    call cuda_check(cudaEventCreate(ev_stop), 'q8_gemv_bench create stop event')
+    call cuda_check(cudaEventRecord(ev_start, 0), 'q8_gemv_bench record start event')
     do it = 1, n_iters
       call q8_gemv(d_w, d_x, d_y, n_cols, n_rows)
     end do
-    istat = cudaEventRecord(ev_stop, 0)
-    istat = cudaEventSynchronize(ev_stop)
-    istat = cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop)
+    call cuda_check(cudaEventRecord(ev_stop, 0), 'q8_gemv_bench record stop event')
+    call cuda_check(cudaEventSynchronize(ev_stop), 'q8_gemv_bench sync stop event')
+    call cuda_check(cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop), 'q8_gemv_bench elapsed time')
     elapsed_ms = elapsed_ms / real(n_iters)
-    istat = cudaEventDestroy(ev_start)
-    istat = cudaEventDestroy(ev_stop)
+    call cuda_check(cudaEventDestroy(ev_start), 'q8_gemv_bench destroy start event')
+    call cuda_check(cudaEventDestroy(ev_stop), 'q8_gemv_bench destroy stop event')
   end subroutine
 
   subroutine q8_gemv_kernel_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
@@ -245,26 +247,28 @@ contains
     integer, intent(in) :: n_cols, n_rows, n_iters
     real(4), intent(out) :: elapsed_ms
     type(cudaEvent) :: ev_start, ev_stop
-    integer :: istat, it, nb
+    integer :: it, nb
     integer(1), device, allocatable :: d_q(:)
 
     nb = n_cols / QK
     allocate(d_q(nb * BB1))
     call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
-    istat = cudaDeviceSynchronize()
+    call cuda_check_last('q8_gemv_kernel_bench quant launch')
+    call cuda_check(cudaDeviceSynchronize(), 'q8_gemv_kernel_bench quant sync')
 
-    istat = cudaEventCreate(ev_start)
-    istat = cudaEventCreate(ev_stop)
-    istat = cudaEventRecord(ev_start, 0)
+    call cuda_check(cudaEventCreate(ev_start), 'q8_gemv_kernel_bench create start event')
+    call cuda_check(cudaEventCreate(ev_stop), 'q8_gemv_kernel_bench create stop event')
+    call cuda_check(cudaEventRecord(ev_start, 0), 'q8_gemv_kernel_bench record start event')
     do it = 1, n_iters
       call q8_0_q8_1_gemv_k<<<n_rows, dim3(WS, NWARPS, 1)>>>(d_w, d_q, d_y, nb, n_rows)
     end do
-    istat = cudaEventRecord(ev_stop, 0)
-    istat = cudaEventSynchronize(ev_stop)
-    istat = cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop)
+    call cuda_check_last('q8_gemv_kernel_bench gemv launch')
+    call cuda_check(cudaEventRecord(ev_stop, 0), 'q8_gemv_kernel_bench record stop event')
+    call cuda_check(cudaEventSynchronize(ev_stop), 'q8_gemv_kernel_bench sync stop event')
+    call cuda_check(cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop), 'q8_gemv_kernel_bench elapsed time')
     elapsed_ms = elapsed_ms / real(n_iters)
-    istat = cudaEventDestroy(ev_start)
-    istat = cudaEventDestroy(ev_stop)
+    call cuda_check(cudaEventDestroy(ev_start), 'q8_gemv_kernel_bench destroy start event')
+    call cuda_check(cudaEventDestroy(ev_stop), 'q8_gemv_kernel_bench destroy stop event')
     deallocate(d_q)
   end subroutine
 

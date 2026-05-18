@@ -1,5 +1,6 @@
 module gpu_launch
   use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
   implicit none
   private
@@ -182,26 +183,27 @@ contains
     integer, intent(in) :: n_cols, n_rows, n_iters
     real(4), intent(out) :: elapsed_ms
     type(cudaEvent) :: ev_start, ev_stop
-    integer :: istat, it, nb
+    integer :: it, nb
     integer(1), device, allocatable, target :: d_q(:)
 
     nb = n_cols / 32
     allocate(d_q(nb * 36))
     call q8_1_quant_k<<<nb, 32>>>(d_x, d_q, nb)
-    istat = cudaDeviceSynchronize()
+    call cuda_check_last('gpu_launch_gemv_bench quant launch')
+    call cuda_check(cudaDeviceSynchronize(), 'gpu_launch_gemv_bench quant sync')
 
-    istat = cudaEventCreate(ev_start)
-    istat = cudaEventCreate(ev_stop)
-    istat = cudaEventRecord(ev_start, 0)
+    call cuda_check(cudaEventCreate(ev_start), 'gpu_launch_gemv_bench create start event')
+    call cuda_check(cudaEventCreate(ev_stop), 'gpu_launch_gemv_bench create stop event')
+    call cuda_check(cudaEventRecord(ev_start, 0), 'gpu_launch_gemv_bench record start event')
     do it = 1, n_iters
       call gpu_launch_gemv(d_w, d_q, d_y, nb, n_rows)
     end do
-    istat = cudaEventRecord(ev_stop, 0)
-    istat = cudaEventSynchronize(ev_stop)
-    istat = cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop)
+    call cuda_check(cudaEventRecord(ev_stop, 0), 'gpu_launch_gemv_bench record stop event')
+    call cuda_check(cudaEventSynchronize(ev_stop), 'gpu_launch_gemv_bench sync stop event')
+    call cuda_check(cudaEventElapsedTime(elapsed_ms, ev_start, ev_stop), 'gpu_launch_gemv_bench elapsed time')
     elapsed_ms = elapsed_ms / real(n_iters)
-    istat = cudaEventDestroy(ev_start)
-    istat = cudaEventDestroy(ev_stop)
+    call cuda_check(cudaEventDestroy(ev_start), 'gpu_launch_gemv_bench destroy start event')
+    call cuda_check(cudaEventDestroy(ev_stop), 'gpu_launch_gemv_bench destroy stop event')
     deallocate(d_q)
   end subroutine
 

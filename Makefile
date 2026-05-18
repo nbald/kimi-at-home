@@ -145,10 +145,13 @@ $(BUILDDIR)/bench_moe_real: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 
 # === GPU targets (nvfortran only) ===
 
+$(BUILDDIR)/cuda_checks.o: $(SRCDIR)/cuda_checks.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
 $(BUILDDIR)/gpu_asm_sm70.o: $(SRCDIR)/gpu_asm_sm70.ptx | dirs
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILDDIR)/gpu_gemv_q8.o: $(SRCDIR)/gpu_gemv_q8.cuf $(BUILDDIR)/gpu_asm_sm70.o | dirs
+$(BUILDDIR)/gpu_gemv_q8.o: $(SRCDIR)/gpu_gemv_q8.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_asm_sm70.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
 $(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
@@ -160,21 +163,22 @@ $(BUILDDIR)/q8_gemv.cubin: $(SRCDIR)/gpu_gemv_sm70.ptx | dirs
 $(BUILDDIR)/mla_attn.cubin: $(SRCDIR)/gpu_attn_sm70.ptx | dirs
 	ptxas --gpu-name sm_70 -o $@ $<
 
-$(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
+$(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
-$(BUILDDIR)/debug.o: $(SRCDIR)/debug.cuf | dirs
+$(BUILDDIR)/debug.o: $(SRCDIR)/debug.cuf $(BUILDDIR)/cuda_checks.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
-$(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o | dirs
+$(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
-$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/debug.o | dirs
+$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/debug.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) -c $< -o $@
 
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
                            $(BUILDDIR)/quant_avx2.o \
+                           $(BUILDDIR)/cuda_checks.o \
                            $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                            $(BUILDDIR)/gpu_kernels.o $(BUILDDIR)/gpu_launch.o \
                            $(BUILDDIR)/q8_gemv.cubin \
@@ -183,6 +187,7 @@ $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 
 $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/model.o \
+                       $(BUILDDIR)/cuda_checks.o \
                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                        $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
                        $(BUILDDIR)/attention.o \
@@ -191,6 +196,7 @@ $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 $(BUILDDIR)/bench_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
+                        $(BUILDDIR)/cuda_checks.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
                         $(BUILDDIR)/infer.o \
@@ -200,6 +206,7 @@ $(BUILDDIR)/bench_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 
 $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
+                        $(BUILDDIR)/cuda_checks.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attention.o \
                         $(BUILDDIR)/infer.o \
@@ -211,6 +218,7 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
                          $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/cuda_checks.o \
                          $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
                          $(BUILDDIR)/infer.o \
@@ -282,6 +290,7 @@ $(BUILDDIR)/test_oracle_sanity: $(BUILDDIR)/ggml_oracle.o \
 	$(FC) $(FFLAGS) $^ -o $@ $(ORACLE_LINK)
 
 $(BUILDDIR)/test_rmsnorm: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                          $(BUILDDIR)/cuda_checks.o \
                           $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
                           $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o \
                           $(BUILDDIR)/attention.o $(BUILDDIR)/ggml_oracle.o \
@@ -290,6 +299,7 @@ $(BUILDDIR)/test_rmsnorm: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
 $(BUILDDIR)/test_rope: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/cuda_checks.o \
                        $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
                        $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o \
                        $(BUILDDIR)/attention.o $(BUILDDIR)/ggml_oracle.o \
@@ -301,11 +311,12 @@ test-oracle: $(BUILDDIR)/test_oracle_sanity
 	$(BUILDDIR)/test_oracle_sanity
 
 $(BUILDDIR)/test_q8_quant: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
-                           $(BUILDDIR)/ggml_oracle.o \
+                           $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/ggml_oracle.o \
                            $(TESTDIR)/test_q8_quant.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
 $(BUILDDIR)/test_gemv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/cuda_checks.o \
                        $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
                        $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                        $(BUILDDIR)/ggml_oracle.o \
@@ -314,6 +325,7 @@ $(BUILDDIR)/test_gemv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
 $(BUILDDIR)/test_layer_attn: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                             $(BUILDDIR)/cuda_checks.o \
                              $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
                              $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                              $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
@@ -326,6 +338,7 @@ test-unit-gpu: $(BUILDDIR)/test_rmsnorm $(BUILDDIR)/test_rope \
                $(BUILDDIR)/test_q8_quant $(BUILDDIR)/test_gemv
 
 $(BUILDDIR)/test_attn_kv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                          $(BUILDDIR)/cuda_checks.o \
                           $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
                           $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                           $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
@@ -338,6 +351,7 @@ $(BUILDDIR)/test_moe_layer: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/
                             $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                             $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                             $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                            $(BUILDDIR)/cuda_checks.o \
                             $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                             $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
                             $(BUILDDIR)/infer.o $(BUILDDIR)/ggml_oracle.o \
