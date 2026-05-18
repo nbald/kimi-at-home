@@ -1,0 +1,635 @@
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1458,6 +1458,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+     cb(selected_experts->src[0], "ffn_moe_argsort", il);
+     cb(selected_experts, "ffn_moe_topk", il);
++    ggml_set_output(selected_experts);
+
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+         // TODO: Use scalar div instead when/if implemented
+@@ -1499,6 +1500,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(weights, "ffn_moe_weights_scaled", il);
+     }
+
++    ggml_set_output(weights);
++
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -39,4 +39,5 @@ else()
+     endif()
+     add_subdirectory(fit-params)
+     add_subdirectory(results)
++    add_subdirectory(dump-hidden)
+ endif()
+diff --git a/tools/dump-hidden/CMakeLists.txt b/tools/dump-hidden/CMakeLists.txt
+new file mode 100644
+index 000000000..1852d4b5a
+--- /dev/null
++++ b/tools/dump-hidden/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(TARGET llama-dump-hidden)
++add_executable(${TARGET} dump-hidden.cpp)
++target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/tools/dump-hidden/dump-hidden.cpp b/tools/dump-hidden/dump-hidden.cpp
+new file mode 100644
+index 000000000..878be8a11
+--- /dev/null
++++ b/tools/dump-hidden/dump-hidden.cpp
+@@ -0,0 +1,590 @@
++// dump-hidden: Load K2.6, run 1 token, dump intermediate hidden states.
++//
++// Usage:
++//   llama-dump-hidden -m model.gguf [-t 48] [--token 11470]
++//
++// Tensor naming from deepseek2 graph builder:
++//   inp_embd       — after token embedding (no layer suffix)
++//   ffn_inp-IL     — after attn + residual for layer IL
++//   ffn_out-IL     — after FFN (MoE+shared) for layer IL
++//   l_out-IL       — after FFN + residual for layer IL
++//   result_norm    — after final RMSNorm
++//   result_output  — logits
++
++#include "common.h"
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cmath>
++#include <string>
++#include <vector>
++#include <algorithm>
++#include <unordered_map>
++#include <mutex>
++#include <sstream>
++#include <fstream>
++#include <cctype>
++
++// ── capture state ──────────────────────────────────────────────────
++
++struct tensor_snap {
++    std::string name;
++    std::vector<float> head;   // first N values
++    std::vector<int> top_ids;
++    std::vector<float> top_vals;
++    int64_t  ne[GGML_MAX_DIMS];
++    size_t   nb[GGML_MAX_DIMS];
++    int64_t  numel;            // total elements
++    double   l2;
++    bool     is_i32;
++    bool     is_contiguous;
++};
++
++struct capture_ctx {
++    std::mutex                                   mu;
++    std::unordered_map<std::string, tensor_snap> snaps;
++    int max_head = 16;        // how many leading values to grab
++    int target_pos = 0;       // token column to grab from batched hidden tensors
++    int n_tokens = 1;
++
++    // which tensors to capture (exact match)
++    std::vector<std::string> targets = {
++        "embd",
++        "attn_norm-0",
++        "ffn_inp-0",
++        "ffn_norm-0",
++        "ffn_out-0",
++        "l_out-0",
++        "ffn_inp-1",
++        "ffn_out-1",
++        "l_out-1",
++        "result_norm",
++        "result_output",
++    };
++
++    bool want(const char * name) const {
++        if (getenv("LLAMA_EARLY_ONLY")) {
++            static const std::vector<std::string> early = {
++                "embd",
++                "attn_norm-0",
++                "q-0",
++                "q_nope-0",
++                "q_pe-0",
++                "kv_cmpr_pe-0",
++                "kv_cmpr-0",
++                "k_pe-0",
++                "q_nope_perm-0",
++                "q_nope_absorbed-0",
++                "q_nope_absorbed_perm-0",
++                "Qcur-0",
++                "kv_cmpr_reshape-0",
++                "Kcur-0",
++                "Vcur-0",
++                "ffn_inp-0",
++                "ffn_norm-0",
++                "ffn_out-0",
++                "l_out-0",
++            };
++            for (auto & t : early) {
++                if (t == name) return true;
++            }
++            return false;
++        }
++        if (strncmp(name, "ffn_inp-", 8) == 0) return true;
++        if (strncmp(name, "ffn_norm-", 9) == 0) return true;
++        if (strncmp(name, "l_out-", 6) == 0) return true;
++        if (strncmp(name, "ffn_moe_logits-", 15) == 0) return true;
++        if (strncmp(name, "ffn_moe_probs-", 14) == 0) return true;
++        if (strncmp(name, "ffn_moe_probs_biased-", 21) == 0) return true;
++        if (strncmp(name, "ffn_moe_weights-", 16) == 0) return true;
++        if (strncmp(name, "ffn_moe_topk-", 13) == 0) return true;
++        if (strncmp(name, "ffn_moe_out-", 12) == 0) return true;
++        if (strncmp(name, "ffn_shexp-", 10) == 0) return true;
++        if (strncmp(name, "ffn_out-", 8) == 0) return true;
++        for (auto & t : targets) {
++            if (t == name) return true;
++        }
++        return false;
++    }
++};
++
++static capture_ctx g_cap;
++
++static bool dump_supported_type(const ggml_tensor * t) {
++    return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32;
++}
++
++static size_t dump_element_size(const ggml_tensor * t) {
++    if (t->type == GGML_TYPE_F32) return sizeof(float);
++    if (t->type == GGML_TYPE_I32) return sizeof(int32_t);
++    return 0;
++}
++
++static size_t dump_logical_byte_offset(const ggml_tensor * t, int64_t logical_index) {
++    int64_t rem = logical_index;
++    size_t off = 0;
++    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
++        const int64_t coord = rem % t->ne[dim];
++        rem /= t->ne[dim];
++        off += (size_t)coord * t->nb[dim];
++    }
++    return off;
++}
++
++static void dump_read_slice(const ggml_tensor * t, int64_t logical_start, int64_t n, void * dst) {
++    const size_t elem_size = dump_element_size(t);
++    if (n <= 0 || elem_size == 0) {
++        return;
++    }
++
++    if (ggml_is_contiguous(t)) {
++        ggml_backend_tensor_get(t, dst, (size_t)logical_start * elem_size, (size_t)n * elem_size);
++        return;
++    }
++
++    char * out = (char *)dst;
++    for (int64_t i = 0; i < n; ++i) {
++        const size_t off = dump_logical_byte_offset(t, logical_start + i);
++        ggml_backend_tensor_get(t, out + (size_t)i * elem_size, off, elem_size);
++    }
++}
++
++static bool dump_stride_self_test() {
++    ggml_tensor t = {};
++    t.type = GGML_TYPE_F32;
++    t.ne[0] = 3; t.ne[1] = 2; t.ne[2] = 1; t.ne[3] = 1;
++    t.nb[0] = 4; t.nb[1] = 16; t.nb[2] = 32; t.nb[3] = 32;
++
++    const size_t expected[] = {0, 4, 8, 16, 20, 24};
++    for (int64_t i = 0; i < 6; ++i) {
++        if (dump_logical_byte_offset(&t, i) != expected[i]) {
++            fprintf(stderr, "stride self-test failed at %ld: got %zu expected %zu\n",
++                    (long)i, dump_logical_byte_offset(&t, i), expected[i]);
++            return false;
++        }
++    }
++
++    t.ne[0] = 2; t.ne[1] = 2; t.ne[2] = 2; t.ne[3] = 1;
++    t.nb[0] = 4; t.nb[1] = 32; t.nb[2] = 8; t.nb[3] = 64;
++    const size_t expected_3d[] = {0, 4, 32, 36, 8, 12, 40, 44};
++    for (int64_t i = 0; i < 8; ++i) {
++        if (dump_logical_byte_offset(&t, i) != expected_3d[i]) {
++            fprintf(stderr, "stride self-test failed at 3d %ld: got %zu expected %zu\n",
++                    (long)i, dump_logical_byte_offset(&t, i), expected_3d[i]);
++            return false;
++        }
++    }
++
++    printf("PASS dump-hidden stride helpers\n");
++    return true;
++}
++
++// cb_eval callback — called by ggml backend scheduler for every tensor.
++// When ask==true: return true to request the tensor data be made available.
++// When ask==false: the data is available, read it now.
++static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
++    (void)user_data;
++    const char * name = ggml_get_name(t);
++    if (!name || !name[0]) return false;
++    if (!g_cap.want(name)) return false;
++
++    if (ask) {
++        return true;  // yes, we want this tensor's data
++    }
++
++    if (!dump_supported_type(t)) {
++        fprintf(stderr, "WARN: skip unsupported dump tensor %s type=%s\n",
++                name, ggml_type_name(t->type));
++        return true;
++    }
++
++    // Data is ready — grab the requested token column for batched tensors.
++    int64_t numel = ggml_nelements(t);
++    int64_t logical_start = 0;
++    int64_t slice_numel = numel;
++    if (g_cap.n_tokens > 1 && numel % g_cap.n_tokens == 0 && g_cap.target_pos < g_cap.n_tokens) {
++        slice_numel = numel / g_cap.n_tokens;
++        logical_start = (int64_t)g_cap.target_pos * slice_numel;
++    }
++    int n = (int)std::min((int64_t)g_cap.max_head, slice_numel);
++
++    std::vector<float> head(n);
++    bool is_i32 = t->type == GGML_TYPE_I32;
++    if (is_i32) {
++        std::vector<int32_t> tmp(n);
++        dump_read_slice(t, logical_start, n, tmp.data());
++        for (int i = 0; i < n; i++) head[i] = (float)tmp[i];
++    } else {
++        dump_read_slice(t, logical_start, n, head.data());
++    }
++
++    // Compute L2 norm over all elements (read in chunks to avoid huge alloc)
++    double l2sum = 0.0;
++    const int64_t chunk = 4096;
++    std::vector<float> buf(chunk);
++    if (!is_i32) {
++        for (int64_t off = 0; off < slice_numel; off += chunk) {
++            int64_t cnt = std::min(chunk, slice_numel - off);
++            dump_read_slice(t, logical_start + off, cnt, buf.data());
++            for (int64_t i = 0; i < cnt; i++) {
++                l2sum += (double)buf[i] * (double)buf[i];
++            }
++        }
++    }
++
++    if (!is_i32 && getenv("LLAMA_DUMP_FULL")) {
++        std::vector<float> all_dump(slice_numel);
++        dump_read_slice(t, logical_start, slice_numel, all_dump.data());
++        std::string clean;
++        for (const char * p = name; *p; ++p) {
++            unsigned char c = (unsigned char)*p;
++            clean.push_back(std::isalnum(c) || c == '-' || c == '_' ? (char)c : '_');
++        }
++        std::ofstream out("/tmp/llama_" + clean + ".f32", std::ios::binary);
++        out.write(reinterpret_cast<const char *>(all_dump.data()), all_dump.size() * sizeof(float));
++    }
++
++    tensor_snap snap;
++    snap.name  = name;
++    snap.head  = std::move(head);
++    snap.numel = slice_numel;
++    snap.l2    = std::sqrt(l2sum);
++    snap.is_i32 = is_i32;
++    snap.is_contiguous = ggml_is_contiguous(t);
++    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
++        snap.ne[dim] = t->ne[dim];
++        snap.nb[dim] = t->nb[dim];
++    }
++    if (!is_i32 && slice_numel <= 4096 && strstr(name, "ffn_moe_") == name) {
++        std::vector<float> all(slice_numel);
++        dump_read_slice(t, logical_start, slice_numel, all.data());
++        std::vector<int> ids(slice_numel);
++        for (int64_t i = 0; i < slice_numel; i++) ids[i] = (int)i;
++        int ntop = (int)std::min<int64_t>(16, slice_numel);
++        std::partial_sort(ids.begin(), ids.begin() + ntop, ids.end(),
++            [&](int a, int b){ return all[a] > all[b]; });
++        for (int i = 0; i < ntop; i++) {
++            snap.top_ids.push_back(ids[i]);
++            snap.top_vals.push_back(all[ids[i]]);
++        }
++    }
++
++    std::lock_guard<std::mutex> lock(g_cap.mu);
++    g_cap.snaps[name] = std::move(snap);
++
++    // MUST return true to continue computation (false = abort graph)
++    return true;
++}
++
++static void print_snap(const char * label, const char * key) {
++    auto it = g_cap.snaps.find(key);
++    if (it == g_cap.snaps.end()) {
++        printf("%-20s  ** NOT CAPTURED **\n", label);
++        return;
++    }
++    auto & s = it->second;
++    printf("%-20s  numel=%-8ld L2=%.6f\n  [", label, (long)s.numel, s.l2);
++    for (int i = 0; i < (int)s.head.size(); i++) {
++        if (s.is_i32) {
++            printf("%d%s", (int)s.head[i], (i + 1 < (int)s.head.size()) ? ", " : "");
++        } else {
++            printf("%.6f%s", s.head[i], (i + 1 < (int)s.head.size()) ? ", " : "");
++        }
++    }
++    printf("]\n");
++    if (!s.is_contiguous) {
++        printf("  strided ne=[%ld,%ld,%ld,%ld] nb=[%zu,%zu,%zu,%zu]\n",
++               (long)s.ne[0], (long)s.ne[1], (long)s.ne[2], (long)s.ne[3],
++               s.nb[0], s.nb[1], s.nb[2], s.nb[3]);
++    }
++    if (!s.top_ids.empty()) {
++        printf("  top: ");
++        for (int i = 0; i < (int)s.top_ids.size(); i++) {
++            printf("%d:%.6f%s", s.top_ids[i], s.top_vals[i],
++                   (i + 1 < (int)s.top_ids.size()) ? ", " : "");
++        }
++        printf("\n");
++    }
++}
++
++int main(int argc, char ** argv) {
++    std::string model_path;
++    int n_threads   = 48;
++    int token_id    = 11470;
++    int token_id2   = -1;
++    int n_head_vals = 16;
++    int target_pos = 0;
++    bool sequential = false;
++    bool cache_k_f32 = false;
++    bool cache_v_f32 = false;
++    std::vector<int> tokens;
++
++    auto parse_tokens = [](const std::string & csv) {
++        std::vector<int> out;
++        std::stringstream ss(csv);
++        std::string item;
++        while (std::getline(ss, item, ',')) {
++            if (!item.empty()) {
++                out.push_back(atoi(item.c_str()));
++            }
++        }
++        return out;
++    };
++
++    for (int i = 1; i < argc; i++) {
++        std::string a = argv[i];
++        if (a == "--self-test-strides") return dump_stride_self_test() ? 0 : 1;
++        if ((a == "-m" || a == "--model") && i+1 < argc) model_path = argv[++i];
++        else if ((a == "-t" || a == "--threads") && i+1 < argc) n_threads = atoi(argv[++i]);
++        else if (a == "--token" && i+1 < argc) token_id = atoi(argv[++i]);
++        else if (a == "--token2" && i+1 < argc) token_id2 = atoi(argv[++i]);
++        else if (a == "--tokens" && i+1 < argc) tokens = parse_tokens(argv[++i]);
++        else if (a == "--sequential") sequential = true;
++        else if (a == "--cache-k-f32") cache_k_f32 = true;
++        else if (a == "--cache-v-f32") cache_v_f32 = true;
++        else if (a == "--target-pos" && i+1 < argc) target_pos = atoi(argv[++i]);
++        else if (a == "--head" && i+1 < argc) n_head_vals = atoi(argv[++i]);
++        else if (a == "-h" || a == "--help") {
++            printf("Usage: llama-dump-hidden -m model.gguf [-t 48] [--token 11470] [--token2 1858] [--tokens 11470,1858,...] [--sequential] [--cache-k-f32] [--cache-v-f32] [--target-pos N] [--head 16] [--self-test-strides]\n");
++            return 0;
++        }
++    }
++    if (tokens.empty()) {
++        tokens.push_back(token_id);
++        if (token_id2 >= 0) tokens.push_back(token_id2);
++    }
++    if (model_path.empty()) {
++        fprintf(stderr, "ERROR: -m model.gguf required\n");
++        return 1;
++    }
++    if (tokens.empty()) {
++        fprintf(stderr, "ERROR: no tokens provided\n");
++        return 1;
++    }
++    g_cap.max_head = n_head_vals;
++    g_cap.n_tokens = (int)tokens.size();
++    g_cap.target_pos = std::max(0, std::min(target_pos, (int)tokens.size() - 1));
++    if (sequential && getenv("LLAMA_SEQ_CAPTURE")) {
++        g_cap.n_tokens = 1;
++        g_cap.target_pos = 0;
++    }
++
++    // ── Load model ─────────────────────────────────────────────
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers     = 0;           // CPU only
++    mparams.use_mmap         = true;
++    mparams.use_extra_bufts  = false;       // --no-repack, avoid OOM
++
++    printf("Loading model: %s\n", model_path.c_str());
++    printf("  ngl=0, use_mmap=true, use_extra_bufts=false\n");
++    printf("  threads=%d, n_tokens=%zu\n", n_threads, tokens.size());
++    fflush(stdout);
++
++    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
++    if (!model) { fprintf(stderr, "ERROR: model load failed\n"); return 1; }
++
++    printf("Model loaded.\n");
++    fflush(stdout);
++
++    // ── Print model info ───────────────────────────────────────
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    int n_vocab = llama_vocab_n_tokens(vocab);
++    printf("n_vocab = %d\n", n_vocab);
++
++    // Print the token strings for our token ids.
++    for (int tok : tokens) {
++        char buf[256] = {};
++        llama_token_to_piece(vocab, tok, buf, sizeof(buf)-1, 0, true);
++        printf("token %d = \"%s\"\n", tok, buf);
++    }
++
++    // ── Create context with cb_eval ────────────────────────────
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx           = 512;
++    cparams.n_batch         = 512;
++    cparams.n_threads       = n_threads;
++    cparams.n_threads_batch = n_threads;
++    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    if (cache_k_f32) {
++        cparams.type_k = GGML_TYPE_F32;
++    }
++    if (cache_v_f32) {
++        cparams.type_v = GGML_TYPE_F32;
++    }
++    if (!sequential || getenv("LLAMA_SEQ_CAPTURE")) {
++        cparams.cb_eval           = cb_eval;
++        cparams.cb_eval_user_data = nullptr;
++    }
++
++    printf("Creating context...\n");
++    fflush(stdout);
++
++    llama_context * ctx = llama_init_from_model(model, cparams);
++    if (!ctx) { fprintf(stderr, "ERROR: context creation failed\n"); return 1; }
++
++    printf("Context ready.\n");
++    fflush(stdout);
++
++    // ── Compute kq_scale (matching deepseek2.cpp graph builder) ──
++    // from deepseek2.cpp build_arch_graph:
++    //   const float attn_factor_org = attn_factor * (1.0f + 0.1f * logf(1.0f / freq_scale));
++    //   const float mscale = attn_factor_org * (1.0f + 0.1f * rope_yarn_log_mul * logf(1.0f / freq_scale));
++    //   const float kq_scale = 1.0f * mscale * mscale / sqrtf(float(n_embd_head_k));
++    // We read these from the model hparams via the API where available.
++    // For now, just note it — the exact values show up in the graph.
++    printf("(kq_scale is computed inside the graph builder, see deepseek2.cpp)\n");
++
++    auto print_top_logits = [&](const char * title, int pos, float * logits) {
++        printf("\n=== %s position %d (prefix_len=%d, token=%d) ===\n", title, pos, pos + 1, tokens[pos]);
++        if (logits) {
++            struct tl { int id; float v; };
++            std::vector<tl> all(n_vocab);
++            for (int i = 0; i < n_vocab; i++) all[i] = {i, logits[i]};
++            std::partial_sort(all.begin(), all.begin() + 10, all.end(),
++                [](const tl & a, const tl & b){ return a.v > b.v; });
++
++            float mx = all[0].v;
++            double sum_exp = 0.0;
++            for (int i = 0; i < n_vocab; i++) sum_exp += exp((double)(logits[i] - mx));
++            float log_sum = (float)(log(sum_exp) + mx);
++
++            for (int k = 0; k < 10; k++) {
++                char buf[256] = {};
++                llama_token_to_piece(vocab, all[k].id, buf, sizeof(buf)-1, 0, true);
++                printf("  #%d  id=%-8d  logit=%10.4f  logprob=%8.4f  \"%s\"\n",
++                    k, all[k].id, all[k].v, all[k].v - log_sum, buf);
++            }
++
++            printf("\nRaw logits[0..7]: [");
++            for (int i = 0; i < 8 && i < n_vocab; i++) {
++                printf("%.4f%s", logits[i], (i < 7) ? ", " : "");
++            }
++            printf("]\n");
++        } else {
++            printf("  (no logits available)\n");
++        }
++    };
++
++    if (sequential) {
++        printf("\n=== Sequential decoding %zu token(s) ===\n", tokens.size());
++        for (int pos = 0; pos < (int)tokens.size(); pos++) {
++            llama_batch batch = llama_batch_init(1, 0, 1);
++            common_batch_add(batch, tokens[pos], pos, {0}, true);
++            int rc = llama_decode(ctx, batch);
++            if (rc != 0) {
++                fprintf(stderr, "ERROR: llama_decode returned %d at pos %d\n", rc, pos);
++                llama_batch_free(batch);
++                llama_free(ctx);
++                llama_model_free(model);
++                return 1;
++            }
++            print_top_logits("Sequential logits for", pos, llama_get_logits_ith(ctx, 0));
++            llama_batch_free(batch);
++        }
++
++        llama_free(ctx);
++        llama_model_free(model);
++        printf("\nDone.\n");
++        return 0;
++    }
++
++    // ── Build batch ────────────────
++    int n_tokens = (int)tokens.size();
++    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
++    for (int i = 0; i < n_tokens; i++) {
++        common_batch_add(batch, tokens[i], i, {0}, true);
++    }
++
++    printf("\n=== Decoding %d token(s): [%d", n_tokens, tokens[0]);
++    for (int i = 1; i < n_tokens; i++) printf(", %d", tokens[i]);
++    printf("] ===\n");
++    fflush(stdout);
++
++    int rc = llama_decode(ctx, batch);
++    if (rc != 0) {
++        fprintf(stderr, "ERROR: llama_decode returned %d\n", rc);
++        llama_batch_free(batch);
++        llama_free(ctx);
++        llama_model_free(model);
++        return 1;
++    }
++    printf("Decode complete.\n\n");
++    fflush(stdout);
++
++    // ── Print captured tensors ─────────────────────────────────
++    printf("=== Hidden states capture ===\n\n");
++
++    print_snap("embd",           "embd");
++    print_snap("attn_norm-0",   "attn_norm-0");
++    print_snap("ffn_inp-0",     "ffn_inp-0");
++    print_snap("ffn_norm-0",    "ffn_norm-0");
++    print_snap("ffn_out-0",     "ffn_out-0");
++    print_snap("l_out-0",       "l_out-0");
++    print_snap("ffn_inp-1",     "ffn_inp-1");
++    print_snap("ffn_out-1",     "ffn_out-1");
++    print_snap("l_out-1",       "l_out-1");
++    print_snap("ffn_norm-3",     "ffn_norm-3");
++    print_snap("ffn_moe_logits-3", "ffn_moe_logits-3");
++    print_snap("ffn_moe_probs-3",  "ffn_moe_probs-3");
++    print_snap("ffn_moe_probs_biased-3", "ffn_moe_probs_biased-3");
++    print_snap("ffn_moe_weights-3", "ffn_moe_weights-3");
++    print_snap("ffn_moe_topk-3", "ffn_moe_topk-3");
++    print_snap("ffn_moe_out-3",  "ffn_moe_out-3");
++    print_snap("ffn_shexp-3",    "ffn_shexp-3");
++    print_snap("ffn_out-3",      "ffn_out-3");
++    print_snap("l_out-3",        "l_out-3");
++    print_snap("result_norm",   "result_norm");
++
++    // ── Logits: top 10 for each requested output token ─────────
++    for (int pos = 0; pos < n_tokens; pos++) {
++        printf("\n=== Logits for position %d (prefix_len=%d, token=%d) ===\n", pos, pos + 1, tokens[pos]);
++        float * logits = llama_get_logits_ith(ctx, pos);
++        if (logits) {
++            struct tl { int id; float v; };
++            std::vector<tl> all(n_vocab);
++            for (int i = 0; i < n_vocab; i++) all[i] = {i, logits[i]};
++            std::partial_sort(all.begin(), all.begin() + 10, all.end(),
++                [](const tl & a, const tl & b){ return a.v > b.v; });
++
++            // log-softmax
++            float mx = all[0].v;
++            double sum_exp = 0.0;
++            for (int i = 0; i < n_vocab; i++) sum_exp += exp((double)(logits[i] - mx));
++            float log_sum = (float)(log(sum_exp) + mx);
++
++            for (int k = 0; k < 10; k++) {
++                char buf[256] = {};
++                llama_token_to_piece(vocab, all[k].id, buf, sizeof(buf)-1, 0, true);
++                printf("  #%d  id=%-8d  logit=%10.4f  logprob=%8.4f  \"%s\"\n",
++                    k, all[k].id, all[k].v, all[k].v - log_sum, buf);
++            }
++
++            // Also print raw logits head
++            printf("\nRaw logits[0..7]: [");
++            for (int i = 0; i < 8 && i < n_vocab; i++) {
++                printf("%.4f%s", logits[i], (i < 7) ? ", " : "");
++            }
++            printf("]\n");
++        } else {
++            printf("  (no logits available)\n");
++        }
++    }
++
++    // ── Dump all captured tensor names for debugging ─────────
++    printf("\n=== All captured tensors ===\n");
++    for (auto & [k, s] : g_cap.snaps) {
++        printf("  %-30s  numel=%-8ld L2=%.6f%s\n",
++               k.c_str(), (long)s.numel, s.l2, s.is_contiguous ? "" : " strided");
++    }
++
++    llama_batch_free(batch);
++    llama_free(ctx);
++    llama_model_free(model);
++
++    printf("\nDone.\n");
++    return 0;
++}
