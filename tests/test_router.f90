@@ -11,6 +11,7 @@ program test_router
   call test_rmsnorm()
   call test_synthetic_router()
   call test_moe_config_init()
+  call test_placement_topology_matrix()
   call test_partition_routes()
   call test_partition_cache_coherence()
 
@@ -180,6 +181,160 @@ contains
     end if
 
     write(*, '(a)') '  moe config init OK'
+  end subroutine
+
+  subroutine test_placement_topology_matrix()
+    integer, parameter :: N_TOPO = 5
+    integer, parameter :: topologies(N_TOPO) = [1, 2, 4, 8, 16]
+    integer, parameter :: exp_primary(N_TOPO) = [384, 192, 96, 48, 24]
+    integer, parameter :: exp_replicas(N_TOPO) = [0, 0, 0, 38, 0]
+    integer, parameter :: exp_total(N_TOPO) = [384, 192, 96, 86, 24]
+    type(moe_config_t) :: cfg
+    logical :: ok
+    character(len=160) :: reason
+    integer :: i, n_workers
+
+    do i = 1, N_TOPO
+      n_workers = topologies(i)
+      call moe_config_init(cfg, 384, n_workers, -1, ok, reason)
+      if (.not. ok) then
+        write(*, '(a,i0,a,a)') 'FAIL: default placement rejected for n_workers=', &
+             n_workers, ': ', trim(reason)
+        error stop
+      end if
+
+      if (moe_default_n_total(384, n_workers) /= exp_total(i)) then
+        write(*, '(a,i0,a,i0,a,i0)') 'FAIL: default n_total for n_workers=', &
+             n_workers, ' got=', moe_default_n_total(384, n_workers), &
+             ' expected=', exp_total(i)
+        error stop
+      end if
+
+      if (cfg%n_primary /= exp_primary(i) .or. &
+          cfg%n_replicas /= exp_replicas(i) .or. &
+          cfg%n_total /= exp_total(i)) then
+        write(*, '(a,i0,a,3i0,a,3i0)') 'FAIL: placement matrix n_workers=', &
+             n_workers, ' got=', cfg%n_primary, cfg%n_replicas, cfg%n_total, &
+             ' expected=', exp_primary(i), exp_replicas(i), exp_total(i)
+        error stop
+      end if
+
+      call assert_topology_roundtrip(cfg, n_workers)
+      call assert_partition_topology(cfg, n_workers)
+
+      if (n_workers /= 8) then
+        call assert_replicated_override_rejected(n_workers, exp_primary(i) + 1)
+      end if
+    end do
+
+    write(*, '(a)') '  placement topology matrix OK'
+  end subroutine
+
+  subroutine assert_topology_roundtrip(cfg, n_workers)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers
+    integer, allocatable :: coverage(:)
+    integer :: n_expert, w, local_id, eid, back_lid, idx, expected
+
+    n_expert = cfg%n_primary * n_workers
+    allocate(coverage(n_expert))
+    coverage = 0
+
+    do w = 0, n_workers - 1
+      do local_id = 0, cfg%n_total - 1
+        eid = moe_local_global_expert_id(cfg, n_workers, w, local_id)
+        if (eid < 0 .or. eid >= n_expert) then
+          write(*, '(a,i0,a,i0,a,i0,a,i0)') 'FAIL: topology roundtrip invalid n_workers=', &
+               n_workers, ' worker=', w, ' local_id=', local_id, ' eid=', eid
+          error stop
+        end if
+
+        back_lid = moe_expert_local_id(cfg, n_workers, eid, w)
+        if (back_lid /= local_id) then
+          write(*, '(a,i0,a,i0,a,i0,a,i0,a,i0)') 'FAIL: topology roundtrip n_workers=', &
+               n_workers, ' worker=', w, ' local_id=', local_id, &
+               ' eid=', eid, ' back_lid=', back_lid
+          error stop
+        end if
+
+        coverage(eid + 1) = coverage(eid + 1) + 1
+      end do
+    end do
+
+    do eid = 0, n_expert - 1
+      expected = 1
+      if (cfg%n_replicas > 0) then
+        idx = mod(eid, cfg%n_primary)
+        if (idx < cfg%n_replicas) expected = 2
+      end if
+      if (coverage(eid + 1) /= expected) then
+        write(*, '(a,i0,a,i0,a,i0,a,i0)') 'FAIL: topology coverage n_workers=', &
+             n_workers, ' eid=', eid, ' got=', coverage(eid + 1), &
+             ' expected=', expected
+        error stop
+      end if
+    end do
+  end subroutine
+
+  subroutine assert_partition_topology(cfg, n_workers)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers
+    integer, allocatable :: nsel(:), lids(:,:)
+    real(real32), allocatable :: wts(:,:)
+    integer :: ids(2), n_expert
+    real(real32) :: weights(2)
+    logical :: ok
+
+    n_expert = cfg%n_primary * n_workers
+    allocate(nsel(n_workers), lids(2, n_workers), wts(2, n_workers))
+
+    ids(1) = 1
+    if (n_workers == 1) then
+      ids(2) = n_expert
+    else
+      ids(2) = cfg%n_primary + 1
+    end if
+    weights = [0.25_real32, 0.75_real32]
+
+    call moe_partition_routes(cfg, ids, weights, 2, n_expert, n_workers, &
+         nsel, lids, wts, ok)
+    if (.not. ok) then
+      write(*, '(a,i0)') 'FAIL: topology partition rejected n_workers=', n_workers
+      error stop
+    end if
+    if (sum(nsel) /= 2) then
+      write(*, '(a,i0,a,i0)') 'FAIL: topology partition route count n_workers=', &
+           n_workers, ' sum=', sum(nsel)
+      error stop
+    end if
+    if (n_workers == 1) then
+      if (nsel(1) /= 2) then
+        write(*, '(a,i0)') 'FAIL: single-worker topology route count=', nsel(1)
+        error stop
+      end if
+    else if (cfg%n_replicas == 0) then
+      if (nsel(1) /= 1 .or. nsel(2) /= 1) then
+        write(*, '(a,i0,a,2i0)') 'FAIL: non-replicated topology partition n_workers=', &
+             n_workers, ' first_counts=', nsel(1), nsel(2)
+        error stop
+      end if
+    end if
+
+    call assert_partition_maps_to_cache(cfg, n_workers, ids, 2, nsel, lids)
+  end subroutine
+
+  subroutine assert_replicated_override_rejected(n_workers, n_total_override)
+    integer, intent(in) :: n_workers, n_total_override
+    type(moe_config_t) :: cfg
+    logical :: ok
+    character(len=160) :: reason
+
+    call moe_config_init(cfg, 384, n_workers, n_total_override, ok, reason)
+    if (ok) then
+      write(*, '(a,i0,a,i0)') 'FAIL: replicated override accepted for n_workers=', &
+           n_workers, ' n_total=', n_total_override
+      error stop
+    end if
   end subroutine
 
   subroutine test_partition_routes()
