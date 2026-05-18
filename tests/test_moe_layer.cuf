@@ -12,16 +12,15 @@ program test_moe_layer
   use model, only: model_t, model_load, model_unload, model_tensor_ptr, &
                    model_params_t
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, &
-                   engine_decode_token
+                   engine_decode_token, engine_route_moe_layer, &
+                   engine_launch_shared_expert
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free, &
                       dispatch_send, dispatch_wait, dispatch_shutdown
   use moe, only: moe_config_t, moe_config_init, moe_partition_routes
   use worker, only: worker_state_t, worker_init, worker_loop, &
                     worker_swiglu_expert
-  use attention, only: rms_norm_k, f32_gemv_k, sigmoid_bias_k, &
-                       topk_select_k, silu_mul_k, merge_workers_k
-  use gpu_gemv_q8, only: q8_1_quant_k
-  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init, gpu_launch_gemv_s
+  use attention, only: merge_workers_k
+  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
   use ggml_oracle
   use utils, only: stdout_line_buffered, get_bindir
   !$ use omp_lib
@@ -141,42 +140,17 @@ contains
     stream0 = eng%stream
     block
       real(4), device, allocatable :: d_in(:), d_out(:)
-      integer :: nb_embd, blks
+      integer :: blks
 
-      nb_embd = n_embd / 32
       blks = (n_embd + 255) / 256
       allocate(d_in(n_embd), d_out(n_embd))
       d_in = h_input
 
-      call rms_norm_k<<<1,256,0,stream0>>>(d_in, &
-           eng%d_ffn_norm(il*n_embd+1), eng%d_norm_buf, n_embd)
-      call f32_gemv_k<<<n_expert,256,0,stream0>>>( &
-           eng%d_gate_inp((il-1)*n_embd*n_expert+1), eng%d_norm_buf, &
-           eng%d_router_logits, n_embd)
-      call sigmoid_bias_k<<<(n_expert+255)/256,256,0,stream0>>>( &
-           eng%d_router_logits, eng%d_exp_probs((il-1)*n_expert+1), &
-           eng%d_router_scores, eng%d_router_biased, n_expert)
-      call topk_select_k<<<1,32,0,stream0>>>( &
-           eng%d_router_biased, eng%d_router_scores, eng%d_sel_ids, eng%d_sel_wts, &
-           n_expert, n_used, scaling)
-      call cuda_check(cudaStreamSynchronize(stream0), 'test_moe_layer router sync')
-
+      call engine_route_moe_layer(eng, d_in, il)
       gpu_ids(1:n_used) = eng%d_sel_ids(1:n_used)
       gpu_wts(1:n_used) = eng%d_sel_wts(1:n_used)
 
-      ! Shared expert
-      call q8_1_quant_k<<<nb_embd,32,0,eng%shexp_stream>>>( &
-           eng%d_norm_buf, eng%d_q8_norm, nb_embd)
-      call gpu_launch_gemv_s(eng%d_shexp_gate((il-1)*eng%shexp_gu_bytes+1), eng%d_q8_norm, &
-           eng%d_shexp_g_out, nb_embd, n_ff, eng%shexp_stream)
-      call gpu_launch_gemv_s(eng%d_shexp_up((il-1)*eng%shexp_gu_bytes+1), eng%d_q8_norm, &
-           eng%d_shexp_u_out, nb_embd, n_ff, eng%shexp_stream)
-      call silu_mul_k<<<(n_ff+255)/256,256,0,eng%shexp_stream>>>( &
-           eng%d_shexp_g_out, eng%d_shexp_u_out, eng%d_shexp_inter, n_ff)
-      call q8_1_quant_k<<<eng%nb_ff,32,0,eng%shexp_stream>>>( &
-           eng%d_shexp_inter, eng%d_q8_inter, eng%nb_ff)
-      call gpu_launch_gemv_s(eng%d_shexp_down((il-1)*eng%shexp_d_bytes+1), eng%d_q8_inter, &
-           eng%d_shexp_out, eng%nb_ff, n_embd, eng%shexp_stream)
+      call engine_launch_shared_expert(eng, il)
 
       ! Dispatch
       eng%h_norm(1:n_embd) = eng%d_norm_buf(1:n_embd)

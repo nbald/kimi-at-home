@@ -74,7 +74,8 @@ module infer
 
   public :: engine_load, engine_load_moe, engine_free
   public :: embed_token, engine_decode_attn, engine_lm_head
-  public :: engine_dense_ffn0, engine_decode_token, engine_generate
+  public :: engine_dense_ffn0, engine_route_moe_layer, engine_launch_shared_expert
+  public :: engine_decode_token, engine_generate
 
 contains
 
@@ -550,6 +551,46 @@ contains
     call cuda_check_last('engine_dense_ffn0 launch')
   end subroutine
 
+  subroutine engine_route_moe_layer(eng, d_hidden, il)
+    type(engine_t), intent(inout) :: eng
+    real(4), device, intent(in) :: d_hidden(*)
+    integer, intent(in) :: il
+
+    call rms_norm_k<<<1,256,0,eng%stream>>>(d_hidden, &
+         eng%d_ffn_norm(il*eng%n_embd+1), eng%d_norm_buf, eng%n_embd)
+    call f32_gemv_k<<<eng%n_expert,256,0,eng%stream>>>( &
+         eng%d_gate_inp((il-1)*eng%n_embd*eng%n_expert+1), eng%d_norm_buf, &
+         eng%d_router_logits, eng%n_embd)
+    call sigmoid_bias_k<<<(eng%n_expert+255)/256,256,0,eng%stream>>>( &
+         eng%d_router_logits, eng%d_exp_probs((il-1)*eng%n_expert+1), &
+         eng%d_router_scores, eng%d_router_biased, eng%n_expert)
+    call topk_select_k<<<1,32,0,eng%stream>>>( &
+         eng%d_router_biased, eng%d_router_scores, eng%d_sel_ids, eng%d_sel_wts, &
+         eng%n_expert, eng%n_used, eng%scaling)
+    call cuda_check_last('engine_route_moe_layer launch')
+    call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_route_moe_layer sync')
+  end subroutine
+
+  subroutine engine_launch_shared_expert(eng, il)
+    use gpu_launch, only: gpu_launch_gemv_s
+    type(engine_t), intent(inout) :: eng
+    integer, intent(in) :: il
+
+    call q8_1_quant_k<<<eng%nb_embd,32,0,eng%shexp_stream>>>( &
+         eng%d_norm_buf, eng%d_q8_norm, eng%nb_embd)
+    call gpu_launch_gemv_s(eng%d_shexp_gate((il-1)*eng%shexp_gu_bytes+1), &
+         eng%d_q8_norm, eng%d_shexp_g_out, eng%nb_embd, eng%n_ff, eng%shexp_stream)
+    call gpu_launch_gemv_s(eng%d_shexp_up((il-1)*eng%shexp_gu_bytes+1), &
+         eng%d_q8_norm, eng%d_shexp_u_out, eng%nb_embd, eng%n_ff, eng%shexp_stream)
+    call silu_mul_k<<<(eng%n_ff+255)/256,256,0,eng%shexp_stream>>>( &
+         eng%d_shexp_g_out, eng%d_shexp_u_out, eng%d_shexp_inter, eng%n_ff)
+    call q8_1_quant_k<<<eng%nb_ff,32,0,eng%shexp_stream>>>( &
+         eng%d_shexp_inter, eng%d_q8_inter, eng%nb_ff)
+    call gpu_launch_gemv_s(eng%d_shexp_down((il-1)*eng%shexp_d_bytes+1), &
+         eng%d_q8_inter, eng%d_shexp_out, eng%nb_ff, eng%n_embd, eng%shexp_stream)
+    call cuda_check_last('engine_launch_shared_expert launch')
+  end subroutine
+
   ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE).
   ! Result is in eng%d_ping (cur_buf=1) or eng%d_pong (cur_buf=2),
   ! tracked by eng%cur_buf.
@@ -557,7 +598,6 @@ contains
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
     use moe, only: moe_config_t, moe_partition_routes
-    use gpu_launch, only: gpu_launch_gemv_s
     use debug, only: dump_d
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
@@ -599,37 +639,13 @@ contains
       end if
 
       if (eng%cur_buf == 1) then
-        call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_ping, &
-             eng%d_ffn_norm(il*eng%n_embd+1), eng%d_norm_buf, eng%n_embd)
+        call engine_route_moe_layer(eng, eng%d_ping, il)
       else
-        call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_pong, &
-             eng%d_ffn_norm(il*eng%n_embd+1), eng%d_norm_buf, eng%n_embd)
+        call engine_route_moe_layer(eng, eng%d_pong, il)
       end if
-      call f32_gemv_k<<<eng%n_expert,256,0,eng%stream>>>( &
-           eng%d_gate_inp((il-1)*eng%n_embd*eng%n_expert+1), eng%d_norm_buf, &
-           eng%d_router_logits, eng%n_embd)
-      call sigmoid_bias_k<<<(eng%n_expert+255)/256,256,0,eng%stream>>>( &
-           eng%d_router_logits, eng%d_exp_probs((il-1)*eng%n_expert+1), &
-           eng%d_router_scores, eng%d_router_biased, eng%n_expert)
-      call topk_select_k<<<1,32,0,eng%stream>>>( &
-           eng%d_router_biased, eng%d_router_scores, eng%d_sel_ids, eng%d_sel_wts, &
-           eng%n_expert, eng%n_used, eng%scaling)
-      call cuda_check_last('engine_decode_token router launch')
-      call cuda_check(cudaStreamSynchronize(eng%stream), 'engine_decode_token router sync')
 
       ! Shared expert (overlapped with dispatch + worker compute)
-      call q8_1_quant_k<<<eng%nb_embd,32,0,eng%shexp_stream>>>( &
-           eng%d_norm_buf, eng%d_q8_norm, eng%nb_embd)
-      call gpu_launch_gemv_s(eng%d_shexp_gate((il-1)*eng%shexp_gu_bytes+1), eng%d_q8_norm, &
-           eng%d_shexp_g_out, eng%nb_embd, eng%n_ff, eng%shexp_stream)
-      call gpu_launch_gemv_s(eng%d_shexp_up((il-1)*eng%shexp_gu_bytes+1), eng%d_q8_norm, &
-           eng%d_shexp_u_out, eng%nb_embd, eng%n_ff, eng%shexp_stream)
-      call silu_mul_k<<<(eng%n_ff+255)/256,256,0,eng%shexp_stream>>>( &
-           eng%d_shexp_g_out, eng%d_shexp_u_out, eng%d_shexp_inter, eng%n_ff)
-      call q8_1_quant_k<<<eng%nb_ff,32,0,eng%shexp_stream>>>( &
-           eng%d_shexp_inter, eng%d_q8_inter, eng%nb_ff)
-      call gpu_launch_gemv_s(eng%d_shexp_down((il-1)*eng%shexp_d_bytes+1), eng%d_q8_inter, &
-           eng%d_shexp_out, eng%nb_ff, eng%n_embd, eng%shexp_stream)
+      call engine_launch_shared_expert(eng, il)
 
       ! D2H routing + partition + dispatch
       eng%sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
