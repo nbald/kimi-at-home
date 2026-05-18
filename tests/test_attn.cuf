@@ -4,6 +4,7 @@ program test_attn
   use iso_fortran_env, only: int8, int64, real32
   use model
   use attention
+  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
   implicit none
 
   character(len=512) :: path
@@ -20,11 +21,14 @@ program test_attn
   end if
   call get_command_argument(1, path)
 
+  istat = cudaSetDevice(0)
   mdl = model_load(trim(path))
   if (.not. mdl%loaded) then
     write(*,'(a)') 'FAIL: model_load'
     error stop
   end if
+  call gpu_launch_init('build/q8_gemv.cubin')
+  call gpu_launch_attn_init('build/mla_attn.cubin')
 
   ! --- Test 1: load attention layer ---
   call attn_load_layer(layer, mdl, 1)
@@ -83,13 +87,13 @@ contains
       freq = 1.0 / (theta ** (real(2 * j) / 8.0))
       angle = 5.0 * freq
       cs = cos(angle); sn = sin(angle)
-      hy_ref(j + 1)        = hx(j + 1) * cs - hx(j + half + 1) * sn
-      hy_ref(j + half + 1) = hx(j + 1) * sn + hx(j + half + 1) * cs
+      hy_ref(2*j + 1) = hx(2*j + 1) * cs - hx(2*j + 2) * sn
+      hy_ref(2*j + 2) = hx(2*j + 1) * sn + hx(2*j + 2) * cs
     end do
 
     allocate(dx(8))
     dx = hx
-    call rope_neox_k<<<1, 4>>>(dx, 8, 1, 8, 5, theta)
+    call rope_normal_k<<<1, 4>>>(dx, 8, 1, 8, 5, theta)
     istat = cudaDeviceSynchronize()
     hy = dx
     deallocate(dx)
@@ -208,10 +212,12 @@ contains
 
   subroutine test_forward(lay)
     type(attn_layer_t), intent(in) :: lay
+    type(attn_scratch_t) :: sc
     real(4), allocatable :: h_in(:), h_out(:)
     real(4), device, allocatable :: d_in(:), d_out(:)
     real(4) :: norm_in, norm_out, max_abs, cos_sim, dot_io
-    integer :: j
+    integer :: j, istat
+    integer(cuda_stream_kind) :: stream
 
     allocate(h_in(lay%n_embd))
     do j = 1, lay%n_embd
@@ -226,8 +232,12 @@ contains
 
     allocate(d_in(lay%n_embd), d_out(lay%n_embd))
     d_in = h_in
+    call attn_scratch_alloc(sc, lay%n_embd, lay%q_lora_rank, lay%q_full, &
+         lay%kv_a_dim, lay%kv_lora_rank, lay%n_head, lay%out_dim, 32)
+    istat = cudaStreamCreate(stream)
 
-    call attn_forward(lay, d_in, d_out, 0)
+    call attn_forward(lay, d_in, d_out, 0, sc, stream)
+    istat = cudaStreamSynchronize(stream)
 
     allocate(h_out(lay%n_embd))
     h_out = d_out
@@ -279,7 +289,8 @@ contains
       real(4) :: h_out2(lay%n_embd)
       h_in = h_in * 0.5
       d_in = h_in
-      call attn_forward(lay, d_in, d_out, 0)
+      call attn_forward(lay, d_in, d_out, 0, sc, stream)
+      istat = cudaStreamSynchronize(stream)
       h_out2 = d_out
       if (maxval(abs(h_out2 - h_out)) < 1.0e-6) then
         write(*,'(a)') 'FAIL: forward output unchanged after input change'
@@ -292,6 +303,8 @@ contains
       h_out(1), ', ', h_out(2), ', ', h_out(3), ', ', &
       h_out(4), ', ', h_out(5), ', ', h_out(6), ''
 
+    istat = cudaStreamDestroy(stream)
+    call attn_scratch_free(sc)
     deallocate(h_in, h_out, d_in, d_out)
   end subroutine
 

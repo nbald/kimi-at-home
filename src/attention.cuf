@@ -74,7 +74,7 @@ module attention
   public :: attn_load_layer, attn_free_layer
   public :: attn_scratch_alloc, attn_scratch_free
   public :: kv_cache_alloc, kv_cache_free
-  public :: rms_norm_gpu, rms_norm_k, rope_neox_k
+  public :: rms_norm_gpu, rms_norm_k, rope_normal_k
   public :: attn_q_proj, attn_forward
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: vec_add_k, vec_iadd_k
@@ -126,15 +126,17 @@ contains
     istat = cudaDeviceSynchronize()
   end subroutine
 
-  ! --- RoPE NEOX kernel ---
-  ! YaRN RoPE NEOX kernel (ported from ggml rope_yarn)
+  ! --- RoPE kernel ---
+  ! YaRN RoPE in GGML_ROPE_TYPE_NORMAL layout: pairs are consecutive
+  ! values (0,1), (2,3), ... . DeepSeek2/Kimi reports rope type 0 in
+  ! llama.cpp; using NEOX half-split pairs here diverges from llama.
   ! K2.6 params: freq_base=50000, freq_scale=1/64, ext_factor=1.0,
   ! corr_dims=[8,20], mscale≈1.0 (attn_factor=0.70627 pre-adjusted)
-  attributes(global) subroutine rope_neox_k(x, n_dim, n_heads, stride, pos, theta)
+  attributes(global) subroutine rope_normal_k(x, n_dim, n_heads, stride, pos, theta)
     real(4), intent(inout) :: x(*)
     integer, value :: n_dim, n_heads, stride, pos
     real(4), value :: theta
-    integer :: h, i, i0, half, base
+    integer :: h, i, i0, half, base, j
     real(4) :: freq, theta_ext, theta_int, theta_final, ramp_mix, y
     real(4) :: angle, cs, sn, a, b
     ! YaRN parameters (K2.6 specific)
@@ -166,10 +168,11 @@ contains
     angle = real(pos) * theta_final
     cs = cos(angle) * MSCALE
     sn = sin(angle) * MSCALE
-    a = x(base + i + 1)
-    b = x(base + half + i + 1)
-    x(base + i + 1)        = a * cs - b * sn
-    x(base + half + i + 1) = a * sn + b * cs
+    j = 2 * i
+    a = x(base + j + 1)
+    b = x(base + j + 2)
+    x(base + j + 1) = a * cs - b * sn
+    x(base + j + 2) = a * sn + b * cs
   end subroutine
 
   ! --- Vector add kernel ---
@@ -562,9 +565,9 @@ contains
       call dump_d('a.norm', sc%normed, layer%n_embd, stream)
       call dump_d('a.kvc', sc%kv_cmpr, 8, stream)
     end if
-    call rope_neox_k<<<layer%n_head, 32, 0, stream>>>(sc%q(layer%qk_nope + 1), &
+    call rope_normal_k<<<layer%n_head, 32, 0, stream>>>(sc%q(layer%qk_nope + 1), &
          layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
-    call rope_neox_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
+    call rope_normal_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
          layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
 
     ! --- 5. wk_b absorption ---

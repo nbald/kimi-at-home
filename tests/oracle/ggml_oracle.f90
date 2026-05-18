@@ -12,7 +12,7 @@ module ggml_oracle
   public :: oracle_quantize_q8_0, oracle_quantize_q8_1
   public :: oracle_dequantize_q4_0, oracle_dequantize_q8_0
   public :: oracle_vec_dot_q4_0_q8_0, oracle_vec_dot_q8_0_q8_0
-  public :: ref_rmsnorm, ref_rope_yarn_neox
+  public :: ref_rmsnorm, ref_rope_yarn_normal
   public :: ref_gemv_q8_0, ref_gemv_q4_0
 
   interface
@@ -97,7 +97,7 @@ contains
     end do
   end subroutine
 
-  subroutine ref_rope_yarn_neox(x, out, n_dims, pos, freq_base, &
+  subroutine ref_rope_yarn_normal(x, out, n_dims, pos, freq_base, &
        freq_scale, ext_factor, attn_factor, beta_fast, beta_slow, &
        n_ctx_orig)
     integer, intent(in) :: n_dims, pos, n_ctx_orig
@@ -109,7 +109,7 @@ contains
     real(4) :: corr_lo, corr_hi, pair_idx
     real(4) :: theta_ext, theta_int, ramp_y, ramp_mix, theta_final
     real(4) :: angle, cs, sn, mscale
-    integer :: i, half
+    integer :: i, half, j
     real(4), parameter :: PI = 3.14159265358979323846
 
     half = n_dims / 2
@@ -137,8 +137,9 @@ contains
       angle = real(pos) * theta_final
       cs = cos(angle) * mscale
       sn = sin(angle) * mscale
-      out(i)      = x(i) * cs - x(i + half) * sn
-      out(i+half) = x(i) * sn + x(i + half) * cs
+      j = 2 * (i - 1) + 1
+      out(j)     = x(j) * cs - x(j + 1) * sn
+      out(j + 1) = x(j) * sn + x(j + 1) * cs
     end do
   end subroutine
 

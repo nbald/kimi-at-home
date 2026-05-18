@@ -184,9 +184,11 @@ $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 $(BUILDDIR)/test_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(BUILDDIR)/model.o \
                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
                        $(BUILDDIR)/attention.o \
+                       $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
                        $(TESTDIR)/test_attn.cuf | dirs
-	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 $(BUILDDIR)/bench_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \

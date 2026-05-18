@@ -1,7 +1,7 @@
 program test_rope
   use cudafor
   use ggml_oracle
-  use attention, only: rope_neox_k
+  use attention, only: rope_normal_k
   implicit none
 
   integer, parameter :: N_DIM = 64, N_HEADS = 1, STRIDE = 64
@@ -22,11 +22,11 @@ program test_rope
     h_x(i) = sin(real(i) * 0.3)
   end do
   d_x = h_x
-  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, FREQ_BASE)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
-  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, 0, FREQ_BASE, FREQ_SCALE, &
+  call ref_rope_yarn_normal(h_x, h_ref, N_DIM, 0, FREQ_BASE, FREQ_SCALE, &
        1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
@@ -52,11 +52,11 @@ program test_rope
     h_x(i) = sin(real(i) * 0.3)
   end do
   d_x = h_x
-  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
-  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
+  call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
        1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
@@ -82,11 +82,11 @@ program test_rope
     h_x(i) = cos(real(i) * 0.15) * 0.5
   end do
   d_x = h_x
-  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
-  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
+  call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
        1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
@@ -114,7 +114,7 @@ program test_rope
     h_x(i) = real(i) * 0.01
   end do
   d_x = h_x
-  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 

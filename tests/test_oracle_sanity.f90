@@ -91,7 +91,7 @@ program test_oracle_sanity
       xr(i) = sin(real(i) * 0.3)
     end do
     l2_in = sqrt(sum(xr*xr))
-    call ref_rope_yarn_neox(xr, yr, ND, 5, 50000.0, &
+    call ref_rope_yarn_normal(xr, yr, ND, 5, 50000.0, &
          1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
     l2_out = sqrt(sum(yr*yr))
     err = abs(l2_in - l2_out) / l2_in
