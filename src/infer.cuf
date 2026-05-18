@@ -599,7 +599,7 @@ contains
     real(4), device, allocatable :: d_logits(:)
     real(4), allocatable :: h_logits(:)
     integer :: it, n_total, pos, cur_token, argmax, k
-    real(4) :: max_val
+    real(4) :: max_val, lse
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
     logical :: is_last_prefill
 
@@ -641,11 +641,13 @@ contains
         call system_clock(t1)
         write(*,'(a,f8.1,a)') '  last prefill (warm): ', &
              real(t1-t0)/real(trate)*1e3, ' ms'
+        lse = logsumexp(h_logits, eng%n_vocab)
         write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
-        call print_topk(h_logits, eng%n_vocab, 20)
+        call print_topk(h_logits, eng%n_vocab, 20, lse)
       else
+        lse = logsumexp(h_logits, eng%n_vocab)
         write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', argmax-1, '  val=', max_val
-        call print_topk(h_logits, eng%n_vocab, 20)
+        call print_topk(h_logits, eng%n_vocab, 20, lse)
       end if
     end do
 
@@ -671,12 +673,29 @@ contains
   subroutine print_top5(logits, n)
     real(4), intent(in) :: logits(:)
     integer, intent(in) :: n
-    call print_topk(logits, n, 5)
+    call print_topk(logits, n, 5, logsumexp(logits, n))
   end subroutine
 
-  subroutine print_topk(logits, n, k)
+  function logsumexp(logits, n) result(lse)
+    real(4), intent(in) :: logits(:)
+    integer, intent(in) :: n
+    real(4) :: lse, maxv, s
+    integer :: j
+    maxv = logits(1)
+    do j = 2, n
+      if (logits(j) > maxv) maxv = logits(j)
+    end do
+    s = 0.0
+    do j = 1, n
+      s = s + exp(logits(j) - maxv)
+    end do
+    lse = maxv + log(s)
+  end function
+
+  subroutine print_topk(logits, n, k, lse)
     real(4), intent(in) :: logits(:)
     integer, intent(in) :: n, k
+    real(4), intent(in) :: lse
     integer, parameter :: MAXK = 20
     integer :: top_ids(MAXK), i, j, best, p, kk
     real(4) :: top_vals(MAXK), best_val
@@ -705,11 +724,11 @@ contains
       write(*,'(a,i0,a,f8.3,a)', advance='no') ' ', top_ids(i)-1, '(', top_vals(i), ')'
     end do
     write(*,*)
-    ! Machine-parseable: TOP id:logit,id:logit,... (raw logits, Python converts to logprobs)
+    ! Machine-parseable: TOP id:logprob,id:logprob,... (true log-probabilities)
     write(*,'(a)', advance='no') '    TOP '
     do i = 1, kk
       if (i > 1) write(*,'(a)', advance='no') ','
-      write(*,'(i0,a,f9.4)', advance='no') top_ids(i)-1, ':', top_vals(i)
+      write(*,'(i0,a,f9.4)', advance='no') top_ids(i)-1, ':', top_vals(i) - lse
     end do
     write(*,*)
   end subroutine

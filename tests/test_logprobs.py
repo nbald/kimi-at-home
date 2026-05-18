@@ -51,28 +51,22 @@ oshrun -np 9 \\
 
 def parse_top_lines(output):
     """Parse TOP lines from engine output. Returns list of dicts {token_id: logprob}.
-    Engine emits raw logits; we convert to log-probabilities via log_softmax."""
+    Engine emits true log-probabilities (logit - logsumexp over full vocab)."""
     positions = []
     for line in output.split("\n"):
         line = line.strip()
         if not line.startswith("TOP "):
             continue
-        logits = {}
+        logprobs = {}
         for pair in line[4:].split(","):
             pair = pair.strip()
             if ":" in pair:
                 tid, val = pair.split(":", 1)
                 try:
-                    logits[int(tid)] = float(val)
+                    logprobs[int(tid)] = float(val)
                 except ValueError:
                     pass
-        if logits:
-            # Convert raw logits to approximate log-probabilities (log_softmax)
-            # Only among the top-K (the tail contributes negligibly)
-            max_logit = max(logits.values())
-            sum_exp = sum(math.exp(v - max_logit) for v in logits.values())
-            lse = max_logit + math.log(sum_exp)
-            logprobs = {tid: v - lse for tid, v in logits.items()}
+        if logprobs:
             positions.append(logprobs)
     return positions
 
