@@ -9,7 +9,7 @@
 ! Usage: prepare_cache <shard-1.gguf> [--n-total 86] [--node-id N] [--n-workers 8]
 program prepare_cache
   use iso_c_binding
-  use iso_fortran_env, only: int8, int32, int64, real32
+  use iso_fortran_env, only: error_unit, int8, int32, int64, real32
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
   use model, only: model_t, model_load, model_unload, model_tensor_location
   use moe, only: moe_config_t, moe_config_hash, moe_local_global_expert_id
@@ -181,7 +181,8 @@ program prepare_cache
     ! Write header
     call c_f_pointer(shm%ptr, hdr_i32, [16])
     call c_f_pointer(shm%ptr, hdr_i64, [8])
-    hdr_i32(1) = CACHE_MAGIC
+    ! Keep the cache invalid until every expert slice has been copied.
+    hdr_i32(1) = 0
     hdr_i32(2) = 3  ! version 3 (pread, worker-centric)
     hdr_i64(2) = my_hash
 
@@ -203,6 +204,7 @@ program prepare_cache
     end do
 
     call system_clock(t1)
+    hdr_i32(1) = CACHE_MAGIC
     write(*,'(a,f6.1,a,f5.2,a)') '    done in ', &
          real(t1-t0)/real(trate), 's (', &
          copy_gb / max(real(t1-t0)/real(trate), 0.001), ' GB/s)'
@@ -255,6 +257,9 @@ contains
       nread = c_pread(int(shard_fd, c_int), dp, &
            int(exp_bytes, c_size_t), &
            int(file_off + int(global_eid, int64) * exp_bytes, c_long))
+      call require_full_pread(nread, exp_bytes, trim(tensor_name), layer, &
+           proj_name, local_id, global_eid, &
+           file_off + int(global_eid, int64) * exp_bytes)
     end do
 
     ! Evict NFS pages for this tensor (all 384 experts)
@@ -262,6 +267,25 @@ contains
          int(file_off, c_long), &
          int(int(N_EXPERT, int64) * exp_bytes, c_long), &
          int(FADV_DONTNEED, c_int))
+  end subroutine
+
+  subroutine require_full_pread(nread, expected, tensor_name, layer, proj_name, &
+       local_id, global_eid, file_offset)
+    integer(c_long), intent(in) :: nread
+    integer(int64), intent(in) :: expected, file_offset
+    character(*), intent(in) :: tensor_name, proj_name
+    integer, intent(in) :: layer, local_id, global_eid
+
+    if (nread == int(expected, c_long)) return
+
+    write(error_unit,'(a)') 'prepare_cache: FATAL: incomplete expert cache read'
+    write(error_unit,'(a,a)') '  tensor: ', trim(tensor_name)
+    write(error_unit,'(a,i0,a,a)') '  layer: ', layer, ' projection: ', trim(proj_name)
+    write(error_unit,'(a,i0,a,i0)') '  local_id: ', local_id, ' global_expert: ', global_eid
+    write(error_unit,'(a,i0,a,i0)') '  file_offset: ', file_offset, ' expected_bytes: ', expected
+    write(error_unit,'(a,i0)') '  bytes_read: ', nread
+    write(error_unit,'(a)') '  cache magic was not written; rerun prepare_cache after fixing the source read'
+    error stop 'prepare_cache pread failed'
   end subroutine
 
 end program prepare_cache
