@@ -466,6 +466,7 @@ contains
     use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
     use moe, only: moe_config_t, moe_partition_routes
     use gpu_launch, only: gpu_launch_gemv_s
+    use debug, only: dump_d
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
     type(model_t), intent(in) :: mdl
@@ -477,10 +478,16 @@ contains
     blks = (eng%n_embd + 255) / 256
 
     call embed_token(mdl, token_id, eng%d_ping, eng%n_embd)
+    if (pos <= 1) then
+      call dump_d('embd', eng%d_ping, eng%n_embd, eng%stream)
+    end if
 
     ! Layer 0: attention + dense FFN (GPU)
     call attn_forward(eng%layers(1), eng%d_ping, eng%d_ping, pos, &
          eng%scratch, eng%stream, eng%kv_caches(1))
+    if (pos <= 1) then
+      call dump_d('attn0', eng%d_ping, eng%n_embd, eng%stream)
+    end if
     call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_ping, eng%d_ffn_norm(1), eng%d_norm_buf, eng%n_embd)
     call q8_1_quant_k<<<eng%nb_embd,32,0,eng%stream>>>(eng%d_norm_buf, eng%d_q8_norm, eng%nb_embd)
     call gpu_launch_gemv_s(eng%d_dense_gate, eng%d_q8_norm, eng%d_dense_g_out, &
@@ -494,6 +501,9 @@ contains
     call gpu_launch_gemv_s(eng%d_dense_down, eng%d_q8_dense_inter, eng%d_dense_out, &
          eng%nb_ff_dense, eng%n_embd, eng%stream)
     call vec_iadd_k<<<blks,256,0,eng%stream>>>(eng%d_ping, eng%d_dense_out, eng%n_embd)
+    if (pos <= 1) then
+      call dump_d('ffn0', eng%d_ping, eng%n_embd, eng%stream)
+    end if
     eng%cur_buf = 1
 
     ! Layers 1-60: attention + MoE
@@ -556,9 +566,21 @@ contains
       if (eng%cur_buf == 1) then
         call merge_workers_k<<<blks,256,0,eng%stream>>>( &
              eng%d_worker_buf, eng%d_shexp_out, eng%d_ping, eng%n_embd, eng%n_workers)
+        if (pos <= 1 .and. il <= 3) then
+          block; character(len=16) :: lb
+          write(lb, '(a,i0)') 'moe', il
+          call dump_d(trim(lb), eng%d_ping, eng%n_embd, eng%stream)
+          end block
+        end if
       else
         call merge_workers_k<<<blks,256,0,eng%stream>>>( &
              eng%d_worker_buf, eng%d_shexp_out, eng%d_pong, eng%n_embd, eng%n_workers)
+        if (pos <= 1 .and. il <= 3) then
+          block; character(len=16) :: lb
+          write(lb, '(a,i0)') 'moe', il
+          call dump_d(trim(lb), eng%d_pong, eng%n_embd, eng%stream)
+          end block
+        end if
       end if
     end do
   end subroutine

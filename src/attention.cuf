@@ -534,6 +534,7 @@ contains
 
   subroutine attn_forward(layer, d_hidden, d_output, pos, sc, stream, kv)
     use gpu_launch, only: gpu_launch_gemv_s, gpu_launch_gemv_batched_s
+    use debug, only: dump_d
     type(attn_layer_t), intent(in) :: layer
     real(4), device, intent(in)    :: d_hidden(*)
     real(4), device, intent(out)   :: d_output(*)
@@ -557,6 +558,10 @@ contains
     call gpu_launch_gemv_s(layer%d_wq_b, sc%q8_qlr, sc%q, nb_qlr, layer%q_full, stream)
     call gpu_launch_gemv_s(layer%d_wkv_a, sc%q8_embd, sc%kv, nb_embd, layer%kv_a_dim, stream)
     call rms_norm_k<<<1, 256, 0, stream>>>(sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank)
+    if (pos <= 1) then
+      call dump_d('a.norm', sc%normed, layer%n_embd, stream)
+      call dump_d('a.kvc', sc%kv_cmpr, 8, stream)
+    end if
     call rope_neox_k<<<layer%n_head, 32, 0, stream>>>(sc%q(layer%qk_nope + 1), &
          layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
     call rope_neox_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
@@ -595,6 +600,11 @@ contains
       call q8_1_quant_k<<<nb_out, 32, 0, stream>>>(sc%v_out, sc%q8_out, nb_out)
       call gpu_launch_gemv_s(layer%d_wo, sc%q8_out, sc%wo_out, nb_out, layer%n_embd, stream)
     end block
+
+    if (pos <= 1) then
+      call dump_d('a.vout', sc%v_out, 8, stream)
+      call dump_d('a.wo', sc%wo_out, layer%n_embd, stream)
+    end if
 
     ! --- 9. Residual ---
     call vec_add_k<<<(layer%n_embd + 255) / 256, 256, 0, stream>>>( &

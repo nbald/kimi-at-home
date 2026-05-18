@@ -1,0 +1,34 @@
+module debug
+  use cudafor
+  implicit none
+  private
+  public :: dump_d
+
+contains
+
+  subroutine dump_d(label, d_arr, n, stream)
+    character(*), intent(in) :: label
+    real(4), device, intent(in) :: d_arr(*)
+    integer, intent(in) :: n
+    integer(cuda_stream_kind), intent(in) :: stream
+    real(4) :: h(8)
+    real(4), allocatable :: all(:)
+    real(4) :: l2
+    integer :: i, istat, nn
+    istat = cudaStreamSynchronize(stream)
+    nn = min(n, 8)
+    h = 0.0
+    h(1:nn) = d_arr(1:nn)
+    allocate(all(n))
+    all = d_arr(1:n)
+    l2 = 0.0
+    do i = 1, n
+      l2 = l2 + all(i)*all(i)
+    end do
+    l2 = sqrt(l2)
+    deallocate(all)
+    write(*,'(a,a,a,f12.4,a,4(f12.6),a,4(f12.6))') &
+         '  DBG ', label, ' L2=', l2, ' [', h(1:4), ' | ', h(5:8)
+  end subroutine
+
+end module debug
