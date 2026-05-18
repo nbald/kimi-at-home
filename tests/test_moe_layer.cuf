@@ -13,13 +13,13 @@ program test_moe_layer
                    model_params_t
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, &
                    engine_decode_token, engine_route_moe_layer, &
-                   engine_launch_shared_expert
+                   engine_launch_shared_expert, engine_dispatch_moe_layer, &
+                   engine_merge_moe_layer
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free, &
-                      dispatch_send, dispatch_wait, dispatch_shutdown
-  use moe, only: moe_config_t, moe_config_init, moe_partition_routes
+                      dispatch_shutdown
+  use moe, only: moe_config_t, moe_config_init
   use worker, only: worker_state_t, worker_init, worker_loop, &
                     worker_swiglu_expert
-  use attention, only: merge_workers_k
   use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
   use ggml_oracle
   use utils, only: stdout_line_buffered, get_bindir
@@ -140,32 +140,16 @@ contains
     stream0 = eng%stream
     block
       real(4), device, allocatable :: d_in(:), d_out(:)
-      integer :: blks
 
-      blks = (n_embd + 255) / 256
       allocate(d_in(n_embd), d_out(n_embd))
       d_in = h_input
 
       call engine_route_moe_layer(eng, d_in, il)
-      gpu_ids(1:n_used) = eng%d_sel_ids(1:n_used)
-      gpu_wts(1:n_used) = eng%d_sel_wts(1:n_used)
-
       call engine_launch_shared_expert(eng, il)
-
-      ! Dispatch
-      eng%h_norm(1:n_embd) = eng%d_norm_buf(1:n_embd)
-      eng%sel_ids(1:n_used) = gpu_ids
-      eng%sel_wts(1:n_used) = gpu_wts
-      call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, n_used, &
-           n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
-      call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
-      call dispatch_wait(disp)
-
-      call cuda_check(cudaStreamSynchronize(eng%shexp_stream), 'test_moe_layer shared expert sync')
-      eng%d_worker_buf(1:eng%n_workers*n_embd) = &
-           disp%resp_out(1:eng%n_workers*n_embd)
-      call merge_workers_k<<<blks,256,0,stream0>>>( &
-           eng%d_worker_buf, eng%d_shexp_out, d_out, n_embd, eng%n_workers)
+      call engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
+      gpu_ids(1:n_used) = eng%sel_ids(1:n_used)
+      gpu_wts(1:n_used) = eng%sel_wts(1:n_used)
+      call engine_merge_moe_layer(eng, disp, d_out, il)
       call cuda_check(cudaStreamSynchronize(stream0), 'test_moe_layer merge sync')
       h_moe_gpu = d_out
 

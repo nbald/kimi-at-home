@@ -75,6 +75,7 @@ module infer
   public :: engine_load, engine_load_moe, engine_free
   public :: embed_token, engine_decode_attn, engine_lm_head
   public :: engine_dense_ffn0, engine_route_moe_layer, engine_launch_shared_expert
+  public :: engine_dispatch_moe_layer, engine_merge_moe_layer
   public :: engine_decode_token, engine_generate
 
 contains
@@ -591,13 +592,60 @@ contains
     call cuda_check_last('engine_launch_shared_expert launch')
   end subroutine
 
+  subroutine engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
+    use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
+    use moe, only: moe_config_t, moe_partition_routes
+    type(engine_t), intent(inout) :: eng
+    type(dispatch_t), intent(inout) :: disp
+    type(moe_config_t), intent(in) :: moe_cfg
+    integer, intent(in) :: il
+
+    eng%sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
+    eng%sel_wts(1:eng%n_used) = eng%d_sel_wts(1:eng%n_used)
+    eng%h_norm(1:eng%n_embd) = eng%d_norm_buf(1:eng%n_embd)
+    call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
+         eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
+    call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
+    call dispatch_wait(disp)
+  end subroutine
+
+  subroutine engine_merge_moe_layer(eng, disp, d_hidden, il, pos)
+    use dispatch, only: dispatch_t
+    use debug, only: dump_d
+    type(engine_t), intent(inout) :: eng
+    type(dispatch_t), intent(in) :: disp
+    real(4), device, intent(inout) :: d_hidden(*)
+    integer, intent(in) :: il
+    integer, intent(in), optional :: pos
+
+    integer :: blks
+
+    blks = (eng%n_embd + 255) / 256
+    call cuda_check(cudaStreamSynchronize(eng%shexp_stream), &
+         'engine_merge_moe_layer shared expert sync')
+    eng%d_worker_buf(1:eng%n_workers*eng%n_embd) = &
+         disp%resp_out(1:eng%n_workers*eng%n_embd)
+    call merge_workers_k<<<blks,256,0,eng%stream>>>( &
+         eng%d_worker_buf, eng%d_shexp_out, d_hidden, eng%n_embd, eng%n_workers)
+    if (present(pos)) then
+      if (pos <= 1 .and. il <= 3) then
+        block
+          character(len=16) :: lb
+          write(lb, '(a,i0)') 'moe', il
+          call dump_d(trim(lb), d_hidden, eng%n_embd, eng%stream)
+        end block
+      end if
+    end if
+    call cuda_check_last('engine_merge_moe_layer launch')
+  end subroutine
+
   ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE).
   ! Result is in eng%d_ping (cur_buf=1) or eng%d_pong (cur_buf=2),
   ! tracked by eng%cur_buf.
   subroutine engine_decode_token(eng, disp, mdl, token_id, pos, moe_cfg)
     use model, only: model_t
-    use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
-    use moe, only: moe_config_t, moe_partition_routes
+    use dispatch, only: dispatch_t
+    use moe, only: moe_config_t
     use debug, only: dump_d
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
@@ -605,9 +653,7 @@ contains
     integer, intent(in) :: token_id, pos
     type(moe_config_t), intent(in) :: moe_cfg
 
-    integer :: il, blks
-
-    blks = (eng%n_embd + 255) / 256
+    integer :: il
 
     call embed_token(mdl, token_id, eng%d_ping, eng%n_embd)
     if (pos <= 1) then
@@ -647,39 +693,12 @@ contains
       ! Shared expert (overlapped with dispatch + worker compute)
       call engine_launch_shared_expert(eng, il)
 
-      ! D2H routing + partition + dispatch
-      eng%sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
-      eng%sel_wts(1:eng%n_used) = eng%d_sel_wts(1:eng%n_used)
-      eng%h_norm(1:eng%n_embd) = eng%d_norm_buf(1:eng%n_embd)
-      call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
-           eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
-      call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
-      call dispatch_wait(disp)
-
-      ! Merge
-      call cuda_check(cudaStreamSynchronize(eng%shexp_stream), 'engine_decode_token shared expert sync')
-      eng%d_worker_buf(1:eng%n_workers*eng%n_embd) = &
-           disp%resp_out(1:eng%n_workers*eng%n_embd)
+      call engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
       if (eng%cur_buf == 1) then
-        call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-             eng%d_worker_buf, eng%d_shexp_out, eng%d_ping, eng%n_embd, eng%n_workers)
-        if (pos <= 1 .and. il <= 3) then
-          block; character(len=16) :: lb
-          write(lb, '(a,i0)') 'moe', il
-          call dump_d(trim(lb), eng%d_ping, eng%n_embd, eng%stream)
-          end block
-        end if
+        call engine_merge_moe_layer(eng, disp, eng%d_ping, il, pos)
       else
-        call merge_workers_k<<<blks,256,0,eng%stream>>>( &
-             eng%d_worker_buf, eng%d_shexp_out, eng%d_pong, eng%n_embd, eng%n_workers)
-        if (pos <= 1 .and. il <= 3) then
-          block; character(len=16) :: lb
-          write(lb, '(a,i0)') 'moe', il
-          call dump_d(trim(lb), eng%d_pong, eng%n_embd, eng%stream)
-          end block
-        end if
+        call engine_merge_moe_layer(eng, disp, eng%d_pong, il, pos)
       end if
-      call cuda_check_last('engine_decode_token merge launch')
     end do
   end subroutine
 
