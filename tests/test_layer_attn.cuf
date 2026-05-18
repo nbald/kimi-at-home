@@ -1,5 +1,6 @@
 program test_layer_attn
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use ggml_oracle
   use model, only: model_load, model_unload, model_t, model_tensor_ptr, &
@@ -15,7 +16,7 @@ program test_layer_attn
   type(attn_layer_t) :: layer
   type(attn_scratch_t) :: sc
   integer :: n_embd, kv_lora_rank, kv_a_dim, out_dim
-  integer :: istat, i, pass, fail
+  integer :: i, pass, fail
   integer(cuda_stream_kind) :: stream
 
   real(4), allocatable :: h_input(:), h_output_gpu(:), h_output_ref(:)
@@ -35,7 +36,7 @@ program test_layer_attn
     error stop
   end if
 
-  istat = cudaStreamCreate(stream)
+  call cuda_check(cudaStreamCreate(stream), 'test_layer_attn stream create')
   call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
   call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
 
@@ -70,7 +71,7 @@ program test_layer_attn
   allocate(d_input(n_embd), d_output(n_embd))
   d_input = h_input
   call attn_forward(layer, d_input, d_output, 0, sc, stream)
-  istat = cudaStreamSynchronize(stream)
+  call cuda_check(cudaStreamSynchronize(stream), 'test_layer_attn forward sync')
   h_output_gpu = d_output
 
   ! ===== CPU oracle path (pos=0, trivial attention) =====
@@ -147,7 +148,7 @@ program test_layer_attn
   call attn_scratch_free(sc)
   call attn_free_layer(layer)
   call model_unload(mdl)
-  istat = cudaStreamDestroy(stream)
+  call cuda_check(cudaStreamDestroy(stream), 'test_layer_attn stream destroy')
 
   write(*,*)
   write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &

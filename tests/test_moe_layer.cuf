@@ -6,6 +6,7 @@
 program test_moe_layer
   use shmem
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use model, only: model_t, model_load, model_unload, model_tensor_ptr, &
@@ -74,7 +75,7 @@ contains
 
   subroutine run_engine_test()
     type(engine_t) :: eng
-    integer :: n_embd, n_ff, n_expert, n_used, il, i, istat, pass, fail
+    integer :: n_embd, n_ff, n_expert, n_used, il, i, pass, fail
     integer(cuda_stream_kind) :: stream0
     real(4) :: scaling
 
@@ -86,7 +87,7 @@ contains
 
     pass = 0; fail = 0
     call oracle_cpu_init()
-    istat = cudaSetDevice(1)
+    call cuda_check(cudaSetDevice(1), 'test_moe_layer cudaSetDevice')
     call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
     call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
 
@@ -106,7 +107,7 @@ contains
 
     ! First: warm up the cluster with a full decode
     call engine_decode_token(eng, disp, mdl, 11470, 0, moe_cfg)
-    istat = cudaStreamSynchronize(eng%stream)
+    call cuda_check(cudaStreamSynchronize(eng%stream), 'test_moe_layer warmup sync')
     write(*,'(a)') '  warmup done'
 
     ! Now: run JUST the MoE part of layer 1 on a known input
@@ -151,7 +152,7 @@ contains
       call topk_select_k<<<1,32,0,stream0>>>( &
            eng%d_router_biased, eng%d_router_scores, eng%d_sel_ids, eng%d_sel_wts, &
            n_expert, n_used, scaling)
-      istat = cudaStreamSynchronize(stream0)
+      call cuda_check(cudaStreamSynchronize(stream0), 'test_moe_layer router sync')
 
       gpu_ids(1:n_used) = eng%d_sel_ids(1:n_used)
       gpu_wts(1:n_used) = eng%d_sel_wts(1:n_used)
@@ -179,12 +180,12 @@ contains
       call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
       call dispatch_wait(disp)
 
-      istat = cudaStreamSynchronize(eng%shexp_stream)
+      call cuda_check(cudaStreamSynchronize(eng%shexp_stream), 'test_moe_layer shared expert sync')
       eng%d_worker_buf(1:eng%n_workers*n_embd) = &
            disp%resp_out(1:eng%n_workers*n_embd)
       call merge_workers_k<<<blks,256,0,stream0>>>( &
            eng%d_worker_buf, eng%d_shexp_out, d_out, n_embd, eng%n_workers)
-      istat = cudaStreamSynchronize(stream0)
+      call cuda_check(cudaStreamSynchronize(stream0), 'test_moe_layer merge sync')
       h_moe_gpu = d_out
 
       deallocate(d_in, d_out)

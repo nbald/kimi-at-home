@@ -1,5 +1,6 @@
 program test_gpu_gemv
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_fortran_env, only: int8, int32, int64, real32
   use iso_c_binding, only: c_ptr, c_f_pointer, c_associated
   use gpu_kernels, only: q8_0_matvec_gpu, q8_0_gemv_bench, q8_0_gemv_kernel_bench
@@ -25,7 +26,7 @@ contains
     real(real32), allocatable :: h_x(:), h_y_cpu(:), h_y_gpu(:)
     integer(1), device, allocatable :: d_w(:)
     real(4), device, allocatable :: d_x(:), d_y(:)
-    integer :: row, ib, j, off, istat
+    integer :: row, ib, j, off
     real(real32) :: max_err, rel_err
     real(4) :: elapsed_ms
 
@@ -56,7 +57,7 @@ contains
     d_y = 0.0
 
     call q8_0_matvec_gpu(d_w, d_x, d_y, N_COLS, N_ROWS)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv synthetic gemv sync')
     h_y_gpu = d_y
 
     ! --- Numerical verification: CPU Q8_0 x Q8_1 reference (same algorithm as GPU) ---
@@ -148,12 +149,12 @@ contains
         nb_ptx = N_COLS / 32
         allocate(d_qtmp(nb_ptx * 36))
         call q8_1_quant_k<<<nb_ptx, 32>>>(d_x, d_qtmp, nb_ptx)
-        istat = cudaDeviceSynchronize()
+        call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv ptx quant sync')
 
         call gpu_launch_init('build/q8_gemv.cubin')
         d_y = 0.0
         call gpu_launch_gemv(d_w, d_qtmp, d_y, nb_ptx, N_ROWS)
-        istat = cudaDeviceSynchronize()
+        call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv ptx gemv sync')
         h_y_ptx = d_y
 
         worst_ptx = maxval(abs(h_y_ptx(1:N_ROWS) - h_y_q8ref(1:N_ROWS)))
@@ -193,36 +194,38 @@ contains
 
       allocate(d_qtmp(nb_tmp * 36))
       call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
-      istat = cudaDeviceSynchronize()
+      call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv timed quant warmup sync')
 
-      istat = cudaEventCreate(e1); istat = cudaEventCreate(e2)
-      istat = cudaEventRecord(e1, 0)
+      call cuda_check(cudaEventCreate(e1), 'test_gpu_gemv create start event')
+      call cuda_check(cudaEventCreate(e2), 'test_gpu_gemv create stop event')
+      call cuda_check(cudaEventRecord(e1, 0), 'test_gpu_gemv quant record start')
       call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
-      istat = cudaEventRecord(e2, 0)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventElapsedTime(t_single, e1, e2)
+      call cuda_check(cudaEventRecord(e2, 0), 'test_gpu_gemv quant record stop')
+      call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv quant single sync')
+      call cuda_check(cudaEventElapsedTime(t_single, e1, e2), 'test_gpu_gemv quant single elapsed')
 
-      istat = cudaEventRecord(e1, 0)
+      call cuda_check(cudaEventRecord(e1, 0), 'test_gpu_gemv quant loop record start')
       do kk = 1, 1000
         call q8_1_quant_k<<<nb_tmp, 32>>>(d_x, d_qtmp, nb_tmp)
       end do
-      istat = cudaEventRecord(e2, 0)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventElapsedTime(t_loop, e1, e2)
+      call cuda_check(cudaEventRecord(e2, 0), 'test_gpu_gemv quant loop record stop')
+      call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv quant loop sync')
+      call cuda_check(cudaEventElapsedTime(t_loop, e1, e2), 'test_gpu_gemv quant loop elapsed')
 
       write(*, '(a,f8.3,a,f8.4,a)') &
         '  Q8_1 quant: single=', t_single, ' ms, loop avg=', t_loop/1000.0, ' ms'
 
-      istat = cudaEventRecord(e1, 0)
+      call cuda_check(cudaEventRecord(e1, 0), 'test_gpu_gemv gemv loop record start')
       do kk = 1, 1000
         call q8_0_q8_1_gemv_k<<<1, dim3(32,4,1)>>>(d_w, d_qtmp, d_y, nb_tmp, 1)
       end do
-      istat = cudaEventRecord(e2, 0)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventElapsedTime(t_loop, e1, e2)
+      call cuda_check(cudaEventRecord(e2, 0), 'test_gpu_gemv gemv loop record stop')
+      call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv gemv loop sync')
+      call cuda_check(cudaEventElapsedTime(t_loop, e1, e2), 'test_gpu_gemv gemv loop elapsed')
       write(*, '(a,f8.4,a)') '  GEMV 1-row avg=', t_loop/1000.0, ' ms (launch overhead ref)'
 
-      istat = cudaEventDestroy(e1); istat = cudaEventDestroy(e2)
+      call cuda_check(cudaEventDestroy(e1), 'test_gpu_gemv destroy start event')
+      call cuda_check(cudaEventDestroy(e2), 'test_gpu_gemv destroy stop event')
       deallocate(d_qtmp)
     end block
 
@@ -274,7 +277,7 @@ contains
     real(real32), allocatable :: h_x(:), h_y_cpu(:), h_y_gpu(:)
     integer(1), device, allocatable :: d_w(:)
     real(4), device, allocatable :: d_x(:), d_y(:)
-    integer :: idx, n_cols, n_rows, nb, istat
+    integer :: idx, n_cols, n_rows, nb
     integer(int64) :: total_bytes, dims(4)
     real(real32) :: max_err, rel_err
     real(4) :: elapsed_ms
@@ -322,7 +325,7 @@ contains
 
     allocate(d_w(total_bytes), d_x(n_cols), d_y(n_rows))
     d_w = h_w
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv gguf weight upload sync')
 
     block
       integer(1), allocatable :: rt(:)
@@ -341,7 +344,7 @@ contains
     d_y = 0.0
 
     call q8_0_matvec_gpu(d_w, d_x, d_y, n_cols, n_rows)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv gguf gemv sync')
     h_y_gpu = d_y
 
     block

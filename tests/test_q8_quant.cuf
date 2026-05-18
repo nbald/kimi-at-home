@@ -1,5 +1,6 @@
 program test_q8_quant
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use ggml_oracle
   use gpu_gemv_q8, only: q8_1_quant_k
@@ -13,7 +14,7 @@ program test_q8_quant
   integer(1), device :: d_q(NB * int(BS_Q8_1))
   type(c_ptr) :: ref_ptr
   integer(c_int64_t) :: k64
-  integer :: i, ib, off_o, off_r, istat, pass, fail
+  integer :: i, ib, off_o, off_r, pass, fail
   integer :: max_qs_diff, n_qs_diff, qs_diff
   real(4) :: scale_o, scale_r, sum_o, sum_r
 
@@ -28,7 +29,7 @@ program test_q8_quant
   ! --- GPU Q8_1 quantization ---
   d_x = h_x
   call q8_1_quant_k<<<NB, 32>>>(d_x, d_q, NB)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_q8_quant quant sync')
   allocate(h_ours(NB * int(BS_Q8_1)))
   h_ours = d_q
 

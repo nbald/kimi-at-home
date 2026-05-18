@@ -1,5 +1,6 @@
 program test_rope
   use cudafor
+  use cuda_checks, only: cuda_check
   use ggml_oracle
   use attention, only: rope_normal_k
   implicit none
@@ -8,7 +9,7 @@ program test_rope
   real(4) :: h_x(N_DIM), h_gpu(N_DIM), h_ref(N_DIM)
   real(4), device :: d_x(N_DIM)
   real(4) :: l2_diff, l2_ref, rel_err, maxerr
-  integer :: i, istat, pos, pass, fail
+  integer :: i, pos, pass, fail
   real(4), parameter :: FREQ_BASE = 50000.0
   real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
   real(4), parameter :: EXT_FACTOR = 1.0
@@ -68,7 +69,7 @@ program test_rope
   d_x = h_x
   call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, &
        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rope pos0 sync')
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, 0, FREQ_BASE, FREQ_SCALE, &
@@ -99,7 +100,7 @@ program test_rope
   d_x = h_x
   call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rope pos5 sync')
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
@@ -130,7 +131,7 @@ program test_rope
   d_x = h_x
   call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rope pos1000 sync')
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
@@ -163,7 +164,7 @@ program test_rope
   d_x = h_x
   call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rope l2 sync')
   h_gpu = d_x
 
   l2_ref = sqrt(sum(h_x * h_x))
@@ -204,7 +205,7 @@ contains
     d_x = h_x
     call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
          FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'test_rope fixture sync')
     h_gpu = d_x
 
     l2_ref  = sqrt(sum(expected * expected))

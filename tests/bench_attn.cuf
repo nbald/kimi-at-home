@@ -1,5 +1,6 @@
 program bench_attn
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use model
@@ -15,7 +16,7 @@ program bench_attn
   real(4), device, allocatable :: d_hidden(:), d_logits(:)
   type(cudaEvent) :: ev0, ev1
   real(4) :: ms, ms_total
-  integer :: istat, i, n_embd, n_vocab, nb
+  integer :: i, n_embd, n_vocab, nb
   integer(1), device, allocatable :: d_q8(:)
 
   call get_command_argument(1, path)
@@ -33,15 +34,16 @@ program bench_attn
   ! --- Bench 1: full pipeline (graph replay) ---
   write(*,'(a)') '=== Full pipeline (graph replay) ==='
   call embed_token(mdl, 1, d_hidden, n_embd)
-  istat = cudaEventCreate(ev0); istat = cudaEventCreate(ev1)
-  istat = cudaEventRecord(ev0, 0)
+  call cuda_check(cudaEventCreate(ev0), 'bench_attn create start event')
+  call cuda_check(cudaEventCreate(ev1), 'bench_attn create stop event')
+  call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn record start')
   do i = 1, 10
     call embed_token(mdl, i, d_hidden, n_embd)
     call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
   end do
-  istat = cudaEventRecord(ev1, 0)
-  istat = cudaEventSynchronize(ev1)
-  istat = cudaEventElapsedTime(ms, ev0, ev1)
+  call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn record stop')
+  call cuda_check(cudaEventSynchronize(ev1), 'bench_attn sync stop')
+  call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn elapsed')
   write(*,'(a,f8.2,a)') '  10 tokens: ', ms, ' ms'
   write(*,'(a,f8.2,a)') '  per token: ', ms/10.0, ' ms'
 
@@ -57,15 +59,17 @@ program bench_attn
     nb_e = lay%n_embd / QK
     allocate(d_q8(nb_e * BB1))
     call q8_1_quant_k<<<nb_e, 32>>>(d_hidden, d_q8, nb_e)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'bench_attn q8 quant sync')
 
     ! wq_a [7168, 1536]
-    istat = cudaEventRecord(ev0, 0)
+    call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn wq_a record start')
     do i = 1, niter
       call gpu_launch_gemv(lay%d_wq_a, d_q8, eng%d_ping, nb_e, lay%q_lora_rank)
     end do
-    istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
-    istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+    call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn wq_a record stop')
+    call cuda_check(cudaEventSynchronize(ev1), 'bench_attn wq_a sync stop')
+    call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn wq_a elapsed')
+    ms = ms / niter
     bytes = real(lay%q_lora_rank) * nb_e * 34 / 1e9
     write(*,'(a,f7.2,a,f6.0,a)') '  wq_a  [7168,1536]:  ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
 
@@ -75,25 +79,29 @@ program bench_attn
       integer(1), device, allocatable :: q8t(:)
       allocate(q8t(nb_q * BB1))
       call q8_1_quant_k<<<nb_q, 32>>>(eng%d_ping, q8t, nb_q)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventRecord(ev0, 0)
+      call cuda_check(cudaDeviceSynchronize(), 'bench_attn wq_b quant sync')
+      call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn wq_b record start')
       do i = 1, niter
         call gpu_launch_gemv(lay%d_wq_b, q8t, eng%d_pong, nb_q, lay%q_full)
       end do
-      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
-      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn wq_b record stop')
+      call cuda_check(cudaEventSynchronize(ev1), 'bench_attn wq_b sync stop')
+      call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn wq_b elapsed')
+      ms = ms / niter
       bytes = real(lay%q_full) * nb_q * 34 / 1e9
       write(*,'(a,f7.2,a,f6.0,a)') '  wq_b  [1536,12288]: ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
       deallocate(q8t)
     end block
 
     ! wkv_a [7168, 576]
-    istat = cudaEventRecord(ev0, 0)
+    call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn wkv_a record start')
     do i = 1, niter
       call gpu_launch_gemv(lay%d_wkv_a, d_q8, eng%d_ping, nb_e, lay%kv_a_dim)
     end do
-    istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
-    istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+    call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn wkv_a record stop')
+    call cuda_check(cudaEventSynchronize(ev1), 'bench_attn wkv_a sync stop')
+    call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn wkv_a elapsed')
+    ms = ms / niter
     bytes = real(lay%kv_a_dim) * nb_e * 34 / 1e9
     write(*,'(a,f7.2,a,f6.0,a)') '  wkv_a [7168,576]:   ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
 
@@ -103,13 +111,15 @@ program bench_attn
       integer(1), device, allocatable :: q8t(:)
       allocate(q8t(nb_k * BB1))
       call q8_1_quant_k<<<nb_k, 32>>>(eng%d_ping, q8t, nb_k)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventRecord(ev0, 0)
+      call cuda_check(cudaDeviceSynchronize(), 'bench_attn wv_b quant sync')
+      call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn wv_b record start')
       do i = 1, niter
         call gpu_launch_gemv(lay%d_wv_b, q8t, eng%d_pong, nb_k, lay%out_dim)
       end do
-      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
-      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn wv_b record stop')
+      call cuda_check(cudaEventSynchronize(ev1), 'bench_attn wv_b sync stop')
+      call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn wv_b elapsed')
+      ms = ms / niter
       bytes = real(lay%out_dim) * nb_k * 34 / 1e9
       write(*,'(a,f7.2,a,f6.0,a)') '  wv_b  [512,8192]:   ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
       deallocate(q8t)
@@ -121,13 +131,15 @@ program bench_attn
       integer(1), device, allocatable :: q8t(:)
       allocate(q8t(nb_o * BB1))
       call q8_1_quant_k<<<nb_o, 32>>>(eng%d_pong, q8t, nb_o)
-      istat = cudaDeviceSynchronize()
-      istat = cudaEventRecord(ev0, 0)
+      call cuda_check(cudaDeviceSynchronize(), 'bench_attn wo quant sync')
+      call cuda_check(cudaEventRecord(ev0, 0), 'bench_attn wo record start')
       do i = 1, niter
         call gpu_launch_gemv(lay%d_wo, q8t, eng%d_ping, nb_o, lay%n_embd)
       end do
-      istat = cudaEventRecord(ev1, 0); istat = cudaEventSynchronize(ev1)
-      istat = cudaEventElapsedTime(ms, ev0, ev1); ms = ms / niter
+      call cuda_check(cudaEventRecord(ev1, 0), 'bench_attn wo record stop')
+      call cuda_check(cudaEventSynchronize(ev1), 'bench_attn wo sync stop')
+      call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_attn wo elapsed')
+      ms = ms / niter
       bytes = real(lay%n_embd) * nb_o * 34 / 1e9
       write(*,'(a,f7.2,a,f6.0,a)') '  wo    [8192,7168]:  ', ms*1000, ' us  ', bytes/ms*1000, ' GB/s'
       deallocate(q8t)
@@ -138,7 +150,8 @@ program bench_attn
     deallocate(d_q8)
   end block
 
-  istat = cudaEventDestroy(ev0); istat = cudaEventDestroy(ev1)
+  call cuda_check(cudaEventDestroy(ev0), 'bench_attn destroy start event')
+  call cuda_check(cudaEventDestroy(ev1), 'bench_attn destroy stop event')
   call engine_free(eng)
   call model_unload(mdl)
 end program bench_attn

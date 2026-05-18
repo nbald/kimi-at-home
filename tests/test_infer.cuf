@@ -1,5 +1,6 @@
 program test_infer
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int64, real32
   use model
@@ -15,7 +16,6 @@ program test_infer
   integer :: i, argmax, n_embd, n_vocab
   type(cudaEvent) :: ev0, ev1
   real(4) :: ms
-  integer :: istat
 
   if (command_argument_count() < 1) then
     write(*,'(a)') 'Usage: test_infer <path-to-shard-1.gguf>'
@@ -47,17 +47,17 @@ program test_infer
   write(*,'(a)') '=== Graph replay decode, token_id=1 ==='
   call embed_token(mdl, 1, d_hidden, n_embd)
 
-  istat = cudaEventCreate(ev0)
-  istat = cudaEventCreate(ev1)
-  istat = cudaEventRecord(ev0, 0)
+  call cuda_check(cudaEventCreate(ev0), 'test_infer create start event')
+  call cuda_check(cudaEventCreate(ev1), 'test_infer create stop event')
+  call cuda_check(cudaEventRecord(ev0, 0), 'test_infer record start')
 
   call engine_decode_attn(eng, d_hidden, d_logits, n_embd, n_vocab)
 
-  istat = cudaEventRecord(ev1, 0)
-  istat = cudaEventSynchronize(ev1)
-  istat = cudaEventElapsedTime(ms, ev0, ev1)
-  istat = cudaEventDestroy(ev0)
-  istat = cudaEventDestroy(ev1)
+  call cuda_check(cudaEventRecord(ev1, 0), 'test_infer record stop')
+  call cuda_check(cudaEventSynchronize(ev1), 'test_infer sync stop')
+  call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'test_infer elapsed')
+  call cuda_check(cudaEventDestroy(ev0), 'test_infer destroy start event')
+  call cuda_check(cudaEventDestroy(ev1), 'test_infer destroy stop event')
 
   h_logits = d_logits
 

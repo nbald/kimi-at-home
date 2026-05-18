@@ -1,5 +1,6 @@
 program test_attn_kv
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use ggml_oracle
   use model, only: model_load, model_unload, model_t, model_tensor_ptr
@@ -13,7 +14,7 @@ program test_attn_kv
   type(attn_scratch_t) :: sc
   type(kv_cache_t) :: kv
   integer :: n_embd, kv_lr, kv_dim, n_head, qk_nope, qk_rope, head_k, out_dim
-  integer :: istat, i, h, pass, fail
+  integer :: i, h, pass, fail
   integer(cuda_stream_kind) :: stream
 
   real(4), allocatable :: h_x0(:), h_x1(:), h_x2(:), h_out0(:), h_out1(:), h_out2(:)
@@ -45,7 +46,7 @@ program test_attn_kv
     error stop
   end if
 
-  istat = cudaStreamCreate(stream)
+  call cuda_check(cudaStreamCreate(stream), 'test_attn_kv stream create')
   call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
   call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
 
@@ -85,15 +86,15 @@ program test_attn_kv
   d_x2 = h_x2
 
   call attn_forward(layer, d_x0, d_out0, 0, sc, stream, kv)
-  istat = cudaStreamSynchronize(stream)
+  call cuda_check(cudaStreamSynchronize(stream), 'test_attn_kv token 0 sync')
   h_out0 = d_out0
 
   call attn_forward(layer, d_x1, d_out1, 1, sc, stream, kv)
-  istat = cudaStreamSynchronize(stream)
+  call cuda_check(cudaStreamSynchronize(stream), 'test_attn_kv token 1 sync')
   h_out1 = d_out1
 
   call attn_forward(layer, d_x2, d_out2, 2, sc, stream, kv)
-  istat = cudaStreamSynchronize(stream)
+  call cuda_check(cudaStreamSynchronize(stream), 'test_attn_kv token 2 sync')
   h_out2 = d_out2
 
   ! Dump GPU KV cache for comparison

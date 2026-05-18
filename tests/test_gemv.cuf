@@ -1,5 +1,6 @@
 program test_gemv
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use ggml_oracle
   use model, only: model_load, model_unload, model_t, model_tensor_ptr, &
@@ -11,12 +12,12 @@ program test_gemv
   integer, parameter :: QK8 = 32, BB1 = 36
   character(len=512) :: gguf_path
   type(model_t) :: mdl
-  integer :: istat, i, j, pass, fail
+  integer :: i, j, pass, fail
   integer(cuda_stream_kind) :: stream
 
   pass = 0; fail = 0
   call oracle_cpu_init()
-  istat = cudaStreamCreate(stream)
+  call cuda_check(cudaStreamCreate(stream), 'test_gemv stream create')
   call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
 
   call get_command_argument(1, gguf_path)
@@ -72,7 +73,7 @@ program test_gemv
       d_x = h_x
       call q8_1_quant_k<<<nb, 32, 0, stream>>>(d_x, d_q8, nb)
       call gpu_launch_gemv_s(d_w, d_q8, d_y, nb, rows, stream)
-      istat = cudaStreamSynchronize(stream)
+      call cuda_check(cudaStreamSynchronize(stream), 'test_gemv stream sync')
       h_y_gpu = d_y
 
       call ref_gemv_q8_0(w_cptr, rows, cols, h_x, h_y_ref)
@@ -105,7 +106,7 @@ program test_gemv
   end do
 
   call model_unload(mdl)
-  istat = cudaStreamDestroy(stream)
+  call cuda_check(cudaStreamDestroy(stream), 'test_gemv stream destroy')
 
   write(*,*)
   write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &

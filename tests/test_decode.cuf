@@ -4,6 +4,7 @@
 program test_decode
   use shmem
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use model, only: model_t, model_load, model_unload
@@ -18,7 +19,7 @@ program test_decode
   integer, parameter :: MAX_CTX = 512
   integer, parameter :: MAX_PROMPT = 128
 
-  integer(c_int) :: me, npes, n_workers, istat
+  integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
@@ -101,7 +102,7 @@ contains
   subroutine run_engine()
     type(engine_t) :: eng
 
-    istat = cudaSetDevice(1)
+    call cuda_check(cudaSetDevice(1), 'test_decode cudaSetDevice')
     write(*,'(a,i0,a)') 'Engine: ', n_workers, ' workers'
     !$ write(*,'(a,i0)') '  OMP threads: ', omp_get_max_threads()
 

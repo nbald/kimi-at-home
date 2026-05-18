@@ -1,5 +1,6 @@
 program test_rmsnorm
   use cudafor
+  use cuda_checks, only: cuda_check
   use ggml_oracle
   use attention, only: rms_norm_k
   implicit none
@@ -8,7 +9,7 @@ program test_rmsnorm
   real(4) :: h_x(N), h_w(N), h_gpu(N), h_ref(N)
   real(4), device :: d_x(N), d_w(N), d_y(N)
   real(4) :: l2_gpu, l2_ref, l2_diff, rel_err, maxerr
-  integer :: i, istat, pass, fail
+  integer :: i, pass, fail
 
   pass = 0; fail = 0
 
@@ -21,7 +22,7 @@ program test_rmsnorm
   d_x = h_x
   d_w = h_w
   call rms_norm_k<<<1,256>>>(d_x, d_w, d_y, N)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rmsnorm synthetic sync')
   h_gpu = d_y
 
   call ref_rmsnorm(h_x, h_w, h_ref, N, 1.0e-5)
@@ -48,7 +49,7 @@ program test_rmsnorm
   h_w = 1.0
   d_w = h_w
   call rms_norm_k<<<1,256>>>(d_x, d_w, d_y, N)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rmsnorm uniform sync')
   h_gpu = d_y
 
   call ref_rmsnorm(h_x, h_w, h_ref, N, 1.0e-5)
@@ -71,7 +72,7 @@ program test_rmsnorm
   end do
   d_x = h_x; d_w = h_w
   call rms_norm_k<<<1,256>>>(d_x, d_w, d_y, N)
-  istat = cudaDeviceSynchronize()
+  call cuda_check(cudaDeviceSynchronize(), 'test_rmsnorm large sync')
   h_gpu = d_y
 
   call ref_rmsnorm(h_x, h_w, h_ref, N, 1.0e-5)

@@ -1,5 +1,6 @@
 program bench_ggml_vs_ours
   use cudafor
+  use cuda_checks, only: cuda_check
   use iso_c_binding
   use gpu_gemv_q8, only: q8_1_quant_k, QK, BB1
   use gpu_launch, only: gpu_launch_init, gpu_launch_gemv
@@ -12,7 +13,7 @@ program bench_ggml_vs_ours
   end type
 
   type(test_case_t) :: cases(5)
-  integer :: ic, nb, niter, i, istat
+  integer :: ic, nb, niter, i
   integer(1), allocatable :: h_w(:)
   real(4), allocatable :: h_x(:), h_y(:)
   integer(1), device, allocatable :: d_w(:), d_q8(:)
@@ -60,22 +61,23 @@ program bench_ggml_vs_ours
 
     ! Pre-quantize activation to Q8_1
     call q8_1_quant_k<<<nb, 32>>>(d_x, d_q8, nb)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'bench_ggml_vs_ours quant sync')
 
     ! Warmup
     call gpu_launch_gemv(d_w, d_q8, d_y, nb, cases(ic)%n_rows)
-    istat = cudaDeviceSynchronize()
+    call cuda_check(cudaDeviceSynchronize(), 'bench_ggml_vs_ours warmup sync')
 
     ! Bench
     niter = 100
-    istat = cudaEventCreate(ev0); istat = cudaEventCreate(ev1)
-    istat = cudaEventRecord(ev0, 0)
+    call cuda_check(cudaEventCreate(ev0), 'bench_ggml_vs_ours create start event')
+    call cuda_check(cudaEventCreate(ev1), 'bench_ggml_vs_ours create stop event')
+    call cuda_check(cudaEventRecord(ev0, 0), 'bench_ggml_vs_ours record start')
     do i = 1, niter
       call gpu_launch_gemv(d_w, d_q8, d_y, nb, cases(ic)%n_rows)
     end do
-    istat = cudaEventRecord(ev1, 0)
-    istat = cudaEventSynchronize(ev1)
-    istat = cudaEventElapsedTime(ms, ev0, ev1)
+    call cuda_check(cudaEventRecord(ev1, 0), 'bench_ggml_vs_ours record stop')
+    call cuda_check(cudaEventSynchronize(ev1), 'bench_ggml_vs_ours sync stop')
+    call cuda_check(cudaEventElapsedTime(ms, ev0, ev1), 'bench_ggml_vs_ours elapsed')
     ms = ms / real(niter)
 
     bytes = real(cases(ic)%n_rows) * nb * BB0
@@ -98,7 +100,8 @@ program bench_ggml_vs_ours
       write(*,'(a,f12.4)') '    L2_norm= ', l2_norm
     end block
 
-    istat = cudaEventDestroy(ev0); istat = cudaEventDestroy(ev1)
+    call cuda_check(cudaEventDestroy(ev0), 'bench_ggml_vs_ours destroy start event')
+    call cuda_check(cudaEventDestroy(ev1), 'bench_ggml_vs_ours destroy stop event')
     deallocate(h_w, h_x, h_y, d_w, d_x, d_y, d_q8)
   end do
 
