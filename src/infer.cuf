@@ -2,7 +2,7 @@ module infer
   use cudafor
   use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
-  use iso_fortran_env, only: int8, int64, real32
+  use iso_fortran_env, only: error_unit, int8, int64, real32
   use attention
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
                           QK, BB1, NWARPS, WS
@@ -212,6 +212,22 @@ contains
     eng%moe_loaded = .false.
   end subroutine
 
+  subroutine validate_token_id(token_id, vocab_size, where)
+    integer, intent(in) :: token_id, vocab_size
+    character(len=*), intent(in) :: where
+
+    if (vocab_size <= 0) then
+      write(error_unit,'(a,a,a,i0)') 'ERROR: ', trim(where), &
+           ': invalid vocab_size=', vocab_size
+      error stop 1
+    end if
+    if (token_id < 0 .or. token_id >= vocab_size) then
+      write(error_unit,'(a,a,a,i0,a,i0,a)') 'ERROR: ', trim(where), &
+           ': token_id=', token_id, ' outside [0, ', vocab_size, ')'
+      error stop 1
+    end if
+  end subroutine
+
   subroutine embed_token(mdl, token_id, d_hidden, n_embd)
     use model
     type(model_t), intent(in) :: mdl
@@ -226,6 +242,7 @@ contains
 
     nb = n_embd / QK8
     row_bytes = nb * BB8
+    call validate_token_id(token_id, mdl%params%vocab_size, 'embed_token')
     p = model_tensor_ptr(mdl, 'token_embd.weight')
     if (.not. c_associated(p)) error stop 'token_embd.weight not found'
     call c_f_pointer(p, raw, [int(mdl%params%vocab_size, int64) * int(row_bytes, int64)])
@@ -614,6 +631,12 @@ contains
     real(4) :: max_val, lse
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
     logical :: is_last_prefill
+
+    if (n_prompt <= 0) error stop 'engine_generate: prompt must not be empty'
+    if (n_prompt > size(prompt_ids)) error stop 'engine_generate: n_prompt exceeds prompt_ids size'
+    do k = 1, n_prompt
+      call validate_token_id(prompt_ids(k), eng%n_vocab, 'engine_generate prompt')
+    end do
 
     allocate(d_logits(eng%n_vocab), h_logits(eng%n_vocab))
 

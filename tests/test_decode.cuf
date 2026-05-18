@@ -27,6 +27,7 @@ program test_decode
   integer :: token_id = 1, cfg_n_total = -1, n_generate = 0
   integer :: prompt_ids(MAX_PROMPT), n_prompt
   character(len=1024) :: prompt_str
+  logical :: prompt_seen = .false.
 
   call stdout_line_buffered()
   call shmem_init()
@@ -44,6 +45,8 @@ program test_decode
     write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
     call shmem_finalize(); error stop
   end if
+  call build_prompt()
+  call validate_prompt_ids(prompt_ids, n_prompt, mdl%params%vocab_size)
 
   moe_cfg%n_primary = mdl%params%n_expert / n_workers
   moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
@@ -75,11 +78,10 @@ contains
 
   subroutine parse_args()
     character(len=64) :: arg
-    integer :: i, k
+    integer :: i, k, arg_len
     if (command_argument_count() < 1) then
-      if (me == 0) write(*,'(a)') &
-        'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [token_id]'
-      call shmem_finalize(); stop
+      call usage()
+      call shmem_finalize(); stop 1
     end if
     call get_command_argument(1, gguf_path)
     prompt_str = ''
@@ -87,13 +89,28 @@ contains
     do while (i <= command_argument_count())
       call get_command_argument(i, arg)
       if (arg == '--n-total') then
-        call get_command_argument(i + 1, arg); read(arg, *) cfg_n_total; i = i + 2
+        call require_value(i, arg)
+        call get_command_argument(i + 1, arg)
+        read(arg, *, iostat=k) cfg_n_total
+        if (k /= 0) call fatal('invalid integer for --n-total: '//trim(arg))
+        i = i + 2
       else if (arg == '--generate') then
-        call get_command_argument(i + 1, arg); read(arg, *) n_generate; i = i + 2
+        call require_value(i, arg)
+        call get_command_argument(i + 1, arg)
+        read(arg, *, iostat=k) n_generate
+        if (k /= 0) call fatal('invalid integer for --generate: '//trim(arg))
+        i = i + 2
       else if (arg == '--prompt') then
-        call get_command_argument(i + 1, prompt_str); i = i + 2
+        call require_value(i, arg)
+        call get_command_argument(i + 1, prompt_str, length=arg_len, status=k)
+        if (k /= 0) call fatal('value for --prompt is too long')
+        prompt_seen = .true.
+        call parse_prompt_ids(prompt_str, prompt_ids, n_prompt)
+        i = i + 2
       else
-        read(arg, *, iostat=k) token_id; i = i + 1
+        read(arg, *, iostat=k) token_id
+        if (k /= 0) call fatal('unknown argument or invalid token_id: '//trim(arg))
+        i = i + 1
       end if
     end do
     if (cfg_n_total > 0) moe_cfg%n_total = cfg_n_total
@@ -114,39 +131,116 @@ contains
     call shmem_barrier_all()
     write(*,'(a)') '  all ready'; flush(6)
 
-    if (len_trim(prompt_str) > 0) then
-      call parse_prompt_ids(prompt_str, prompt_ids, n_prompt)
-    else
-      prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
-      prompt_ids(4) = 15383; prompt_ids(5) = 387
-      n_prompt = 5
-      if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
-    end if
-
     call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
     call engine_free(eng)
+  end subroutine
+
+  subroutine build_prompt()
+    if (prompt_seen) return
+    prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
+    prompt_ids(4) = 15383; prompt_ids(5) = 387
+    n_prompt = 5
+    if (token_id /= 1) then
+      prompt_ids(1) = token_id
+      n_prompt = 1
+    end if
   end subroutine
 
   subroutine parse_prompt_ids(str, ids, n)
     character(len=*), intent(in) :: str
     integer, intent(out) :: ids(:), n
-    integer :: pos, comma_pos, val, ios
+    integer :: pos, comma_pos, end_pos, val
     character(len=1024) :: buf
     n = 0
     buf = trim(str)
+    if (len_trim(buf) == 0) call fatal('--prompt must contain at least one token id')
     pos = 1
-    do while (pos <= len_trim(buf) .and. n < size(ids))
+    do while (pos <= len_trim(buf))
       comma_pos = index(buf(pos:), ',')
       if (comma_pos == 0) then
-        read(buf(pos:), *, iostat=ios) val
-        if (ios == 0) then; n = n + 1; ids(n) = val; end if
-        exit
+        end_pos = len_trim(buf)
       else
-        read(buf(pos:pos+comma_pos-2), *, iostat=ios) val
-        if (ios == 0) then; n = n + 1; ids(n) = val; end if
-        pos = pos + comma_pos
+        end_pos = pos + comma_pos - 2
+      end if
+      if (end_pos < pos) call fatal('empty token in --prompt')
+      if (n >= size(ids)) then
+        if (me == 0) write(*,'(a,i0,a)') 'ERROR: --prompt has more than ', size(ids), ' token ids'
+        call shmem_finalize(); error stop 1
+      end if
+      if (.not. parse_integer_token(buf(pos:end_pos), val)) &
+        call fatal('invalid token in --prompt: '//trim(adjustl(buf(pos:end_pos))))
+      n = n + 1
+      ids(n) = val
+      if (comma_pos == 0) exit
+      pos = end_pos + 2
+      if (pos > len_trim(buf)) call fatal('empty token in --prompt')
+    end do
+    if (n == 0) call fatal('--prompt must contain at least one token id')
+  end subroutine
+
+  logical function parse_integer_token(piece, val)
+    character(len=*), intent(in) :: piece
+    integer, intent(out) :: val
+    integer :: first, last, j, ios
+
+    parse_integer_token = .false.
+    first = 1
+    last = len(piece)
+    do while (first <= last .and. is_space(piece(first:first)))
+      first = first + 1
+    end do
+    do while (last >= first .and. is_space(piece(last:last)))
+      last = last - 1
+    end do
+    if (first > last) return
+    if (piece(first:first) == '+' .or. piece(first:first) == '-') first = first + 1
+    if (first > last) return
+    do j = first, last
+      if (piece(j:j) < '0' .or. piece(j:j) > '9') return
+    end do
+    read(piece, *, iostat=ios) val
+    parse_integer_token = (ios == 0)
+  end function
+
+  logical function is_space(ch)
+    character(len=1), intent(in) :: ch
+    is_space = (ch == ' ' .or. iachar(ch) == 9)
+  end function
+
+  subroutine validate_prompt_ids(ids, n, vocab_size)
+    integer, intent(in) :: ids(:), n, vocab_size
+    integer :: j
+
+    if (n <= 0) call fatal('prompt must contain at least one token id')
+    if (vocab_size <= 0) call fatal('model vocab_size is not valid')
+    do j = 1, n
+      if (ids(j) < 0 .or. ids(j) >= vocab_size) then
+        if (me == 0) write(*,'(a,i0,a,i0,a,i0,a)') 'ERROR: prompt token ', j, &
+             ' = ', ids(j), ' outside [0, ', vocab_size, ')'
+        call shmem_finalize(); error stop 1
       end if
     end do
+  end subroutine
+
+  subroutine require_value(arg_index, flag)
+    integer, intent(in) :: arg_index
+    character(len=*), intent(in) :: flag
+    if (arg_index >= command_argument_count()) call fatal('missing value for '//trim(flag))
+  end subroutine
+
+  subroutine usage()
+    if (me == 0) write(*,'(a)') &
+      'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [token_id]'
+  end subroutine
+
+  subroutine fatal(msg)
+    character(len=*), intent(in) :: msg
+    if (me == 0) then
+      write(*,'(a,a)') 'ERROR: ', trim(msg)
+      call usage()
+    end if
+    call shmem_finalize()
+    error stop 1
   end subroutine
 
 end program test_decode
