@@ -10,6 +10,7 @@ program test_router
 
   call test_rmsnorm()
   call test_synthetic_router()
+  call test_partition_routes()
 
   if (command_argument_count() >= 1) then
     call get_command_argument(1, path)
@@ -129,6 +130,116 @@ contains
     end do
 
     write(*, '(a)') '  synthetic router OK'
+  end subroutine
+
+  subroutine test_partition_routes()
+    type(moe_config_t) :: cfg, cfg4
+    integer :: ids(2), nsel(8), lids(2, 8), i
+    real(real32) :: weights(2), wts(2, 8)
+    integer :: ids17(17), nsel17(8), lids17(17, 8)
+    real(real32) :: weights17(17), wts17(17, 8)
+    integer :: nsel4(4), lids4(2, 4), small_lids(1, 8)
+    real(real32) :: wts4(2, 4), small_wts(1, 8)
+    logical :: ok
+
+    cfg%n_primary = 48
+    cfg%n_replicas = 38
+    cfg%n_total = 86
+
+    ! Experts 0 and 7 both have worker 0 as primary and worker 7 as a
+    ! replica. The partitioner should balance them one route per worker.
+    ids = [1, 8]
+    weights = [0.25_real32, 0.75_real32]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, lids, wts, ok)
+    if (.not. ok) then
+      write(*, '(a)') 'FAIL: valid replicated partition was rejected'
+      error stop
+    end if
+    if (sum(nsel) /= 2 .or. nsel(1) /= 1 .or. nsel(8) /= 1) then
+      write(*, '(a)') 'FAIL: replicated partition did not balance routes'
+      error stop
+    end if
+    if (lids(1, 1) /= 0 .or. lids(1, 8) /= 55) then
+      write(*, '(a,2i0)') 'FAIL: replicated local ids: ', lids(1, 1), lids(1, 8)
+      error stop
+    end if
+    if (abs(wts(1, 1) - 0.25_real32) > 1.0e-6_real32 .or. &
+        abs(wts(1, 8) - 0.75_real32) > 1.0e-6_real32) then
+      write(*, '(a)') 'FAIL: replicated partition weights changed'
+      error stop
+    end if
+    do i = 2, 7
+      if (nsel(i) /= 0) then
+        write(*, '(a,i0)') 'FAIL: unexpected worker route count at worker ', i
+        error stop
+      end if
+    end do
+
+    ! Experts with idx >= n_replicas have only their primary worker.
+    ids = [39, 87]
+    weights = [1.0_real32, 2.0_real32]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, lids, wts, ok)
+    if (.not. ok) then
+      write(*, '(a)') 'FAIL: valid primary-only partition was rejected'
+      error stop
+    end if
+    if (sum(nsel) /= 2 .or. nsel(1) /= 1 .or. nsel(2) /= 1) then
+      write(*, '(a)') 'FAIL: primary-only partition routed to wrong workers'
+      error stop
+    end if
+    if (lids(1, 1) /= 38 .or. lids(1, 2) /= 38) then
+      write(*, '(a,2i0)') 'FAIL: primary-only local ids: ', lids(1, 1), lids(1, 2)
+      error stop
+    end if
+
+    ! Non-replicated stripe placement can still support other worker counts.
+    cfg4%n_primary = 96
+    cfg4%n_replicas = 0
+    cfg4%n_total = 96
+    ids = [1, 97]
+    weights = [0.5_real32, 0.5_real32]
+    call moe_partition_routes(cfg4, ids, weights, 2, 384, 4, nsel4, lids4, wts4, ok)
+    if (.not. ok .or. sum(nsel4) /= 2 .or. nsel4(1) /= 1 .or. nsel4(2) /= 1) then
+      write(*, '(a)') 'FAIL: non-replicated 4-worker partition failed'
+      error stop
+    end if
+
+    do i = 1, 17
+      ids17(i) = i
+      weights17(i) = 1.0_real32
+    end do
+    call moe_partition_routes(cfg, ids17, weights17, 17, 384, 8, &
+         nsel17, lids17, wts17, ok)
+    if (ok) then
+      write(*, '(a)') 'FAIL: n_used above fixed capacity was accepted'
+      error stop
+    end if
+
+    ids = [0, 8]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, lids, wts, ok)
+    if (ok) then
+      write(*, '(a)') 'FAIL: out-of-range selected expert was accepted'
+      error stop
+    end if
+
+    cfg4%n_primary = 96
+    cfg4%n_replicas = 1
+    cfg4%n_total = 97
+    ids = [1, 97]
+    call moe_partition_routes(cfg4, ids, weights, 2, 384, 4, nsel4, lids4, wts4, ok)
+    if (ok) then
+      write(*, '(a)') 'FAIL: unsupported replicated worker topology was accepted'
+      error stop
+    end if
+
+    ids = [1, 8]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, small_lids, small_wts, ok)
+    if (ok) then
+      write(*, '(a)') 'FAIL: undersized worker output arrays were accepted'
+      error stop
+    end if
+
+    write(*, '(a)') '  partition routes OK'
   end subroutine
 
   subroutine test_real_router(m)

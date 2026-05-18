@@ -155,9 +155,22 @@ contains
     lid = n_primary + idx
   end function
 
+  subroutine partition_fail(msg, ok)
+    character(len=*), intent(in) :: msg
+    logical, intent(out), optional :: ok
+
+    if (present(ok)) then
+      ok = .false.
+      return
+    end if
+
+    write(*, '(a,a)') 'FAIL: moe_partition_routes: ', trim(msg)
+    error stop
+  end subroutine
+
   subroutine moe_partition_routes(cfg, selected_ids, selected_weights, n_used, &
                                    n_expert, n_workers, &
-                                   worker_nsel, worker_local_ids, worker_wts)
+                                   worker_nsel, worker_local_ids, worker_wts, ok)
     type(moe_config_t), intent(in) :: cfg
     integer, intent(in) :: selected_ids(:)
     real(real32), intent(in) :: selected_weights(:)
@@ -165,6 +178,7 @@ contains
     integer, intent(out) :: worker_nsel(:)
     integer, intent(out) :: worker_local_ids(:,:)
     real(real32), intent(out) :: worker_wts(:,:)
+    logical, intent(out), optional :: ok
 
     integer, parameter :: MAX_USED = 16, MAX_CANDS = 16
     integer :: all_cw(MAX_CANDS, MAX_USED), all_cl(MAX_CANDS, MAX_USED)
@@ -172,20 +186,94 @@ contains
     integer :: order(MAX_USED)
     integer :: assign_idx(MAX_USED)
     integer :: best_assign(MAX_USED)
-    integer :: wload(MAX_USED)
+    integer :: wload(MAX_CANDS)
     integer :: best_max, k, ns, eid, orig_k
+    logical :: cand_overflow
 
     worker_nsel = 0
     worker_local_ids = 0
     worker_wts = 0.0_real32
+    if (present(ok)) ok = .false.
 
-    if (n_used == 0) return
+    if (n_workers < 1) then
+      call partition_fail('n_workers must be positive', ok)
+      return
+    end if
+    if (n_workers > MAX_CANDS) then
+      call partition_fail('n_workers exceeds fixed candidate capacity', ok)
+      return
+    end if
+    if (n_workers > size(worker_nsel)) then
+      call partition_fail('worker_nsel is too small for n_workers', ok)
+      return
+    end if
+    if (n_workers > size(worker_local_ids, 2) .or. n_workers > size(worker_wts, 2)) then
+      call partition_fail('worker output arrays are too narrow for n_workers', ok)
+      return
+    end if
+    if (n_used < 0) then
+      call partition_fail('n_used must be non-negative', ok)
+      return
+    end if
+    if (n_used > MAX_USED) then
+      call partition_fail('n_used exceeds fixed route capacity', ok)
+      return
+    end if
+    if (n_used > size(selected_ids) .or. n_used > size(selected_weights)) then
+      call partition_fail('selected route arrays are too small for n_used', ok)
+      return
+    end if
+    if (n_used > size(worker_local_ids, 1) .or. n_used > size(worker_wts, 1)) then
+      call partition_fail('worker output arrays are too short for n_used', ok)
+      return
+    end if
+    if (cfg%n_primary <= 0) then
+      call partition_fail('cfg%n_primary must be positive', ok)
+      return
+    end if
+    if (cfg%n_replicas < 0) then
+      call partition_fail('cfg%n_replicas must be non-negative', ok)
+      return
+    end if
+    if (cfg%n_total /= cfg%n_primary + cfg%n_replicas) then
+      call partition_fail('cfg%n_total must equal primary plus replicas', ok)
+      return
+    end if
+    if (n_expert <= 0) then
+      call partition_fail('n_expert must be positive', ok)
+      return
+    end if
+    if (cfg%n_primary * n_workers /= n_expert) then
+      call partition_fail('n_expert must equal cfg%n_primary * n_workers', ok)
+      return
+    end if
+    if (cfg%n_replicas > 0 .and. n_workers /= 8) then
+      call partition_fail('replica placement currently supports exactly 8 workers', ok)
+      return
+    end if
+
+    if (n_used == 0) then
+      if (present(ok)) ok = .true.
+      return
+    end if
 
     ! Build candidate lists for each expert
     do k = 1, n_used
+      if (selected_ids(k) < 1 .or. selected_ids(k) > n_expert) then
+        call partition_fail('selected expert id is out of range', ok)
+        return
+      end if
       eid = selected_ids(k) - 1  ! 0-based
       call get_expert_candidates(cfg, eid, n_workers, &
-           all_nc(k), all_cw(1, k), all_cl(1, k))
+           all_nc(k), all_cw(1, k), all_cl(1, k), cand_overflow)
+      if (cand_overflow .or. all_nc(k) > MAX_CANDS) then
+        call partition_fail('candidate list exceeds fixed capacity', ok)
+        return
+      end if
+      if (all_nc(k) < 1) then
+        call partition_fail('selected expert has no candidate worker', ok)
+        return
+      end if
       order(k) = k
     end do
 
@@ -208,6 +296,8 @@ contains
            all_cl(best_assign(k), orig_k)
       worker_wts(ns, all_cw(best_assign(k), orig_k)) = selected_weights(orig_k)
     end do
+
+    if (present(ok)) ok = .true.
 
   contains
 
@@ -239,20 +329,26 @@ contains
   end subroutine
 
   subroutine get_expert_candidates(cfg, eid, n_workers, &
-       n_cands, cand_w, cand_lid)
+       n_cands, cand_w, cand_lid, overflow)
     type(moe_config_t), intent(in) :: cfg
     integer, intent(in) :: eid, n_workers
     integer, intent(out) :: n_cands, cand_w(16), cand_lid(16)
+    logical, intent(out), optional :: overflow
 
     integer :: w, p, idx, lid
 
     n_cands = 0
+    if (present(overflow)) overflow = .false.
     p = eid / cfg%n_primary
     idx = mod(eid, cfg%n_primary)
 
     do w = 0, n_workers - 1
       if (w == p) then
         ! Primary
+        if (n_cands >= size(cand_w)) then
+          if (present(overflow)) overflow = .true.
+          cycle
+        end if
         n_cands = n_cands + 1
         cand_w(n_cands) = w + 1  ! 1-based PE
         cand_lid(n_cands) = idx
@@ -260,6 +356,10 @@ contains
         ! Check replica
         lid = moe_replica_local_id(eid, w, cfg%n_primary, cfg%n_replicas)
         if (lid >= 0) then
+          if (n_cands >= size(cand_w)) then
+            if (present(overflow)) overflow = .true.
+            cycle
+          end if
           n_cands = n_cands + 1
           cand_w(n_cands) = w + 1
           cand_lid(n_cands) = lid
