@@ -264,5 +264,66 @@ bench-moe: $(BUILDDIR)/bench_moe
 	  --bind-to socket --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/bench_moe
 
+# === Oracle ggml (CPU reference, upstream vierge) ===
+
+LLAMA_DIR    := /home/nicolas/llama.cpp
+GGML_LIBDIR  := $(LLAMA_DIR)/build-cpu/ggml/src
+GGML_LIBS    := $(GGML_LIBDIR)/libggml-cpu.a $(GGML_LIBDIR)/libggml-base.a \
+                $(GGML_LIBDIR)/libggml.a
+ORACLE_LINK  := $(GGML_LIBS) -lstdc++ -lm -lpthread -ldl -lgomp
+
+$(BUILDDIR)/ggml_oracle.o: $(TESTDIR)/oracle/ggml_oracle.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/test_oracle_sanity: $(BUILDDIR)/ggml_oracle.o \
+                                $(TESTDIR)/test_oracle_sanity.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@ $(ORACLE_LINK)
+
+$(BUILDDIR)/test_rmsnorm: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                          $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o \
+                          $(BUILDDIR)/attention.o $(BUILDDIR)/ggml_oracle.o \
+                          $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                          $(TESTDIR)/test_rmsnorm.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_rope: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                       $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o \
+                       $(BUILDDIR)/attention.o $(BUILDDIR)/ggml_oracle.o \
+                       $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                       $(TESTDIR)/test_rope.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+test-oracle: $(BUILDDIR)/test_oracle_sanity
+	$(BUILDDIR)/test_oracle_sanity
+
+$(BUILDDIR)/test_q8_quant: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                           $(BUILDDIR)/ggml_oracle.o \
+                           $(TESTDIR)/test_q8_quant.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_gemv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                       $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                       $(BUILDDIR)/ggml_oracle.o \
+                       $(BUILDDIR)/q8_gemv.cubin \
+                       $(TESTDIR)/test_gemv.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_layer_attn: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                             $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                             $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                             $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
+                             $(BUILDDIR)/ggml_oracle.o \
+                             $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                             $(TESTDIR)/test_layer_attn.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+test-unit-gpu: $(BUILDDIR)/test_rmsnorm $(BUILDDIR)/test_rope \
+               $(BUILDDIR)/test_q8_quant $(BUILDDIR)/test_gemv
+
+test-layer: $(BUILDDIR)/test_layer_attn
+
 clean:
 	rm -rf $(BUILDDIR)

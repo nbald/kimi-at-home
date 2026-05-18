@@ -1,0 +1,137 @@
+program test_rope
+  use cudafor
+  use ggml_oracle
+  use attention, only: rope_neox_k
+  implicit none
+
+  integer, parameter :: N_DIM = 64, N_HEADS = 1, STRIDE = 64
+  real(4) :: h_x(N_DIM), h_gpu(N_DIM), h_ref(N_DIM)
+  real(4), device :: d_x(N_DIM)
+  real(4) :: l2_diff, l2_ref, rel_err, maxerr
+  integer :: i, istat, pos, pass, fail
+  real(4), parameter :: FREQ_BASE = 50000.0
+  real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
+  real(4), parameter :: ATTN_FACTOR = 0.70627
+  real(4), parameter :: BETA_FAST = 32.0, BETA_SLOW = 1.0
+  integer, parameter :: N_CTX_ORIG = 4096
+
+  pass = 0; fail = 0
+
+  ! --- Test 1: pos=0 (identity modulo mscale) ---
+  do i = 1, N_DIM
+    h_x(i) = sin(real(i) * 0.3)
+  end do
+  d_x = h_x
+  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, FREQ_BASE)
+  istat = cudaDeviceSynchronize()
+  h_gpu = d_x
+
+  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, 0, FREQ_BASE, FREQ_SCALE, &
+       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+
+  l2_ref  = sqrt(sum(h_ref * h_ref))
+  l2_diff = sqrt(sum((h_gpu - h_ref)**2))
+  rel_err = l2_diff / max(l2_ref, 1.0e-10)
+  maxerr  = maxval(abs(h_gpu - h_ref))
+
+  write(*,'(a,es10.3,a,es10.3)') '  RoPE pos=0: rel_err=', rel_err, &
+       ' max_err=', maxerr
+  if (rel_err < 1.0e-5) then
+    write(*,'(a)') '  PASS  rope pos=0'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  rope pos=0'
+    write(*,'(a,4f10.6)') '    gpu:', h_gpu(1:4)
+    write(*,'(a,4f10.6)') '    ref:', h_ref(1:4)
+    fail = fail + 1
+  end if
+
+  ! --- Test 2: pos=5 (typical short prefill) ---
+  pos = 5
+  do i = 1, N_DIM
+    h_x(i) = sin(real(i) * 0.3)
+  end do
+  d_x = h_x
+  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  istat = cudaDeviceSynchronize()
+  h_gpu = d_x
+
+  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
+       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+
+  l2_ref  = sqrt(sum(h_ref * h_ref))
+  l2_diff = sqrt(sum((h_gpu - h_ref)**2))
+  rel_err = l2_diff / max(l2_ref, 1.0e-10)
+  maxerr  = maxval(abs(h_gpu - h_ref))
+
+  write(*,'(a,es10.3,a,es10.3)') '  RoPE pos=5: rel_err=', rel_err, &
+       ' max_err=', maxerr
+  if (rel_err < 1.0e-5) then
+    write(*,'(a)') '  PASS  rope pos=5'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  rope pos=5'
+    write(*,'(a,4f10.6)') '    gpu:', h_gpu(1:4)
+    write(*,'(a,4f10.6)') '    ref:', h_ref(1:4)
+    fail = fail + 1
+  end if
+
+  ! --- Test 3: pos=1000 (long context, interpolation active) ---
+  pos = 1000
+  do i = 1, N_DIM
+    h_x(i) = cos(real(i) * 0.15) * 0.5
+  end do
+  d_x = h_x
+  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  istat = cudaDeviceSynchronize()
+  h_gpu = d_x
+
+  call ref_rope_yarn_neox(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
+       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+
+  l2_ref  = sqrt(sum(h_ref * h_ref))
+  l2_diff = sqrt(sum((h_gpu - h_ref)**2))
+  rel_err = l2_diff / max(l2_ref, 1.0e-10)
+  maxerr  = maxval(abs(h_gpu - h_ref))
+
+  write(*,'(a,es10.3,a,es10.3)') '  RoPE pos=1000: rel_err=', rel_err, &
+       ' max_err=', maxerr
+  if (rel_err < 1.0e-4) then
+    write(*,'(a)') '  PASS  rope pos=1000'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  rope pos=1000'
+    write(*,'(a,4f10.6)') '    gpu:', h_gpu(1:4)
+    write(*,'(a,4f10.6)') '    ref:', h_ref(1:4)
+    write(*,'(a,4f10.6)') '    gpu mid:', h_gpu(17:20)
+    write(*,'(a,4f10.6)') '    ref mid:', h_ref(17:20)
+    fail = fail + 1
+  end if
+
+  ! --- Test 4: L2 norm preservation (rotation should preserve norm) ---
+  pos = 42
+  do i = 1, N_DIM
+    h_x(i) = real(i) * 0.01
+  end do
+  d_x = h_x
+  call rope_neox_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  istat = cudaDeviceSynchronize()
+  h_gpu = d_x
+
+  l2_ref = sqrt(sum(h_x * h_x))
+  rel_err = abs(sqrt(sum(h_gpu * h_gpu)) - l2_ref) / l2_ref
+
+  if (rel_err < 0.01) then
+    write(*,'(a,es10.3)') '  PASS  rope L2 preserve (rel=', rel_err
+    pass = pass + 1
+  else
+    write(*,'(a,es10.3)') '  FAIL  rope L2 preserve (rel=', rel_err
+    fail = fail + 1
+  end if
+
+  write(*,*)
+  write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &
+       ' fail / ', pass + fail
+  if (fail > 0) error stop 'ROPE TEST FAILED'
+  write(*,'(a)') 'ALL ROPE TESTS PASSED'
+end program test_rope

@@ -1,0 +1,98 @@
+program test_q8_quant
+  use cudafor
+  use iso_c_binding
+  use ggml_oracle
+  use gpu_gemv_q8, only: q8_1_quant_k
+  implicit none
+
+  integer, parameter :: N = 7168
+  integer, parameter :: NB = N / QK
+  real(4) :: h_x(N)
+  integer(1), allocatable, target :: h_ours(:), h_ref(:)
+  real(4), device :: d_x(N)
+  integer(1), device :: d_q(NB * int(BS_Q8_1))
+  type(c_ptr) :: ref_ptr
+  integer(c_int64_t) :: k64
+  integer :: i, ib, off_o, off_r, istat, pass, fail
+  integer :: max_qs_diff, n_qs_diff, qs_diff
+  real(4) :: scale_o, scale_r, sum_o, sum_r
+
+  pass = 0; fail = 0
+  call oracle_cpu_init()
+
+  ! Fill with realistic hidden-state-like data
+  do i = 1, N
+    h_x(i) = sin(real(i) * 0.013) * 1.5 + cos(real(i) * 0.0037) * 0.8
+  end do
+
+  ! --- GPU Q8_1 quantization ---
+  d_x = h_x
+  call q8_1_quant_k<<<NB, 32>>>(d_x, d_q, NB)
+  istat = cudaDeviceSynchronize()
+  allocate(h_ours(NB * int(BS_Q8_1)))
+  h_ours = d_q
+
+  ! --- CPU ggml Q8_1 quantization ---
+  allocate(h_ref(NB * int(BS_Q8_1)))
+  k64 = int(N, c_int64_t)
+  ref_ptr = c_loc(h_ref(1))
+  call oracle_quantize_q8_1(h_x, ref_ptr, k64)
+
+  ! --- Compare block by block ---
+  max_qs_diff = 0
+  n_qs_diff = 0
+  do ib = 1, NB
+    off_o = (ib - 1) * int(BS_Q8_1)
+    off_r = off_o
+
+    ! Compare qs values (bytes 5..36 in Q8_1 block)
+    do i = 1, QK
+      qs_diff = abs(int(h_ours(off_o + 4 + i)) - int(h_ref(off_r + 4 + i)))
+      if (qs_diff > max_qs_diff) max_qs_diff = qs_diff
+      if (qs_diff > 0) n_qs_diff = n_qs_diff + 1
+    end do
+  end do
+
+  write(*,'(a,i0,a,i0,a,i0)') '  Q8_1 quant: max_qs_diff=', max_qs_diff, &
+       ' n_qs_diff=', n_qs_diff, '/', NB * QK
+
+  if (max_qs_diff <= 1) then
+    write(*,'(a)') '  PASS  q8_1 quantize (max diff <= 1 LSB)'
+    pass = pass + 1
+  else
+    write(*,'(a,i0)') '  FAIL  q8_1 quantize (max diff = ', max_qs_diff
+    fail = fail + 1
+  end if
+
+  ! --- Test 2: Dequantize roundtrip quality ---
+  block
+    real(4) :: h_deq_ours(N), h_deq_ref(N), maxerr_rnd
+    integer(1), allocatable, target :: q8_0_buf(:)
+    type(c_ptr) :: q0_ptr
+
+    allocate(q8_0_buf(NB * int(BS_Q8_0)))
+    q0_ptr = c_loc(q8_0_buf(1))
+    call oracle_quantize_q8_0(h_x, q0_ptr, k64)
+    call oracle_dequantize_q8_0(q0_ptr, h_deq_ref, k64)
+
+    maxerr_rnd = maxval(abs(h_x - h_deq_ref))
+    write(*,'(a,f8.5)') '  Q8_0 roundtrip max_err=', maxerr_rnd
+
+    if (maxerr_rnd < 0.05) then
+      write(*,'(a)') '  PASS  q8_0 roundtrip'
+      pass = pass + 1
+    else
+      write(*,'(a)') '  FAIL  q8_0 roundtrip'
+      fail = fail + 1
+    end if
+    deallocate(q8_0_buf)
+  end block
+
+  deallocate(h_ours, h_ref)
+
+  write(*,*)
+  write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &
+       ' fail / ', pass + fail
+  if (fail > 0) error stop 'Q8 QUANT TEST FAILED'
+  write(*,'(a)') 'ALL Q8 QUANT TESTS PASSED'
+end program test_q8_quant

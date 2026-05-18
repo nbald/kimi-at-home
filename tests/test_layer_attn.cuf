@@ -1,0 +1,157 @@
+program test_layer_attn
+  use cudafor
+  use iso_c_binding
+  use ggml_oracle
+  use model, only: model_load, model_unload, model_t, model_tensor_ptr, &
+                   model_find_tensor
+  use attention, only: attn_layer_t, attn_load_layer, attn_free_layer, &
+                       attn_scratch_t, attn_scratch_alloc, attn_scratch_free, &
+                       attn_forward
+  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
+  implicit none
+
+  character(len=512) :: gguf_path
+  type(model_t) :: mdl
+  type(attn_layer_t) :: layer
+  type(attn_scratch_t) :: sc
+  integer :: n_embd, kv_lora_rank, kv_a_dim, out_dim
+  integer :: istat, i, pass, fail
+  integer(cuda_stream_kind) :: stream
+
+  real(4), allocatable :: h_input(:), h_output_gpu(:), h_output_ref(:)
+  real(4), allocatable :: h_normed(:), h_kv(:), h_kv_cmpr(:)
+  real(4), allocatable :: h_v_out(:), h_wo_out(:)
+  real(4), allocatable :: h_attn_norm(:), h_kv_a_norm(:)
+  real(4), device, allocatable :: d_input(:), d_output(:)
+  type(c_ptr) :: wkv_a_ptr, wv_b_ptr, wo_ptr
+  real(4) :: l2_gpu, l2_ref, l2_diff, rel_err
+
+  pass = 0; fail = 0
+  call oracle_cpu_init()
+
+  call get_command_argument(1, gguf_path)
+  if (len_trim(gguf_path) == 0) then
+    write(*,'(a)') 'Usage: test_layer_attn <shard1.gguf>'
+    error stop
+  end if
+
+  istat = cudaStreamCreate(stream)
+  call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
+  call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
+
+  mdl = model_load(trim(gguf_path))
+  call attn_load_layer(layer, mdl, 1)
+
+  if (.not. layer%loaded) then
+    write(*,'(a)') 'FAIL: layer 1 not loaded'
+    error stop
+  end if
+
+  n_embd = layer%n_embd
+  kv_lora_rank = layer%kv_lora_rank
+  kv_a_dim = kv_lora_rank + layer%qk_rope
+  out_dim = layer%out_dim
+
+  write(*,'(a,i0,a,i0,a,i0,a,i0)') '  Layer 1: n_embd=', n_embd, &
+       ' kv_lora=', kv_lora_rank, ' kv_a_dim=', kv_a_dim, &
+       ' out_dim=', out_dim
+
+  call attn_scratch_alloc(sc, layer%n_embd, layer%q_lora_rank, &
+       layer%q_full, kv_a_dim, layer%kv_lora_rank, layer%n_head, &
+       layer%out_dim, 32)
+
+  ! Create realistic input (dequantized embedding-like values)
+  allocate(h_input(n_embd), h_output_gpu(n_embd), h_output_ref(n_embd))
+  do i = 1, n_embd
+    h_input(i) = sin(real(i) * 0.013) * 0.5 + cos(real(i) * 0.0037) * 0.3
+  end do
+
+  ! ===== GPU path: attn_forward at pos=0, no KV cache =====
+  allocate(d_input(n_embd), d_output(n_embd))
+  d_input = h_input
+  call attn_forward(layer, d_input, d_output, 0, sc, stream)
+  istat = cudaStreamSynchronize(stream)
+  h_output_gpu = d_output
+
+  ! ===== CPU oracle path (pos=0, trivial attention) =====
+  ! At pos=0 with no KV cache, Q proj + wk_b absorption don't affect output.
+  ! Pipeline: rmsnorm → wkv_a → rmsnorm_kv → wv_b → wo → residual.
+
+  allocate(h_normed(n_embd), h_kv(kv_a_dim), h_kv_cmpr(kv_lora_rank))
+  allocate(h_v_out(out_dim), h_wo_out(n_embd))
+  allocate(h_attn_norm(n_embd), h_kv_a_norm(kv_lora_rank))
+
+  ! Load norm weights to host
+  block
+    real(4), device, allocatable :: d_tmp(:)
+    allocate(d_tmp(n_embd))
+    d_tmp = layer%d_attn_norm
+    h_attn_norm = d_tmp
+    deallocate(d_tmp)
+    allocate(d_tmp(kv_lora_rank))
+    d_tmp = layer%d_kv_a_norm
+    h_kv_a_norm = d_tmp
+    deallocate(d_tmp)
+  end block
+
+  ! 1. RMSNorm
+  call ref_rmsnorm(h_input, h_attn_norm, h_normed, n_embd, 1.0e-5)
+
+  ! 2. wkv_a GEMV: normed → kv [kv_a_dim = 576]
+  wkv_a_ptr = model_tensor_ptr(mdl, 'blk.1.attn_kv_a_mqa.weight')
+  call ref_gemv_q8_0(wkv_a_ptr, kv_a_dim, n_embd, h_normed, h_kv)
+
+  ! 3. RMSNorm on kv_cmpr part only (first kv_lora_rank=512 dims)
+  call ref_rmsnorm(h_kv(1:kv_lora_rank), h_kv_a_norm, h_kv_cmpr, &
+       kv_lora_rank, 1.0e-5)
+
+  ! 4. wv_b GEMV: kv_cmpr → v_out [out_dim = 8192]
+  wv_b_ptr = model_tensor_ptr(mdl, 'blk.1.attn_v_b.weight')
+  call ref_gemv_q8_0(wv_b_ptr, out_dim, kv_lora_rank, h_kv_cmpr, h_v_out)
+
+  ! 5. wo GEMV: v_out → wo_out [n_embd = 7168]
+  wo_ptr = model_tensor_ptr(mdl, 'blk.1.attn_output.weight')
+  call ref_gemv_q8_0(wo_ptr, n_embd, out_dim, h_v_out, h_wo_out)
+
+  ! 6. Residual
+  h_output_ref = h_input + h_wo_out
+
+  ! ===== Compare =====
+  l2_gpu  = sqrt(sum(h_output_gpu * h_output_gpu))
+  l2_ref  = sqrt(sum(h_output_ref * h_output_ref))
+  l2_diff = sqrt(sum((h_output_gpu - h_output_ref)**2))
+  rel_err = l2_diff / max(l2_ref, 1.0e-10)
+
+  write(*,'(a,f10.4,a,f10.4)') '  L2 gpu=', l2_gpu, ' ref=', l2_ref
+  write(*,'(a,es10.3,a,es10.3)') '  rel_err=', rel_err, &
+       ' max_err=', maxval(abs(h_output_gpu - h_output_ref))
+  write(*,'(a,4f12.6)') '  gpu:', h_output_gpu(1:4)
+  write(*,'(a,4f12.6)') '  ref:', h_output_ref(1:4)
+
+  if (rel_err < 0.005) then
+    write(*,'(a)') '  PASS  layer_attn (rel < 0.5%)'
+    pass = pass + 1
+  else if (rel_err < 0.02) then
+    write(*,'(a,es10.3)') '  WARN  layer_attn Q8 noise (rel=', rel_err
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  layer_attn'
+    fail = fail + 1
+  end if
+
+  ! Cleanup
+  deallocate(h_input, h_output_gpu, h_output_ref)
+  deallocate(h_normed, h_kv, h_kv_cmpr, h_v_out, h_wo_out)
+  deallocate(h_attn_norm, h_kv_a_norm)
+  deallocate(d_input, d_output)
+  call attn_scratch_free(sc)
+  call attn_free_layer(layer)
+  call model_unload(mdl)
+  istat = cudaStreamDestroy(stream)
+
+  write(*,*)
+  write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &
+       ' fail / ', pass + fail
+  if (fail > 0) error stop 'LAYER ATTN TEST FAILED'
+  write(*,'(a)') 'ALL LAYER ATTN TESTS PASSED'
+end program test_layer_attn

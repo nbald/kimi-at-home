@@ -1,0 +1,115 @@
+program test_gemv
+  use cudafor
+  use iso_c_binding
+  use ggml_oracle
+  use model, only: model_load, model_unload, model_t, model_tensor_ptr, &
+                   model_find_tensor, model_tensor_dims
+  use gpu_launch, only: gpu_launch_gemv_s, gpu_launch_init
+  use gpu_gemv_q8, only: q8_1_quant_k
+  implicit none
+
+  integer, parameter :: QK8 = 32, BB1 = 36
+  character(len=512) :: gguf_path
+  type(model_t) :: mdl
+  integer :: istat, i, j, pass, fail
+  integer(cuda_stream_kind) :: stream
+
+  pass = 0; fail = 0
+  call oracle_cpu_init()
+  istat = cudaStreamCreate(stream)
+  call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
+
+  call get_command_argument(1, gguf_path)
+  if (len_trim(gguf_path) == 0) then
+    write(*,'(a)') 'Usage: test_gemv <shard1.gguf>'
+    error stop
+  end if
+
+  mdl = model_load(trim(gguf_path))
+
+  do j = 1, 2
+    block
+      character(len=64) :: tname
+      integer :: rows, cols, nb, ti
+      integer(8) :: dims(4)
+      type(c_ptr) :: w_cptr
+      integer(1), pointer :: w_raw(:)
+      integer(8) :: nbytes
+
+      real(4), allocatable :: h_x(:), h_y_gpu(:), h_y_ref(:)
+      integer(1), device, allocatable :: d_w(:), d_q8(:)
+      real(4), device, allocatable :: d_x(:), d_y(:)
+      real(4) :: l2_gpu, l2_ref, l2_diff, rel_err
+
+      if (j == 1) then
+        tname = 'blk.0.attn_q_a.weight'
+      else
+        tname = 'blk.0.attn_output.weight'
+      end if
+
+      ti = model_find_tensor(mdl, trim(tname))
+      if (ti == 0) then
+        write(*,'(a,a)') '  SKIP  not found: ', trim(tname)
+        cycle
+      end if
+
+      dims = model_tensor_dims(mdl, ti)
+      cols = int(dims(1))
+      rows = int(dims(2))
+      nb = cols / QK8
+      nbytes = int(rows, 8) * int(nb, 8) * 34_8
+
+      w_cptr = model_tensor_ptr(mdl, trim(tname))
+      call c_f_pointer(w_cptr, w_raw, [nbytes])
+
+      allocate(h_x(cols), h_y_gpu(rows), h_y_ref(rows))
+      do i = 1, cols
+        h_x(i) = sin(real(i) * 0.01) * 0.5
+      end do
+
+      allocate(d_w(nbytes), d_q8(nb * BB1), d_x(cols), d_y(rows))
+      d_w = w_raw(1:nbytes)
+      d_x = h_x
+      call q8_1_quant_k<<<nb, 32, 0, stream>>>(d_x, d_q8, nb)
+      call gpu_launch_gemv_s(d_w, d_q8, d_y, nb, rows, stream)
+      istat = cudaStreamSynchronize(stream)
+      h_y_gpu = d_y
+
+      call ref_gemv_q8_0(w_cptr, rows, cols, h_x, h_y_ref)
+
+      l2_gpu  = sqrt(sum(h_y_gpu * h_y_gpu))
+      l2_ref  = sqrt(sum(h_y_ref * h_y_ref))
+      l2_diff = sqrt(sum((h_y_gpu - h_y_ref)**2))
+      rel_err = l2_diff / max(l2_ref, 1.0e-10)
+
+      write(*,'(a,a,a,i0,a,i0,a)') '  GEMV ', trim(tname), &
+           ' [', cols, 'x', rows, ']'
+      write(*,'(a,f10.4,a,f10.4,a,es10.3)') '    L2 gpu=', l2_gpu, &
+           ' ref=', l2_ref, ' rel_err=', rel_err
+      write(*,'(a,4f12.6)') '    gpu:', h_y_gpu(1:4)
+      write(*,'(a,4f12.6)') '    ref:', h_y_ref(1:4)
+
+      if (rel_err < 0.001) then
+        write(*,'(a)') '  PASS  (rel < 0.1%)'
+        pass = pass + 1
+      else if (rel_err < 0.01) then
+        write(*,'(a)') '  WARN  (rel < 1%, Q8 noise)'
+        pass = pass + 1
+      else
+        write(*,'(a)') '  FAIL'
+        fail = fail + 1
+      end if
+
+      deallocate(h_x, h_y_gpu, h_y_ref, d_w, d_q8, d_x, d_y)
+    end block
+  end do
+
+  call model_unload(mdl)
+  istat = cudaStreamDestroy(stream)
+
+  write(*,*)
+  write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &
+       ' fail / ', pass + fail
+  if (fail > 0) error stop 'GEMV TEST FAILED'
+  write(*,'(a)') 'ALL GEMV TESTS PASSED'
+end program test_gemv
