@@ -280,15 +280,10 @@ SKIP_FINAL_SUM:
     mov.f32 old_max, kq_max;
     max.f32 kq_max, kq_max, score;
 
-    // rescale = exp(old_max - new_max)
-    sub.f32 rescale, old_max, kq_max;
-    // Clamp to avoid exp underflow for very negative values
+    // rescale = exp(old_max - kq_max); ex2.approx is base-2, so scale by log2(e).
+    // Clamp to avoid exp underflow for very negative values.
     .reg .f32 neg_80;
     mov.f32 neg_80, 0fC2A00000;  // -80.0
-    max.f32 rescale, rescale, neg_80;
-    ex2.approx.f32 rescale, rescale;  // exp2, need to convert: exp(x) = exp2(x/ln2)
-    // Actually: exp(x) = exp2(x * 1.4426950408) = exp2(x * log2(e))
-    // Fix: rescale = exp(old_max - kq_max)
     sub.f32 rescale, old_max, kq_max;
     mul.f32 rescale, rescale, 0f3FB8AA3B;  // * log2(e) = 1.4426950408
     max.f32 rescale, rescale, neg_80;
