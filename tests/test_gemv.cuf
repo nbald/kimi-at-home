@@ -7,6 +7,7 @@ program test_gemv
                    model_find_tensor, model_tensor_dims
   use gpu_launch, only: gpu_launch_gemv_s, gpu_launch_init
   use gpu_gemv_q8, only: q8_1_quant_k
+  use utils, only: get_bindir
   implicit none
 
   integer, parameter :: QK8 = 32, BB1 = 36
@@ -18,7 +19,7 @@ program test_gemv
   pass = 0; fail = 0
   call oracle_cpu_init()
   call cuda_check(cudaStreamCreate(stream), 'test_gemv stream create')
-  call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
 
   call get_command_argument(1, gguf_path)
   if (len_trim(gguf_path) == 0) then

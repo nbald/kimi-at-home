@@ -4,6 +4,7 @@ program bench_ggml_vs_ours
   use iso_c_binding
   use gpu_gemv_q8, only: q8_1_quant_k, QK, BB1
   use gpu_launch, only: gpu_launch_init, gpu_launch_gemv
+  use utils, only: get_bindir
   implicit none
 
   integer, parameter :: BB0 = 34
@@ -32,7 +33,7 @@ program bench_ggml_vs_ours
     real(4), device :: dummy(1)
     dummy(1) = 0.0
   end block
-  call gpu_launch_init('build/q8_gemv.cubin')
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
 
   write(*,'(a)') '=== Our PTX cubin Q8_0 GEMV on V100 ==='
 

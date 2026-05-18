@@ -9,6 +9,7 @@ program test_layer_attn
                        attn_scratch_t, attn_scratch_alloc, attn_scratch_free, &
                        attn_forward
   use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
+  use utils, only: get_bindir
   implicit none
 
   character(len=512) :: gguf_path
@@ -37,8 +38,8 @@ program test_layer_attn
   end if
 
   call cuda_check(cudaStreamCreate(stream), 'test_layer_attn stream create')
-  call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
-  call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
+  call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
 
   mdl = model_load(trim(gguf_path))
   call attn_load_layer(layer, mdl, 1)

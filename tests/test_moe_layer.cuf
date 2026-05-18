@@ -23,7 +23,7 @@ program test_moe_layer
   use gpu_gemv_q8, only: q8_1_quant_k
   use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init, gpu_launch_gemv_s
   use ggml_oracle
-  use utils, only: stdout_line_buffered
+  use utils, only: stdout_line_buffered, get_bindir
   !$ use omp_lib
   implicit none
 
@@ -95,8 +95,8 @@ contains
     pass = 0; fail = 0
     call oracle_cpu_init()
     call cuda_check(cudaSetDevice(1), 'test_moe_layer cudaSetDevice')
-    call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
-    call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
+    call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
+    call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
 
     call engine_load(eng, mdl)
     call engine_load_moe(eng, n_workers, mdl%params, MAX_CTX)

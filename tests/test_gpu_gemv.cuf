@@ -9,6 +9,7 @@ program test_gpu_gemv
                         gpu_launch_cleanup
   use quant, only: q8_0_matvec_f32, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES, &
                    fp16_to_real32_bits
+  use utils, only: get_bindir
   implicit none
 
   call test_synthetic()
@@ -151,7 +152,7 @@ contains
         call q8_1_quant_k<<<nb_ptx, 32>>>(d_x, d_qtmp, nb_ptx)
         call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv ptx quant sync')
 
-        call gpu_launch_init('build/q8_gemv.cubin')
+        call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
         d_y = 0.0
         call gpu_launch_gemv(d_w, d_qtmp, d_y, nb_ptx, N_ROWS)
         call cuda_check(cudaDeviceSynchronize(), 'test_gpu_gemv ptx gemv sync')
@@ -256,7 +257,7 @@ contains
         call q8_0_gemv_kernel_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 2000, ms_2k)
         write(*, '(a,f8.3,a,f8.2,a)') '  big Fortran+PTXfn:  ', ms_2k, ' ms  bw=', &
           real(big_bytes) / (ms_2k * 1.0e6), ' GB/s'
-        call gpu_launch_init('build/q8_gemv.cubin')
+        call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
         call gpu_launch_gemv_bench(d_bw, d_bx, d_by, BIG_COLS, BIG_ROWS, 2000, ms_ptx)
         write(*, '(a,f8.3,a,f8.2,a)') '  big driver API PTX: ', ms_ptx, ' ms  bw=', &
           real(big_bytes) / (ms_ptx * 1.0e6), ' GB/s'
