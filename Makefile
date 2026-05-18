@@ -386,6 +386,22 @@ $(BUILDDIR)/test_gemv: $(BUILDDIR)/utils.o \
                        $(TESTDIR)/test_gemv.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
+$(BUILDDIR)/test_dense_ffn: $(BUILDDIR)/utils.o \
+                            $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                            $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
+                            $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                            $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o \
+                            $(BUILDDIR)/engine_cache.o \
+                            $(BUILDDIR)/cuda_checks.o \
+                            $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                            $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
+                            $(BUILDDIR)/attention.o $(BUILDDIR)/infer.o \
+                            $(BUILDDIR)/ggml_oracle.o \
+                            $(BUILDDIR)/q8_gemv.cubin \
+                            $(TESTDIR)/test_dense_ffn.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) \
+	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) $(ORACLE_LINK) -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_layer_attn: $(BUILDDIR)/utils.o \
                              $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                              $(BUILDDIR)/cuda_checks.o \
@@ -398,7 +414,8 @@ $(BUILDDIR)/test_layer_attn: $(BUILDDIR)/utils.o \
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
 test-unit-gpu: $(BUILDDIR)/test_rmsnorm $(BUILDDIR)/test_rope \
-               $(BUILDDIR)/test_q8_quant $(BUILDDIR)/test_gemv
+               $(BUILDDIR)/test_q8_quant $(BUILDDIR)/test_gemv \
+               $(BUILDDIR)/test_dense_ffn
 
 $(BUILDDIR)/test_attn_kv: $(BUILDDIR)/utils.o \
                           $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
@@ -435,7 +452,8 @@ CORE_SMOKE_BINS := $(BUILDDIR)/test_oracle_sanity \
                    $(BUILDDIR)/test_rope \
                    $(BUILDDIR)/test_attn \
                    $(BUILDDIR)/test_attn_kv \
-                   $(BUILDDIR)/test_gemv
+                   $(BUILDDIR)/test_gemv \
+                   $(BUILDDIR)/test_dense_ffn
 
 smoke-core:
 	@if [ "$$(hostname -s)" = "gpu-5" ] || [ "$$(hostname)" = "$(GPU_HOST)" ]; then \
@@ -457,6 +475,7 @@ smoke-core-run:
 	$(BUILDDIR)/test_attn "$(GGUF)"
 	$(BUILDDIR)/test_attn_kv "$(GGUF)"
 	$(BUILDDIR)/test_gemv "$(GGUF)"
+	$(BUILDDIR)/test_dense_ffn "$(GGUF)"
 
 clean:
 	rm -rf $(BUILDDIR)

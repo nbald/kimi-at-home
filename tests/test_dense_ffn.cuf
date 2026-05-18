@@ -1,0 +1,172 @@
+! test_dense_ffn.cuf -- GPU dense FFN block 0 against a GGML CPU oracle.
+program test_dense_ffn
+  use cudafor
+  use cuda_checks, only: cuda_check
+  use iso_c_binding
+  use iso_fortran_env, only: int8, int64, real32
+  use model, only: model_t, model_load, model_unload, model_tensor_ptr, &
+                   model_find_tensor, model_tensor_dims
+  use infer, only: engine_t, engine_dense_ffn0, engine_free
+  use gpu_gemv_q8, only: BB1
+  use gpu_launch, only: gpu_launch_init
+  use ggml_oracle
+  use utils, only: get_bindir
+  implicit none
+
+  integer, parameter :: QK8 = 32
+  integer, parameter :: Q8_0_BYTES = 34
+
+  character(len=512) :: gguf_path
+  type(model_t) :: mdl
+  type(engine_t) :: eng
+  integer :: n_embd, n_ff
+  real(real32), allocatable :: h_input(:), h_gpu(:), h_ref(:), h_ffn_norm(:)
+  real(real32), device, allocatable :: d_hidden(:)
+  real(real32) :: l2_gpu, l2_ref, l2_diff, rel_err, max_err
+  integer :: i
+
+  call oracle_cpu_init()
+  call cuda_check(cudaStreamCreate(eng%stream), 'test_dense_ffn cudaStreamCreate')
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
+
+  call get_command_argument(1, gguf_path)
+  if (len_trim(gguf_path) == 0) then
+    write(*,'(a)') 'Usage: test_dense_ffn <shard1.gguf>'
+    error stop
+  end if
+
+  mdl = model_load(trim(gguf_path))
+  if (mdl%params%dense_lead < 1) then
+    write(*,'(a,i0)') 'FAIL: expected at least one dense lead layer, got ', &
+         mdl%params%dense_lead
+    error stop
+  end if
+
+  n_embd = mdl%params%n_embd
+  n_ff = mdl%params%n_ff_dense
+  call init_dense_engine()
+
+  allocate(h_input(n_embd), h_gpu(n_embd), h_ref(n_embd), d_hidden(n_embd))
+  do i = 1, n_embd
+    h_input(i) = sin(real(i, real32) * 0.011_real32) * 0.40_real32 + &
+         cos(real(i, real32) * 0.0031_real32) * 0.25_real32
+  end do
+
+  d_hidden = h_input
+  call engine_dense_ffn0(eng, d_hidden)
+  call cuda_check(cudaStreamSynchronize(eng%stream), 'test_dense_ffn dense sync')
+  h_gpu = d_hidden
+
+  call cpu_dense_ref(h_input, h_ref)
+
+  l2_gpu  = sqrt(sum(h_gpu * h_gpu))
+  l2_ref  = sqrt(sum(h_ref * h_ref))
+  l2_diff = sqrt(sum((h_gpu - h_ref) * (h_gpu - h_ref)))
+  rel_err = l2_diff / max(l2_ref, 1.0e-10_real32)
+  max_err = maxval(abs(h_gpu - h_ref))
+
+  write(*,'(a,i0,a,i0,a)') '=== test_dense_ffn: blk.0 dense FFN [', &
+       n_embd, ' -> ', n_ff, '] ==='
+  write(*,'(a,f10.4,a,f10.4)') '  L2 gpu=', l2_gpu, ' ref=', l2_ref
+  write(*,'(a,es10.3,a,es10.3)') '  rel_err=', rel_err, ' max_err=', max_err
+  write(*,'(a,4f12.6)') '  gpu:', h_gpu(1:4)
+  write(*,'(a,4f12.6)') '  ref:', h_ref(1:4)
+
+  if (rel_err < 0.01_real32) then
+    write(*,'(a)') 'PASS dense FFN blk.0 oracle (rel < 1%)'
+  else
+    write(*,'(a)') 'FAIL dense FFN blk.0 oracle'
+    error stop
+  end if
+
+  deallocate(d_hidden, h_input, h_gpu, h_ref)
+  call engine_free(eng)
+  call cuda_check(cudaStreamDestroy(eng%stream), 'test_dense_ffn cudaStreamDestroy')
+  call model_unload(mdl)
+
+contains
+
+  subroutine init_dense_engine()
+    type(c_ptr) :: p
+    real(real32), pointer :: norm_p(:)
+
+    eng%n_embd = n_embd
+    eng%n_ff_dense = n_ff
+    eng%nb_embd = n_embd / QK8
+    eng%nb_ff_dense = n_ff / QK8
+
+    p = model_tensor_ptr(mdl, 'blk.0.ffn_norm.weight')
+    if (.not. c_associated(p)) error stop 'blk.0.ffn_norm.weight not found'
+    call c_f_pointer(p, norm_p, [n_embd])
+    allocate(h_ffn_norm(n_embd))
+    h_ffn_norm = norm_p
+    allocate(eng%d_ffn_norm(n_embd))
+    eng%d_ffn_norm = h_ffn_norm
+
+    call load_dense_weight('blk.0.ffn_gate.weight', n_embd, n_ff, eng%d_dense_gate)
+    call load_dense_weight('blk.0.ffn_up.weight',   n_embd, n_ff, eng%d_dense_up)
+    call load_dense_weight('blk.0.ffn_down.weight', n_ff, n_embd, eng%d_dense_down)
+
+    allocate(eng%d_norm_buf(n_embd))
+    allocate(eng%d_q8_norm(eng%nb_embd * BB1))
+    allocate(eng%d_q8_dense_inter(eng%nb_ff_dense * BB1))
+    allocate(eng%d_dense_g_out(n_ff), eng%d_dense_u_out(n_ff))
+    allocate(eng%d_dense_inter(n_ff), eng%d_dense_out(n_embd))
+  end subroutine
+
+  subroutine load_dense_weight(name, cols, rows, d_weight)
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: cols, rows
+    integer(int8), device, allocatable, intent(inout) :: d_weight(:)
+    integer :: ti
+    integer(int64) :: dims(4), nbytes
+    type(c_ptr) :: p
+    integer(int8), pointer :: raw(:)
+
+    ti = model_find_tensor(mdl, name)
+    if (ti == 0) then
+      write(*,'(a,a)') 'FAIL: tensor not found: ', trim(name)
+      error stop
+    end if
+    dims = model_tensor_dims(mdl, ti)
+    if (dims(1) /= int(cols, int64) .or. dims(2) /= int(rows, int64)) then
+      write(*,'(a,a,a,i0,a,i0,a,i0,a,i0)') 'FAIL: tensor dims for ', &
+           trim(name), ': got [', dims(1), 'x', dims(2), '], expected [', &
+           cols, 'x', rows, ']'
+      error stop
+    end if
+
+    nbytes = int(rows, int64) * int(cols / QK8, int64) * int(Q8_0_BYTES, int64)
+    p = model_tensor_ptr(mdl, name)
+    if (.not. c_associated(p)) error stop 'dense weight pointer is null'
+    call c_f_pointer(p, raw, [nbytes])
+    allocate(d_weight(int(nbytes)))
+    d_weight = raw
+  end subroutine
+
+  subroutine cpu_dense_ref(x, y)
+    real(real32), intent(in) :: x(:)
+    real(real32), intent(out) :: y(:)
+    real(real32), allocatable :: normed(:), gate(:), up(:), inter(:), down(:)
+    type(c_ptr) :: gate_p, up_p, down_p
+    integer :: j
+
+    allocate(normed(n_embd), gate(n_ff), up(n_ff), inter(n_ff), down(n_embd))
+    call ref_rmsnorm(x, h_ffn_norm, normed, n_embd, 1.0e-5_real32)
+
+    gate_p = model_tensor_ptr(mdl, 'blk.0.ffn_gate.weight')
+    up_p   = model_tensor_ptr(mdl, 'blk.0.ffn_up.weight')
+    down_p = model_tensor_ptr(mdl, 'blk.0.ffn_down.weight')
+    call ref_gemv_q8_0(gate_p, n_ff, n_embd, normed, gate)
+    call ref_gemv_q8_0(up_p,   n_ff, n_embd, normed, up)
+
+    do j = 1, n_ff
+      inter(j) = up(j) * gate(j) / (1.0_real32 + exp(-gate(j)))
+    end do
+    call ref_gemv_q8_0(down_p, n_embd, n_ff, inter, down)
+    y = x + down
+
+    deallocate(normed, gate, up, inter, down)
+  end subroutine
+
+end program test_dense_ffn

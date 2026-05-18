@@ -74,7 +74,7 @@ module infer
 
   public :: engine_load, engine_load_moe, engine_free
   public :: embed_token, engine_decode_attn, engine_lm_head
-  public :: engine_decode_token, engine_generate
+  public :: engine_dense_ffn0, engine_decode_token, engine_generate
 
 contains
 
@@ -374,7 +374,6 @@ contains
          engine_cache_validate_header
     use model, only: model_params_t
     use fmmap, only: mmap_t, mmap_open_populate
-    use quant, only: Q8_0_BLOCK_BYTES
     type(engine_t), intent(inout) :: eng
     integer, intent(in) :: n_workers, max_ctx
     type(model_params_t), intent(in) :: params
@@ -495,8 +494,8 @@ contains
     allocate(eng%d_shexp_gate(eng%shexp_gu_bytes * n_moe_layers)); eng%d_shexp_gate = lsg
     allocate(eng%d_shexp_up(eng%shexp_gu_bytes * n_moe_layers)); eng%d_shexp_up = lsu
     allocate(eng%d_shexp_down(eng%shexp_d_bytes * n_moe_layers)); eng%d_shexp_down = lsd
-    allocate(eng%d_q8_norm(eng%nb_embd * Q8_0_BLOCK_BYTES))
-    allocate(eng%d_q8_inter(eng%nb_ff * Q8_0_BLOCK_BYTES))
+    allocate(eng%d_q8_norm(eng%nb_embd * BB1))
+    allocate(eng%d_q8_inter(eng%nb_ff * BB1))
     allocate(eng%d_shexp_g_out(n_ff), eng%d_shexp_u_out(n_ff))
     allocate(eng%d_shexp_inter(n_ff), eng%d_shexp_out(eng%n_embd))
     call cuda_check(cudaStreamCreate(eng%shexp_stream), 'engine_load_moe shexp cudaStreamCreate')
@@ -504,7 +503,7 @@ contains
     allocate(eng%d_dense_gate(dense_gu_bytes)); eng%d_dense_gate = ldg
     allocate(eng%d_dense_up(dense_gu_bytes)); eng%d_dense_up = ldu
     allocate(eng%d_dense_down(dense_d_bytes)); eng%d_dense_down = ldd
-    allocate(eng%d_q8_dense_inter(eng%nb_ff_dense * Q8_0_BLOCK_BYTES))
+    allocate(eng%d_q8_dense_inter(eng%nb_ff_dense * BB1))
     allocate(eng%d_dense_g_out(n_ff_dense), eng%d_dense_u_out(n_ff_dense))
     allocate(eng%d_dense_inter(n_ff_dense), eng%d_dense_out(eng%n_embd))
     write(*,'(a)') '  GPU MoE/FFN weights loaded from /dev/shm'
@@ -522,6 +521,33 @@ contains
     allocate(eng%h_norm(eng%n_embd))
 
     eng%moe_loaded = .true.
+  end subroutine
+
+  ! Dense leading FFN used by DeepSeek2/Kimi block 0:
+  ! hidden += down(silu(gate(rmsnorm(hidden))) * up(rmsnorm(hidden))).
+  subroutine engine_dense_ffn0(eng, d_hidden)
+    use gpu_launch, only: gpu_launch_gemv_s
+    type(engine_t), intent(inout) :: eng
+    real(4), device, intent(inout) :: d_hidden(*)
+    integer :: blks
+
+    blks = (eng%n_embd + 255) / 256
+    call rms_norm_k<<<1,256,0,eng%stream>>>(d_hidden, eng%d_ffn_norm(1), &
+         eng%d_norm_buf, eng%n_embd)
+    call q8_1_quant_k<<<eng%nb_embd,32,0,eng%stream>>>( &
+         eng%d_norm_buf, eng%d_q8_norm, eng%nb_embd)
+    call gpu_launch_gemv_s(eng%d_dense_gate, eng%d_q8_norm, eng%d_dense_g_out, &
+         eng%nb_embd, eng%n_ff_dense, eng%stream)
+    call gpu_launch_gemv_s(eng%d_dense_up, eng%d_q8_norm, eng%d_dense_u_out, &
+         eng%nb_embd, eng%n_ff_dense, eng%stream)
+    call silu_mul_k<<<(eng%n_ff_dense+255)/256,256,0,eng%stream>>>( &
+         eng%d_dense_g_out, eng%d_dense_u_out, eng%d_dense_inter, eng%n_ff_dense)
+    call q8_1_quant_k<<<eng%nb_ff_dense,32,0,eng%stream>>>( &
+         eng%d_dense_inter, eng%d_q8_dense_inter, eng%nb_ff_dense)
+    call gpu_launch_gemv_s(eng%d_dense_down, eng%d_q8_dense_inter, eng%d_dense_out, &
+         eng%nb_ff_dense, eng%n_embd, eng%stream)
+    call vec_iadd_k<<<blks,256,0,eng%stream>>>(d_hidden, eng%d_dense_out, eng%n_embd)
+    call cuda_check_last('engine_dense_ffn0 launch')
   end subroutine
 
   ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE).
@@ -554,20 +580,7 @@ contains
     if (pos <= 1) then
       call dump_d('attn0', eng%d_ping, eng%n_embd, eng%stream)
     end if
-    call rms_norm_k<<<1,256,0,eng%stream>>>(eng%d_ping, eng%d_ffn_norm(1), eng%d_norm_buf, eng%n_embd)
-    call q8_1_quant_k<<<eng%nb_embd,32,0,eng%stream>>>(eng%d_norm_buf, eng%d_q8_norm, eng%nb_embd)
-    call gpu_launch_gemv_s(eng%d_dense_gate, eng%d_q8_norm, eng%d_dense_g_out, &
-         eng%nb_embd, eng%n_ff_dense, eng%stream)
-    call gpu_launch_gemv_s(eng%d_dense_up, eng%d_q8_norm, eng%d_dense_u_out, &
-         eng%nb_embd, eng%n_ff_dense, eng%stream)
-    call silu_mul_k<<<(eng%n_ff_dense+255)/256,256,0,eng%stream>>>( &
-         eng%d_dense_g_out, eng%d_dense_u_out, eng%d_dense_inter, eng%n_ff_dense)
-    call q8_1_quant_k<<<eng%nb_ff_dense,32,0,eng%stream>>>( &
-         eng%d_dense_inter, eng%d_q8_dense_inter, eng%nb_ff_dense)
-    call gpu_launch_gemv_s(eng%d_dense_down, eng%d_q8_dense_inter, eng%d_dense_out, &
-         eng%nb_ff_dense, eng%n_embd, eng%stream)
-    call vec_iadd_k<<<blks,256,0,eng%stream>>>(eng%d_ping, eng%d_dense_out, eng%n_embd)
-    call cuda_check_last('engine_decode_token dense ffn launch')
+    call engine_dense_ffn0(eng, eng%d_ping)
     if (pos <= 1) then
       call dump_d('ffn0', eng%d_ping, eng%n_embd, eng%stream)
     end if
