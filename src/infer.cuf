@@ -369,9 +369,12 @@ contains
 
   ! Load MoE/FFN GPU state from /dev/shm engine cache + allocate KV caches
   subroutine engine_load_moe(eng, n_workers, params, max_ctx)
+    use engine_cache, only: engine_cache_layout_t, ENGINE_CACHE_HEADER_SIZE, &
+         ENGINE_CACHE_HEADER_WORDS, engine_cache_layout_from_params, &
+         engine_cache_validate_header
     use model, only: model_params_t
     use fmmap, only: mmap_t, mmap_open_populate
-    use quant, only: Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
+    use quant, only: Q8_0_BLOCK_BYTES
     type(engine_t), intent(inout) :: eng
     integer, intent(in) :: n_workers, max_ctx
     type(model_params_t), intent(in) :: params
@@ -384,12 +387,32 @@ contains
     integer(c_intptr_t) :: ba
     type(c_ptr) :: cp
     integer(int8), pointer :: lsg(:), lsu(:), lsd(:), ldg(:), ldu(:), ldd(:)
+    integer(int64), pointer :: hdr_i64(:)
     real(real32), pointer :: lfn(:), lgi(:), lep(:)
+    type(engine_cache_layout_t) :: layout
+    logical :: ok
+    character(len=256) :: reason
     character(len=*), parameter :: ENG_SHM = '/dev/shm/kimi-engine.bin'
+
+    call engine_cache_layout_from_params(params, layout, ok, reason)
+    if (.not. ok) then
+      write(error_unit,'(a,a)') 'engine_load_moe: invalid engine cache layout: ', trim(reason)
+      error stop 1
+    end if
+    if (eng%n_embd /= 0 .and. eng%n_embd /= layout%n_embd) then
+      write(error_unit,'(a,i0,a,i0)') 'engine_load_moe: engine/model n_embd mismatch: ', &
+           eng%n_embd, ' vs ', layout%n_embd
+      error stop 1
+    end if
+    if (eng%n_layers /= 0 .and. eng%n_layers /= layout%n_layers) then
+      write(error_unit,'(a,i0,a,i0)') 'engine_load_moe: engine/model n_layers mismatch: ', &
+           eng%n_layers, ' vs ', layout%n_layers
+      error stop 1
+    end if
 
     n_expert = params%n_expert
     n_used = params%n_expert_used
-    n_moe_layers = params%n_layer - params%dense_lead
+    n_moe_layers = layout%n_moe_layers
     n_ff = params%n_ff_exp
     n_ff_dense = params%n_ff_dense
     scaling = params%routed_scaling_factor
@@ -402,20 +425,31 @@ contains
     eng%n_ff_dense = n_ff_dense
     eng%scaling = scaling
     eng%max_ctx = max_ctx
-    eng%nb_embd = eng%n_embd / Q8_0_BLOCK_SIZE
-    eng%nb_ff = n_ff / Q8_0_BLOCK_SIZE
-    eng%nb_ff_dense = n_ff_dense / Q8_0_BLOCK_SIZE
-    eng%shexp_gu_bytes = int(eng%nb_embd, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(n_ff, int64)
-    eng%shexp_d_bytes = int(eng%nb_ff, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(eng%n_embd, int64)
-    dense_gu_bytes = int(eng%nb_embd, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(n_ff_dense, int64)
-    dense_d_bytes = int(eng%nb_ff_dense, int64) * int(Q8_0_BLOCK_BYTES, int64) * int(eng%n_embd, int64)
+    eng%nb_embd = layout%nb_embd
+    eng%nb_ff = layout%nb_ff
+    eng%nb_ff_dense = layout%nb_ff_dense
+    eng%shexp_gu_bytes = layout%shexp_gu_bytes
+    eng%shexp_d_bytes = layout%shexp_d_bytes
+    dense_gu_bytes = layout%dense_gu_bytes
+    dense_d_bytes = layout%dense_d_bytes
 
     ! Map /dev/shm engine cache
     shm = mmap_open_populate(ENG_SHM)
     if (shm%len == 0) error stop ENG_SHM//' not found. Run prepare_engine.'
+    if (int(shm%len, int64) < int(ENGINE_CACHE_HEADER_SIZE, int64)) then
+      write(error_unit,'(a,i0,a,i0)') 'engine_load_moe: engine cache too small: ', &
+           int(shm%len, int64), ' bytes, header needs ', ENGINE_CACHE_HEADER_SIZE
+      error stop 1
+    end if
+    call c_f_pointer(shm%ptr, hdr_i64, [ENGINE_CACHE_HEADER_WORDS])
+    if (.not. engine_cache_validate_header(hdr_i64, int(shm%len, int64), layout, reason)) then
+      write(error_unit,'(a,a)') 'engine_load_moe: invalid engine cache: ', trim(reason)
+      write(error_unit,'(a,a)') '  path: ', ENG_SHM
+      error stop 1
+    end if
     write(*,'(a,f5.2,a)') '  engine cache: ', real(shm%len)/1e9, ' GB'
 
-    off = 64
+    off = ENGINE_CACHE_HEADER_SIZE
     ba = transfer(shm%ptr, ba) + int(off, c_intptr_t)
     call c_f_pointer(transfer(ba, cp), lsg, [eng%shexp_gu_bytes * n_moe_layers])
     off = off + eng%shexp_gu_bytes * n_moe_layers
@@ -442,6 +476,12 @@ contains
     off = off + int(eng%n_embd, int64) * int(n_expert, int64) * 4 * int(n_moe_layers, int64)
     ba = transfer(shm%ptr, ba) + int(off, c_intptr_t)
     call c_f_pointer(transfer(ba, cp), lep, [n_expert * n_moe_layers])
+    off = off + layout%probs_bytes
+    if (off /= layout%total_bytes) then
+      write(error_unit,'(a,i0,a,i0)') 'engine_load_moe: internal cache layout mismatch: ', &
+           off, ' vs ', layout%total_bytes
+      error stop 1
+    end if
 
     ! Upload to GPU
     allocate(eng%d_ffn_norm(eng%n_embd * eng%n_layers)); eng%d_ffn_norm = lfn
@@ -470,7 +510,7 @@ contains
     write(*,'(a)') '  GPU MoE/FFN weights loaded from /dev/shm'
 
     ! Allocate KV caches
-    kv_dim = 576  ! kv_lora_rank(512) + qk_rope(64)
+    kv_dim = layout%kv_dim
     allocate(eng%kv_caches(eng%n_layers))
     do il = 1, eng%n_layers
       call kv_cache_alloc(eng%kv_caches(il), kv_dim, max_ctx)

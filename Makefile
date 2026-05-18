@@ -47,6 +47,7 @@ NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
+     $(BUILDDIR)/test_engine_cache \
      $(BUILDDIR)/test_dispatch_init \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
@@ -71,6 +72,9 @@ $(BUILDDIR)/quant.o: $(SRCDIR)/quant.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/model.o: $(SRCDIR)/model.f90 $(BUILDDIR)/gguf.o | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/engine_cache.o: $(SRCDIR)/engine_cache.f90 $(BUILDDIR)/model.o $(BUILDDIR)/quant.o | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
@@ -134,6 +138,13 @@ $(BUILDDIR)/test_router: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(TESTDIR)/test_router.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
+$(BUILDDIR)/test_engine_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                               $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
+                               $(BUILDDIR)/quant_avx2.o \
+                               $(BUILDDIR)/engine_cache.o \
+                               $(TESTDIR)/test_engine_cache.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
 $(BUILDDIR)/test_dispatch_init: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
                                 $(BUILDDIR)/dispatch.o \
                                 $(TESTDIR)/test_dispatch_init.f90 | dirs
@@ -181,7 +192,7 @@ $(BUILDDIR)/debug.o: $(SRCDIR)/debug.cuf $(BUILDDIR)/cuda_checks.o | dirs
 $(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
-$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/debug.o $(BUILDDIR)/utils.o | dirs
+$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/engine_cache.o $(BUILDDIR)/debug.o $(BUILDDIR)/utils.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) -c $< -o $@
 
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
@@ -208,6 +219,7 @@ $(BUILDDIR)/bench_attn: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/utils.o $(BUILDDIR)/shmem.o \
                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                         $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o \
+                        $(BUILDDIR)/engine_cache.o \
                         $(BUILDDIR)/cuda_checks.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
@@ -222,6 +234,7 @@ $(BUILDDIR)/test_infer: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/utils.o $(BUILDDIR)/shmem.o \
                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                         $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o \
+                        $(BUILDDIR)/engine_cache.o \
                         $(BUILDDIR)/cuda_checks.o \
                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
@@ -235,6 +248,7 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
                          $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/engine_cache.o \
                          $(BUILDDIR)/cuda_checks.o \
                          $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
@@ -254,11 +268,14 @@ $(BUILDDIR)/prepare_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/mo
 
 $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                             $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                            $(BUILDDIR)/engine_cache.o \
                             tools/prepare_engine.f90 | dirs
 	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
 
-test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
+test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
+      $(BUILDDIR)/test_engine_cache
 	$(BUILDDIR)/test_fmmap
+	$(BUILDDIR)/test_engine_cache
 	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
@@ -381,6 +398,7 @@ $(BUILDDIR)/test_moe_layer: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/
                             $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
                             $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                             $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                            $(BUILDDIR)/engine_cache.o \
                             $(BUILDDIR)/cuda_checks.o \
                             $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                             $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
