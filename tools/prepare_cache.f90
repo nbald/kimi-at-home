@@ -6,13 +6,13 @@
 !   Positions 0..47 = primary experts (round-robin: w*48..(w+1)*48-1)
 !   Positions 48..n_total-1 = replicas from foreign workers
 !
-! Usage: prepare_cache <shard-1.gguf> [--n-total 83] [--node-id N] [--n-workers 8]
+! Usage: prepare_cache <shard-1.gguf> [--n-total 86] [--node-id N] [--n-workers 8]
 program prepare_cache
   use iso_c_binding
   use iso_fortran_env, only: int8, int32, int64, real32
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
   use model, only: model_t, model_load, model_unload, model_tensor_location
-  use moe, only: moe_config_t, moe_config_hash
+  use moe, only: moe_config_t, moe_config_hash, moe_local_global_expert_id
   use quant, only: q4_0_row_bytes
   implicit none
 
@@ -77,8 +77,28 @@ program prepare_cache
     end if
   end do
 
+  if (n_workers <= 0) then
+    write(*,'(a,i0)') 'FATAL: --n-workers must be positive, got ', n_workers
+    stop
+  end if
+  if (mod(N_EXPERT, n_workers) /= 0) then
+    write(*,'(a,i0,a,i0)') 'FATAL: n_expert=', N_EXPERT, &
+         ' is not divisible by n_workers=', n_workers
+    stop
+  end if
+
   moe_cfg%n_primary = N_EXPERT / n_workers
   moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
+  if (moe_cfg%n_replicas < 0) then
+    write(*,'(a,i0,a,i0)') 'FATAL: --n-total is smaller than primary experts per worker: ', &
+         moe_cfg%n_total, ' < ', moe_cfg%n_primary
+    stop
+  end if
+  if (moe_cfg%n_replicas > 0 .and. n_workers /= 8) then
+    write(*,'(a,i0)') 'FATAL: replicated cache placement currently supports exactly 8 workers, got ', &
+         n_workers
+    stop
+  end if
 
   ! Auto-detect node-id from hostname
   if (node_id < 0) then
@@ -199,7 +219,7 @@ contains
     integer, intent(in) :: layer
     character(*), intent(in) :: proj_name
     integer(int64), intent(in) :: exp_bytes, section_offset
-    integer :: local_id, global_eid, foreign_w, r, delta, idx
+    integer :: local_id, global_eid
     integer(int64) :: dst_offset, file_off
     integer :: shard_fd
     character(len=80) :: tensor_name
@@ -216,13 +236,12 @@ contains
     end if
 
     do local_id = 0, moe_cfg%n_total - 1
-      if (local_id < moe_cfg%n_primary) then
-        global_eid = (w_id - 1) * moe_cfg%n_primary + local_id
-      else
-        r = local_id - moe_cfg%n_primary
-        delta = mod(r, 7)
-        foreign_w = mod((w_id - 1) + 1 + delta, n_workers)
-        global_eid = foreign_w * moe_cfg%n_primary + r
+      global_eid = moe_local_global_expert_id(moe_cfg, n_workers, w_id - 1, local_id)
+      if (global_eid < 0) then
+        write(*,'(a,i0,a,i0,a,i0,a,i0)') '  FATAL: invalid expert placement: worker=', &
+             w_id - 1, ' local_id=', local_id, ' n_workers=', n_workers, &
+             ' n_total=', moe_cfg%n_total
+        stop
       end if
 
       ! Destination in tmpfs

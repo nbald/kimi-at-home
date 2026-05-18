@@ -11,6 +11,7 @@ program test_router
   call test_rmsnorm()
   call test_synthetic_router()
   call test_partition_routes()
+  call test_partition_cache_coherence()
 
   if (command_argument_count() >= 1) then
     call get_command_argument(1, path)
@@ -240,6 +241,101 @@ contains
     end if
 
     write(*, '(a)') '  partition routes OK'
+  end subroutine
+
+  subroutine test_partition_cache_coherence()
+    type(moe_config_t) :: cfg
+    integer :: coverage(384)
+    integer :: nsel(8), lids(8, 8)
+    integer :: w, local_id, eid, back_lid, expected, idx
+    integer :: ids(2)
+    real(real32) :: weights(2), wts(8, 8)
+    logical :: ok
+
+    cfg%n_primary = 48
+    cfg%n_replicas = 38
+    cfg%n_total = 86
+
+    coverage = 0
+    do w = 0, 7
+      do local_id = 0, cfg%n_total - 1
+        eid = moe_local_global_expert_id(cfg, 8, w, local_id)
+        if (eid < 0 .or. eid >= 384) then
+          write(*, '(a,i0,a,i0,a,i0)') 'FAIL: cache placement invalid worker=', &
+               w, ' local_id=', local_id, ' eid=', eid
+          error stop
+        end if
+
+        back_lid = moe_expert_local_id(cfg, 8, eid, w)
+        if (back_lid /= local_id) then
+          write(*, '(a,i0,a,i0,a,i0,a,i0)') 'FAIL: placement roundtrip worker=', &
+               w, ' local_id=', local_id, ' eid=', eid, ' back_lid=', back_lid
+          error stop
+        end if
+
+        coverage(eid + 1) = coverage(eid + 1) + 1
+      end do
+    end do
+
+    do eid = 0, 383
+      idx = mod(eid, cfg%n_primary)
+      if (idx < cfg%n_replicas) then
+        expected = 2
+      else
+        expected = 1
+      end if
+      if (coverage(eid + 1) /= expected) then
+        write(*, '(a,i0,a,i0,a,i0)') 'FAIL: expert coverage eid=', &
+             eid, ' got=', coverage(eid + 1), ' expected=', expected
+        error stop
+      end if
+    end do
+
+    ids = [1, 8]
+    weights = [0.25_real32, 0.75_real32]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, lids, wts, ok)
+    if (.not. ok) then
+      write(*, '(a)') 'FAIL: replicated cache-coherence partition was rejected'
+      error stop
+    end if
+    call assert_partition_maps_to_cache(cfg, 8, ids, 2, nsel, lids)
+
+    ids = [39, 87]
+    weights = [1.0_real32, 2.0_real32]
+    call moe_partition_routes(cfg, ids, weights, 2, 384, 8, nsel, lids, wts, ok)
+    if (.not. ok) then
+      write(*, '(a)') 'FAIL: primary-only cache-coherence partition was rejected'
+      error stop
+    end if
+    call assert_partition_maps_to_cache(cfg, 8, ids, 2, nsel, lids)
+
+    write(*, '(a)') '  partition/cache placement coherence OK'
+  end subroutine
+
+  subroutine assert_partition_maps_to_cache(cfg, n_workers, ids, n_used, nsel, lids)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers, n_used
+    integer, intent(in) :: ids(:), nsel(:), lids(:,:)
+    integer :: w, slot, k, eid
+    logical :: found
+
+    do w = 1, n_workers
+      do slot = 1, nsel(w)
+        eid = moe_local_global_expert_id(cfg, n_workers, w - 1, lids(slot, w))
+        found = .false.
+        do k = 1, n_used
+          if (eid == ids(k) - 1) then
+            found = .true.
+            exit
+          end if
+        end do
+        if (.not. found) then
+          write(*, '(a,i0,a,i0,a,i0)') 'FAIL: routed local_id maps to wrong expert worker=', &
+               w - 1, ' local_id=', lids(slot, w), ' eid=', eid
+          error stop
+        end if
+      end do
+    end do
   end subroutine
 
   subroutine test_real_router(m)

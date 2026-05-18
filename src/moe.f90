@@ -15,6 +15,8 @@ module moe
   public :: moe_config_hash
   public :: moe_expert_owner
   public :: moe_replica_local_id
+  public :: moe_expert_local_id
+  public :: moe_local_global_expert_id
   public :: rmsnorm
 
 contains
@@ -140,19 +142,71 @@ contains
 
   ! Check if worker W (0-based) has expert E as a replica.
   ! If yes, return local_id (>= n_primary). If no, return -1.
-  pure function moe_replica_local_id(eid, w, n_primary, n_replicas) result(lid)
-    integer, intent(in) :: eid, w, n_primary, n_replicas
+  pure function moe_replica_local_id(eid, w, n_primary, n_replicas, n_workers) result(lid)
+    integer, intent(in) :: eid, w, n_primary, n_replicas, n_workers
     integer :: lid
     integer :: p, idx, delta
 
+    lid = -1
+    if (eid < 0 .or. w < 0 .or. n_primary <= 0 .or. n_replicas <= 0) return
+    if (n_workers /= 8) return
+    if (w >= n_workers) return
+
     p = eid / n_primary
     idx = mod(eid, n_primary)
-    lid = -1
+    if (p < 0 .or. p >= n_workers) return
     if (p == w) return
     if (idx >= n_replicas) return
-    delta = mod(p - w - 1 + 8, 8)
-    if (mod(idx, 7) /= delta) return
+    delta = mod(p - w - 1 + n_workers, n_workers)
+    if (mod(idx, n_workers - 1) /= delta) return
     lid = n_primary + idx
+  end function
+
+  pure function moe_expert_local_id(cfg, n_workers, eid, w) result(lid)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers, eid, w
+    integer :: lid
+    integer :: p, idx
+
+    lid = -1
+    if (n_workers < 1 .or. w < 0 .or. w >= n_workers) return
+    if (cfg%n_primary <= 0 .or. cfg%n_replicas < 0) return
+    if (cfg%n_total /= cfg%n_primary + cfg%n_replicas) return
+    if (eid < 0 .or. eid >= cfg%n_primary * n_workers) return
+
+    p = eid / cfg%n_primary
+    idx = mod(eid, cfg%n_primary)
+    if (p == w) then
+      lid = idx
+    else
+      lid = moe_replica_local_id(eid, w, cfg%n_primary, cfg%n_replicas, n_workers)
+    end if
+  end function
+
+  pure function moe_local_global_expert_id(cfg, n_workers, w, local_id) result(eid)
+    type(moe_config_t), intent(in) :: cfg
+    integer, intent(in) :: n_workers, w, local_id
+    integer :: eid
+    integer :: r, delta, foreign_w
+
+    eid = -1
+    if (n_workers < 1 .or. w < 0 .or. w >= n_workers) return
+    if (cfg%n_primary <= 0 .or. cfg%n_replicas < 0) return
+    if (cfg%n_total /= cfg%n_primary + cfg%n_replicas) return
+    if (local_id < 0 .or. local_id >= cfg%n_total) return
+
+    if (local_id < cfg%n_primary) then
+      eid = w * cfg%n_primary + local_id
+      return
+    end if
+
+    if (cfg%n_replicas <= 0 .or. n_workers /= 8) return
+
+    r = local_id - cfg%n_primary
+    if (r >= cfg%n_replicas) return
+    delta = mod(r, n_workers - 1)
+    foreign_w = mod(w + 1 + delta, n_workers)
+    eid = foreign_w * cfg%n_primary + r
   end function
 
   subroutine partition_fail(msg, ok)
@@ -354,7 +408,7 @@ contains
         cand_lid(n_cands) = idx
       else
         ! Check replica
-        lid = moe_replica_local_id(eid, w, cfg%n_primary, cfg%n_replicas)
+        lid = moe_expert_local_id(cfg, n_workers, eid, w)
         if (lid >= 0) then
           if (n_cands >= size(cand_w)) then
             if (present(overflow)) overflow = .true.
