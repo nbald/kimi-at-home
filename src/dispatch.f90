@@ -1,6 +1,6 @@
 module dispatch
   use iso_c_binding
-  use iso_fortran_env, only: int32, real32
+  use iso_fortran_env, only: error_unit, int32, real32
   use shmem
   use moe, only: moe_config_t, moe_partition_routes
   implicit none
@@ -12,14 +12,16 @@ module dispatch
   integer, public, parameter :: CACHE_MAGIC = int(Z'454D494B')
 
   type, public :: dispatch_t
-    integer(c_int), contiguous, pointer :: req_flag(:), req_nsel(:)
-    integer(c_int), contiguous, pointer :: req_ids(:), req_layer(:)
-    real(c_float), contiguous, pointer :: req_act(:), req_wts(:)
-    integer(c_int), contiguous, pointer :: resp_flags(:)
-    real(c_float), contiguous, pointer :: resp_out(:)
-    type(c_ptr) :: flag_cp, act_cp, nsel_cp, ids_cp, wts_cp
-    type(c_ptr) :: layer_cp, rflag_cp, rout_cp
-    type(c_ptr) :: rflag_w_cps(MAX_WORKERS)
+    integer(c_int), contiguous, pointer :: req_flag(:) => null(), req_nsel(:) => null()
+    integer(c_int), contiguous, pointer :: req_ids(:) => null(), req_layer(:) => null()
+    real(c_float), contiguous, pointer :: req_act(:) => null(), req_wts(:) => null()
+    integer(c_int), contiguous, pointer :: resp_flags(:) => null()
+    real(c_float), contiguous, pointer :: resp_out(:) => null()
+    type(c_ptr) :: flag_cp = c_null_ptr, act_cp = c_null_ptr
+    type(c_ptr) :: nsel_cp = c_null_ptr, ids_cp = c_null_ptr
+    type(c_ptr) :: wts_cp = c_null_ptr, layer_cp = c_null_ptr
+    type(c_ptr) :: rflag_cp = c_null_ptr, rout_cp = c_null_ptr
+    type(c_ptr) :: rflag_w_cps(MAX_WORKERS) = c_null_ptr
     integer :: n_workers = 0
     integer :: n_embd = 0
     integer :: n_used = 0
@@ -36,8 +38,11 @@ contains
   subroutine dispatch_init(d, n_workers, n_embd, n_used)
     type(dispatch_t), intent(inout) :: d
     integer, intent(in) :: n_workers, n_embd, n_used
-    integer(c_size_t) :: act_n, out_n
+    integer(c_size_t) :: act_n, out_n, heap_bytes
     integer :: w
+
+    call validate_dispatch_config(n_workers, n_embd, n_used)
+    if (d%ready) call dispatch_free(d)
 
     d%n_workers = n_workers
     d%n_embd = n_embd
@@ -45,15 +50,16 @@ contains
     d%global_layer = 0
     act_n = int(n_embd, c_size_t)
     out_n = int(n_embd, c_size_t)
+    heap_bytes = dispatch_heap_bytes(n_embd, n_used)
 
-    d%flag_cp  = shmem_malloc(4_c_size_t)
-    d%act_cp   = shmem_malloc(act_n * 4_c_size_t)
-    d%nsel_cp  = shmem_malloc(4_c_size_t)
-    d%ids_cp   = shmem_malloc(int(n_used, c_size_t) * 4_c_size_t)
-    d%wts_cp   = shmem_malloc(int(n_used, c_size_t) * 4_c_size_t)
-    d%layer_cp = shmem_malloc(4_c_size_t)
-    d%rflag_cp = shmem_malloc(int(MAX_WORKERS, c_size_t) * 4_c_size_t)
-    d%rout_cp  = shmem_malloc(out_n * int(MAX_WORKERS, c_size_t) * 4_c_size_t)
+    call checked_shmem_malloc(d, d%flag_cp,  'req_flag',   4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%act_cp,   'req_act',    act_n * 4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%nsel_cp,  'req_nsel',   4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%ids_cp,   'req_ids',    int(n_used, c_size_t) * 4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%wts_cp,   'req_wts',    int(n_used, c_size_t) * 4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%layer_cp, 'req_layer',  4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%rflag_cp, 'resp_flags', int(MAX_WORKERS, c_size_t) * 4_c_size_t, heap_bytes)
+    call checked_shmem_malloc(d, d%rout_cp,  'resp_out',   out_n * int(MAX_WORKERS, c_size_t) * 4_c_size_t, heap_bytes)
 
     call c_f_pointer(d%flag_cp,  d%req_flag, [1])
     call c_f_pointer(d%act_cp,   d%req_act, [n_embd])
@@ -77,16 +83,97 @@ contains
 
   subroutine dispatch_free(d)
     type(dispatch_t), intent(inout) :: d
-    if (.not. d%ready) return
-    call shmem_free(d%flag_cp)
-    call shmem_free(d%act_cp)
-    call shmem_free(d%nsel_cp)
-    call shmem_free(d%ids_cp)
-    call shmem_free(d%wts_cp)
-    call shmem_free(d%layer_cp)
-    call shmem_free(d%rflag_cp)
-    call shmem_free(d%rout_cp)
+    call free_shmem_ptr(d%flag_cp)
+    call free_shmem_ptr(d%act_cp)
+    call free_shmem_ptr(d%nsel_cp)
+    call free_shmem_ptr(d%ids_cp)
+    call free_shmem_ptr(d%wts_cp)
+    call free_shmem_ptr(d%layer_cp)
+    call free_shmem_ptr(d%rflag_cp)
+    call free_shmem_ptr(d%rout_cp)
+    nullify(d%req_flag, d%req_nsel, d%req_ids, d%req_layer)
+    nullify(d%req_act, d%req_wts, d%resp_flags, d%resp_out)
+    d%rflag_w_cps = c_null_ptr
     d%ready = .false.
+  end subroutine
+
+  subroutine validate_dispatch_config(n_workers, n_embd, n_used)
+    integer, intent(in) :: n_workers, n_embd, n_used
+
+    if (n_workers < 1 .or. n_workers > MAX_WORKERS) then
+      if (shmem_my_pe() == 0) then
+        write(error_unit, '(a,i0,a,i0,a)') &
+             'dispatch_init: n_workers=', n_workers, &
+             ' is outside the supported range 1..', MAX_WORKERS, &
+             ' (response arrays are fixed-size).'
+      end if
+      error stop 'dispatch_init invalid n_workers'
+    end if
+
+    if (n_embd < 1) then
+      if (shmem_my_pe() == 0) then
+        write(error_unit, '(a,i0,a)') &
+             'dispatch_init: n_embd=', n_embd, ' must be positive.'
+      end if
+      error stop 'dispatch_init invalid n_embd'
+    end if
+
+    if (n_used < 1) then
+      if (shmem_my_pe() == 0) then
+        write(error_unit, '(a,i0,a)') &
+             'dispatch_init: n_used=', n_used, ' must be positive.'
+      end if
+      error stop 'dispatch_init invalid n_used'
+    end if
+
+    if (int(n_embd, c_size_t) * int(MAX_WORKERS, c_size_t) > int(huge(0), c_size_t)) then
+      if (shmem_my_pe() == 0) then
+        write(error_unit, '(a,i0,a,i0,a)') &
+             'dispatch_init: n_embd=', n_embd, &
+             ' is too large for resp_out shape with MAX_WORKERS=', MAX_WORKERS, '.'
+      end if
+      error stop 'dispatch_init n_embd overflow'
+    end if
+  end subroutine
+
+  integer(c_size_t) function dispatch_heap_bytes(n_embd, n_used) result(nbytes)
+    integer, intent(in) :: n_embd, n_used
+    nbytes = 0_c_size_t
+    nbytes = nbytes + 4_c_size_t                         ! req_flag
+    nbytes = nbytes + int(n_embd, c_size_t) * 4_c_size_t ! req_act
+    nbytes = nbytes + 4_c_size_t                         ! req_nsel
+    nbytes = nbytes + int(n_used, c_size_t) * 4_c_size_t ! req_ids
+    nbytes = nbytes + int(n_used, c_size_t) * 4_c_size_t ! req_wts
+    nbytes = nbytes + 4_c_size_t                         ! req_layer
+    nbytes = nbytes + int(MAX_WORKERS, c_size_t) * 4_c_size_t
+    nbytes = nbytes + int(n_embd, c_size_t) * int(MAX_WORKERS, c_size_t) * 4_c_size_t
+  end function
+
+  subroutine checked_shmem_malloc(d, ptr, label, nbytes, heap_bytes)
+    type(dispatch_t), intent(inout) :: d
+    type(c_ptr), intent(out) :: ptr
+    character(len=*), intent(in) :: label
+    integer(c_size_t), intent(in) :: nbytes, heap_bytes
+
+    ptr = shmem_malloc(nbytes)
+    if (.not. c_associated(ptr)) then
+      write(error_unit, '(a,i0,a,a,a,i0,a)') &
+           'PE ', shmem_my_pe(), ': dispatch_init: shmem_malloc failed for ', &
+           trim(label), ' (requested ', nbytes, ' bytes).'
+      write(error_unit, '(a,i0,a)') &
+           'dispatch_init: total symmetric heap requested by dispatch per PE is ', &
+           heap_bytes, ' bytes; increase the OpenSHMEM symmetric heap/backing memory if this is near the configured limit.'
+      call dispatch_free(d)
+      error stop 'dispatch_init shmem_malloc failed'
+    end if
+  end subroutine
+
+  subroutine free_shmem_ptr(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    if (c_associated(ptr)) then
+      call shmem_free(ptr)
+      ptr = c_null_ptr
+    end if
   end subroutine
 
   subroutine dispatch_send(d, h_norm, w_nsel, w_lids, w_wts, layer_id)
@@ -104,9 +191,9 @@ contains
              int(d%n_embd, c_size_t), int(ww, c_int))
         fbuf(1) = w_nsel(ww)
         call shmem_int_put_nbi(d%req_nsel, fbuf, 1_c_size_t, int(ww, c_int))
-        call shmem_int_put_nbi(d%req_ids, w_lids(1, ww), &
+        call shmem_int_put_nbi(d%req_ids, w_lids(1:d%n_used, ww), &
              int(d%n_used, c_size_t), int(ww, c_int))
-        call shmem_float_put_nbi(d%req_wts, w_wts(1, ww), &
+        call shmem_float_put_nbi(d%req_wts, w_wts(1:d%n_used, ww), &
              int(d%n_used, c_size_t), int(ww, c_int))
       else
         fbuf(1) = 0

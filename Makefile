@@ -42,11 +42,12 @@ NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
 
 # --- Targets ---
 
-.PHONY: all clean test bench bench-q4_0 bench-moe dirs
+.PHONY: all clean test test-dispatch bench bench-q4_0 bench-moe dirs
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
+     $(BUILDDIR)/test_dispatch_init \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
 dirs:
@@ -132,6 +133,11 @@ $(BUILDDIR)/test_router: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/model.o $(BUILDDIR)/moe.o \
                          $(TESTDIR)/test_router.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/test_dispatch_init: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                                $(BUILDDIR)/dispatch.o \
+                                $(TESTDIR)/test_dispatch_init.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                        $(BUILDDIR)/quant_avx2.o \
@@ -256,6 +262,18 @@ test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUIL
 	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+
+test-dispatch: $(BUILDDIR)/test_dispatch_init
+	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
+	@set +e; \
+	  $(OSHRUN) -np 1 $(BUILDDIR)/test_dispatch_init too_many_workers > $(BUILDDIR)/test_dispatch_init.invalid.log 2>&1; \
+	  rc=$$?; \
+	  if [ $$rc -eq 0 ]; then \
+	    cat $(BUILDDIR)/test_dispatch_init.invalid.log; \
+	    echo "FAIL: dispatch_init accepted n_workers > MAX_WORKERS"; \
+	    exit 1; \
+	  fi; \
+	  echo "PASS dispatch_init rejects n_workers > MAX_WORKERS"
 
 bench: $(BUILDDIR)/bench_shmem
 	@echo "=== SHMEM local (2 PEs) ==="
