@@ -127,12 +127,22 @@ contains
   end subroutine
 
   ! --- RoPE NEOX kernel ---
+  ! YaRN RoPE NEOX kernel (ported from ggml rope_yarn)
+  ! K2.6 params: freq_base=50000, freq_scale=1/64, ext_factor=1.0,
+  ! corr_dims=[8,20], mscale≈1.0 (attn_factor=0.70627 pre-adjusted)
   attributes(global) subroutine rope_neox_k(x, n_dim, n_heads, stride, pos, theta)
     real(4), intent(inout) :: x(*)
     integer, value :: n_dim, n_heads, stride, pos
     real(4), value :: theta
-    integer :: h, i, half, base
-    real(4) :: freq, angle, cs, sn, a, b
+    integer :: h, i, i0, half, base
+    real(4) :: freq, theta_ext, theta_int, theta_final, ramp_mix, y
+    real(4) :: angle, cs, sn, a, b
+    ! YaRN parameters (K2.6 specific)
+    real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
+    real(4), parameter :: EXT_FACTOR = 1.0
+    real(4), parameter :: CORR_DIM_LOW = 8.0
+    real(4), parameter :: CORR_DIM_HIGH = 20.0
+    real(4), parameter :: MSCALE = 1.0  ! 0.70627 * (1+0.1*ln(64)) ≈ 1.0
 
     h = blockIdx%x - 1
     if (h >= n_heads) return
@@ -141,10 +151,21 @@ contains
     if (i >= half) return
 
     base = h * stride
-    freq = 1.0 / (theta ** (real(2 * i) / real(n_dim)))
-    angle = real(pos) * freq
-    cs = cos(angle)
-    sn = sin(angle)
+    i0 = 2 * i  ! dimension index (0, 2, 4, ...)
+
+    ! Base frequency for this dimension
+    theta_ext = 1.0 / (theta ** (real(i0) / real(n_dim)))
+
+    ! YaRN frequency interpolation
+    theta_int = FREQ_SCALE * theta_ext
+    ! Ramp: 1.0 for low dims (extrapolate), 0.0 for high dims (interpolate)
+    y = (real(i0) / 2.0 - CORR_DIM_LOW) / max(0.001, CORR_DIM_HIGH - CORR_DIM_LOW)
+    ramp_mix = (1.0 - min(1.0, max(0.0, y))) * EXT_FACTOR
+    theta_final = theta_int * (1.0 - ramp_mix) + theta_ext * ramp_mix
+
+    angle = real(pos) * theta_final
+    cs = cos(angle) * MSCALE
+    sn = sin(angle) * MSCALE
     a = x(base + i + 1)
     b = x(base + half + i + 1)
     x(base + i + 1)        = a * cs - b * sn
