@@ -14,8 +14,49 @@ program test_rope
   real(4), parameter :: ATTN_FACTOR = 0.70627
   real(4), parameter :: BETA_FAST = 32.0, BETA_SLOW = 1.0
   integer, parameter :: N_CTX_ORIG = 4096
+  ! Frozen fixtures generated from the llama.cpp fork via ggml_rope_ext
+  ! with GGML_ROPE_TYPE_NORMAL and the K2.6 YaRN parameters above.
+  real(4), parameter :: GGML_SIN_POS5(N_DIM) = [ &
+       6.252769232e-01, -1.232137010e-01, -3.305572867e-01, -1.171762824e+00, &
+      -1.372891068e+00, -2.419573665e-01, -8.629050851e-01,  6.758506894e-01, &
+      -1.850672811e-02,  4.496950507e-01,  2.573119104e-01, -3.930630088e-01, &
+      -1.169820689e-02, -1.110193014e+00, -4.218630493e-01, -1.330390334e+00, &
+      -6.209384203e-01, -1.033794522e+00, -4.768737257e-01, -3.923242092e-01, &
+      -2.748898603e-02,  3.107816279e-01,  5.035722852e-01,  8.431579471e-01, &
+       8.784385324e-01,  1.051321268e+00,  9.381723404e-01,  8.893006444e-01, &
+       6.536014676e-01,  4.268178940e-01,  1.267704517e-01, -1.726499796e-01, &
+      -4.521430731e-01, -7.033709288e-01, -8.755939007e-01, -9.845983982e-01, &
+      -9.926714897e-01, -9.213579297e-01, -7.615575194e-01, -5.371758342e-01, &
+      -2.632344961e-01,  3.359962627e-02,  3.274366260e-01,  5.920948982e-01, &
+       8.037411571e-01,  9.437321424e-01,  9.992771745e-01,  9.656897783e-01, &
+       8.457307220e-01,  6.503064632e-01,  3.967383802e-01,  1.077598184e-01, &
+      -1.908534169e-01, -4.724246562e-01, -7.117773890e-01, -8.875730634e-01, &
+      -9.840584993e-01, -9.926645756e-01, -9.125784039e-01, -7.509906888e-01, &
+      -5.223065615e-01, -2.469747514e-01,  5.042342842e-02,  3.433155715e-01 ]
+  real(4), parameter :: GGML_COS_POS1000(N_DIM) = [ &
+      -1.169420034e-01,  6.774275303e-01, -4.625776708e-01, -3.987698257e-01, &
+       4.594929516e-01,  1.389526278e-01,  1.232573166e-01, -2.820062339e-01, &
+       3.056298010e-02,  1.109405532e-01,  1.151875183e-01,  3.467067331e-02, &
+      -2.752183676e-01, -1.490993947e-01, -4.469890296e-01, -1.865166426e-01, &
+      -9.647114575e-02,  6.060336232e-01, -5.698739886e-01, -3.867861032e-01, &
+       4.185363054e-01,  5.644361377e-01, -6.426348090e-01, -1.225952581e-01, &
+      -5.342349410e-01,  1.211048737e-01,  3.657958284e-02, -3.915450871e-01, &
+      -5.895234272e-02,  1.976167858e-01,  7.906599902e-03, -5.313510820e-02, &
+      -1.849411130e-01,  1.239545345e-01, -6.325884908e-02,  4.028210640e-01, &
+       1.750879586e-01,  5.306220651e-01,  3.724208474e-01,  5.456496477e-01, &
+       4.864574373e-01,  5.088019967e-01,  4.868958592e-01,  4.814299345e-01, &
+       4.427360892e-01,  4.119479954e-01,  3.580609858e-01,  3.065283000e-01, &
+       2.406451255e-01,  1.744437516e-01,  1.011944413e-01,  2.731496468e-02, &
+      -4.764605686e-02, -1.218857542e-01, -1.924335957e-01, -2.599708736e-01, &
+      -3.201309443e-01, -3.747105002e-01, -4.192636609e-01, -4.559263289e-01, &
+      -4.809375703e-01, -4.964080155e-01, -4.996248484e-01, -4.925625920e-01 ]
 
   pass = 0; fail = 0
+
+  call check_ggml_fixture('GGML fixture sin pos=5', 5, .false., &
+       GGML_SIN_POS5, 1.0e-5)
+  call check_ggml_fixture('GGML fixture cos pos=1000', 1000, .true., &
+       GGML_COS_POS1000, 1.0e-5)
 
   ! --- Test 1: pos=0 (identity modulo mscale) ---
   do i = 1, N_DIM
@@ -134,4 +175,59 @@ program test_rope
        ' fail / ', pass + fail
   if (fail > 0) error stop 'ROPE TEST FAILED'
   write(*,'(a)') 'ALL ROPE TESTS PASSED'
+
+contains
+
+  subroutine check_ggml_fixture(name, pos, use_cos_input, expected, tol)
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: pos
+    logical, intent(in) :: use_cos_input
+    real(4), intent(in) :: expected(N_DIM)
+    real(4), intent(in) :: tol
+    real(4) :: oracle_err
+
+    do i = 1, N_DIM
+      if (use_cos_input) then
+        h_x(i) = cos(real(i) * 0.15) * 0.5
+      else
+        h_x(i) = sin(real(i) * 0.3)
+      end if
+    end do
+
+    d_x = h_x
+    call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+    istat = cudaDeviceSynchronize()
+    h_gpu = d_x
+
+    l2_ref  = sqrt(sum(expected * expected))
+    l2_diff = sqrt(sum((h_gpu - expected)**2))
+    rel_err = l2_diff / max(l2_ref, 1.0e-10)
+    maxerr  = maxval(abs(h_gpu - expected))
+    write(*,'(a,a,a,es10.3,a,es10.3)') '  ', trim(name), &
+         ' kernel: rel_err=', rel_err, ' max_err=', maxerr
+    if (rel_err < tol) then
+      write(*,'(a,a)') '  PASS  ', trim(name)
+      pass = pass + 1
+    else
+      write(*,'(a,a)') '  FAIL  ', trim(name)
+      write(*,'(a,4f12.7)') '    gpu: ', h_gpu(1:4)
+      write(*,'(a,4f12.7)') '    ggml:', expected(1:4)
+      fail = fail + 1
+    end if
+
+    call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
+         1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+    oracle_err = maxval(abs(h_ref - expected))
+    write(*,'(a,a,a,es10.3)') '  ', trim(name), &
+         ' oracle max_err=', oracle_err
+    if (oracle_err < 2.0e-5) then
+      write(*,'(a,a)') '  PASS  oracle ', trim(name)
+      pass = pass + 1
+    else
+      write(*,'(a,a)') '  FAIL  oracle ', trim(name)
+      write(*,'(a,4f12.7)') '    oracle:', h_ref(1:4)
+      write(*,'(a,4f12.7)') '    ggml:  ', expected(1:4)
+      fail = fail + 1
+    end if
+  end subroutine
 end program test_rope
