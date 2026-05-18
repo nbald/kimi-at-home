@@ -45,7 +45,7 @@ NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
 .PHONY: all clean test bench bench-q4_0 bench-moe dirs
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
-     $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
+     $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
@@ -85,6 +85,9 @@ $(BUILDDIR)/quant_avx2.o: $(SRCDIR)/quant_avx2.S | dirs
 	gcc -c $< -o $@
 
 # === tests/ ===
+
+$(BUILDDIR)/test_fmmap: $(BUILDDIR)/fmmap.o $(TESTDIR)/test_fmmap.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/bench_shmem: $(BUILDDIR)/shmem.o $(TESTDIR)/bench_shmem.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
@@ -248,7 +251,8 @@ $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/m
                             tools/prepare_engine.f90 | dirs
 	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
 
-test: $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
+test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker
+	$(BUILDDIR)/test_fmmap
 	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
