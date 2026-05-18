@@ -1,5 +1,5 @@
 module worker
-  use iso_fortran_env, only: int8, int64, real32
+  use iso_fortran_env, only: error_unit, int8, int64, real32
   use iso_c_binding, only: c_ptr, c_float, c_int, c_loc, c_intptr_t
   use quant, only: q4_0_matvec_f32, q4_0_matvec_q8_0_int, q4_0_matvec_q8_0_asm, &
                    q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq, &
@@ -27,6 +27,7 @@ module worker
   public :: worker_swiglu_expert
   public :: worker_swiglu_q8_0
   public :: worker_init, worker_loop
+  public :: worker_cache_failure_reason, worker_cache_mmap_status_name
 
   interface
     real(c_float) function c_q4_0_dot_avx2(q4_row, q8_qs, q8_d, nb) &
@@ -291,7 +292,7 @@ contains
     use iso_c_binding, only: c_size_t, c_intptr_t, c_f_pointer, c_int32_t => c_int32_t
     use dispatch, only: dispatch_t, c_ptr_add, CACHE_HEADER_SIZE, CACHE_MAGIC
     use moe, only: moe_config_t, moe_config_hash
-    use fmmap, only: mmap_t, mmap_open_populate
+    use fmmap, only: mmap_t, mmap_open_populate, mmap_status_ok
     type(worker_state_t), intent(inout) :: ws
     type(dispatch_t), intent(in) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
@@ -303,6 +304,9 @@ contains
     integer(int64), pointer :: hdr_i64(:)
     integer(c_intptr_t) :: base_addr
     integer(int64) :: my_hash, total_gate, total_up, total_down
+    integer(int64) :: actual_bytes, actual_hash
+    integer :: actual_magic
+    logical :: have_header
 
     ws%w_id = me
     ws%n_embd = n_embd
@@ -325,14 +329,53 @@ contains
          '/kimi-w', me - 1, '-experts.bin'
 
     shm_cache = mmap_open_populate(trim(shm_path))
-    if (int(shm_cache%len, int64) /= int(total_bytes, int64)) then
-      write(*,'(a,i0,a,a)') 'PE ', me, ': cache wrong size: ', trim(shm_path)
+    actual_bytes = int(shm_cache%len, int64)
+    have_header = shm_cache%status == mmap_status_ok .and. &
+         actual_bytes >= int(CACHE_HEADER_SIZE, int64)
+    actual_magic = -1
+    actual_hash = 0_int64
+
+    if (have_header) then
+      call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
+      call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
+      actual_magic = hdr_i32(1)
+      actual_hash = hdr_i64(2)
+    end if
+
+    if (shm_cache%status /= mmap_status_ok) then
+      call worker_cache_fail(me, trim(shm_path), &
+           worker_cache_failure_reason(shm_cache%status, shm_cache%err), &
+           actual_bytes, int(total_bytes, int64), have_header, actual_magic, &
+           CACHE_MAGIC, actual_hash, my_hash, shm_cache%status, shm_cache%err, &
+           moe_cfg, n_workers, n_embd, n_ff, n_moe_layers, &
+           ws%gate_exp_bytes, ws%up_exp_bytes, ws%down_exp_bytes)
       error stop 'Run prepare_cache before oshrun.'
     end if
-    call c_f_pointer(shm_cache%ptr, hdr_i32, [16])
-    call c_f_pointer(shm_cache%ptr, hdr_i64, [8])
-    if (hdr_i32(1) /= CACHE_MAGIC .or. hdr_i64(2) /= my_hash) then
-      write(*,'(a,i0,a)') 'PE ', me, ': cache hash mismatch'
+
+    if (actual_bytes /= int(total_bytes, int64)) then
+      call worker_cache_fail(me, trim(shm_path), 'wrong cache file size', &
+           actual_bytes, int(total_bytes, int64), have_header, actual_magic, &
+           CACHE_MAGIC, actual_hash, my_hash, shm_cache%status, shm_cache%err, &
+           moe_cfg, n_workers, n_embd, n_ff, n_moe_layers, &
+           ws%gate_exp_bytes, ws%up_exp_bytes, ws%down_exp_bytes)
+      error stop 'Run prepare_cache before oshrun.'
+    end if
+
+    if (actual_magic /= CACHE_MAGIC) then
+      call worker_cache_fail(me, trim(shm_path), 'bad cache magic', &
+           actual_bytes, int(total_bytes, int64), have_header, actual_magic, &
+           CACHE_MAGIC, actual_hash, my_hash, shm_cache%status, shm_cache%err, &
+           moe_cfg, n_workers, n_embd, n_ff, n_moe_layers, &
+           ws%gate_exp_bytes, ws%up_exp_bytes, ws%down_exp_bytes)
+      error stop 'Re-run prepare_cache.'
+    end if
+
+    if (actual_hash /= my_hash) then
+      call worker_cache_fail(me, trim(shm_path), 'cache placement hash mismatch', &
+           actual_bytes, int(total_bytes, int64), have_header, actual_magic, &
+           CACHE_MAGIC, actual_hash, my_hash, shm_cache%status, shm_cache%err, &
+           moe_cfg, n_workers, n_embd, n_ff, n_moe_layers, &
+           ws%gate_exp_bytes, ws%up_exp_bytes, ws%down_exp_bytes)
       error stop 'Re-run prepare_cache.'
     end if
     if (me == 1) write(*,'(a,a)') '  /dev/shm cache HIT: ', trim(shm_path)
@@ -345,6 +388,112 @@ contains
     ws%down_cp = transfer(base_addr, ws%down_cp)
     ws%ready = .true.
   end subroutine
+
+  subroutine worker_cache_fail(me, path, reason, actual_bytes, expected_bytes, &
+       have_header, actual_magic, expected_magic, actual_hash, expected_hash, &
+       mmap_status, mmap_errno, moe_cfg, n_workers, n_embd, n_ff, n_moe_layers, &
+       gate_exp_bytes, up_exp_bytes, down_exp_bytes)
+    use dispatch, only: CACHE_HEADER_SIZE
+    use moe, only: moe_config_t
+    integer, intent(in) :: me, n_workers, n_embd, n_ff, n_moe_layers
+    character(*), intent(in) :: path, reason
+    integer(int64), intent(in) :: actual_bytes, expected_bytes
+    logical, intent(in) :: have_header
+    integer, intent(in) :: actual_magic, expected_magic, mmap_status
+    integer(c_int), intent(in) :: mmap_errno
+    integer(int64), intent(in) :: actual_hash, expected_hash
+    type(moe_config_t), intent(in) :: moe_cfg
+    integer(int64), intent(in) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
+    integer(int64) :: expected_payload
+
+    expected_payload = expected_bytes - int(CACHE_HEADER_SIZE, int64)
+
+    write(error_unit,'(a,i0,a,a)') 'worker_init: PE ', me, ' invalid worker cache: ', &
+         trim(reason)
+    write(error_unit,'(a,a)') '  path: ', trim(path)
+    write(error_unit,'(a,a)') '  mmap_status: ', trim(worker_cache_mmap_status_name(mmap_status))
+    if (mmap_errno /= 0_c_int) write(error_unit,'(a,i0)') '  errno: ', mmap_errno
+    write(error_unit,'(a,i0,a,i0)') '  bytes: actual=', actual_bytes, &
+         ' expected=', expected_bytes
+    write(error_unit,'(a,i0,a,i0,a,i0)') '  layout bytes: header=', CACHE_HEADER_SIZE, &
+         ' payload=', expected_payload, ' gate_exp=', gate_exp_bytes
+    write(error_unit,'(a,i0,a,i0)') '  layout bytes: up_exp=', up_exp_bytes, &
+         ' down_exp=', down_exp_bytes
+    write(error_unit,'(a,i0,a,i0,a,i0,a,i0,a,i0)') '  model dims: n_workers=', n_workers, &
+         ' n_total=', moe_cfg%n_total, ' n_embd=', n_embd, ' n_ff=', n_ff, &
+         ' n_moe_layers=', n_moe_layers
+    write(error_unit,'(a,i0,a,i0,a,i0)') '  placement: n_primary=', moe_cfg%n_primary, &
+         ' n_replicas=', moe_cfg%n_replicas, ' worker_index=', me - 1
+    if (have_header) then
+      write(error_unit,'(a,i0,a,i0)') '  magic: actual=', actual_magic, &
+           ' expected=', expected_magic
+      write(error_unit,'(a,i0,a,i0)') '  hash: actual=', actual_hash, &
+           ' expected=', expected_hash
+    else
+      write(error_unit,'(a)') '  header: unavailable (file missing, zero-sized, ' // &
+           'mapping failed, or shorter than cache header)'
+      write(error_unit,'(a,i0)') '  magic expected: ', expected_magic
+      write(error_unit,'(a,i0)') '  hash expected: ', expected_hash
+    end if
+  end subroutine
+
+  function worker_cache_failure_reason(status, err) result(reason)
+    use fmmap, only: mmap_status_open_failed, mmap_status_empty, &
+         mmap_status_size_failed, mmap_status_map_failed, mmap_status_invalid_size, &
+         mmap_status_truncate_failed
+    integer, intent(in) :: status
+    integer(c_int), intent(in) :: err
+    character(len=48) :: reason
+    integer, parameter :: ENOENT = 2
+
+    select case (status)
+    case (mmap_status_open_failed)
+      if (err == ENOENT) then
+        reason = 'missing cache file'
+      else
+        reason = 'cache open failed'
+      end if
+    case (mmap_status_empty)
+      reason = 'zero-sized cache file'
+    case (mmap_status_size_failed)
+      reason = 'cache size query failed'
+    case (mmap_status_map_failed)
+      reason = 'cache mapping failed'
+    case (mmap_status_invalid_size)
+      reason = 'invalid cache size'
+    case (mmap_status_truncate_failed)
+      reason = 'cache truncate failed'
+    case default
+      reason = 'cache mapping unavailable'
+    end select
+  end function
+
+  function worker_cache_mmap_status_name(status) result(name)
+    use fmmap, only: mmap_status_ok, mmap_status_open_failed, mmap_status_empty, &
+         mmap_status_size_failed, mmap_status_map_failed, mmap_status_invalid_size, &
+         mmap_status_truncate_failed
+    integer, intent(in) :: status
+    character(len=32) :: name
+
+    select case (status)
+    case (mmap_status_ok)
+      name = 'ok'
+    case (mmap_status_open_failed)
+      name = 'open_failed'
+    case (mmap_status_empty)
+      name = 'empty'
+    case (mmap_status_size_failed)
+      name = 'size_failed'
+    case (mmap_status_truncate_failed)
+      name = 'truncate_failed'
+    case (mmap_status_map_failed)
+      name = 'map_failed'
+    case (mmap_status_invalid_size)
+      name = 'invalid_size'
+    case default
+      write(name,'(a,i0)') 'unknown:', status
+    end select
+  end function
 
   subroutine worker_loop(ws, disp)
     use iso_c_binding, only: c_size_t, c_int32_t, c_intptr_t, c_f_pointer

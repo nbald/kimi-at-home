@@ -126,6 +126,14 @@ $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(TESTDIR)/test_worker.f90 | dirs
 	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@
 
+$(BUILDDIR)/test_worker_cache_diag: $(BUILDDIR)/fmmap.o \
+                                    $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                                    $(BUILDDIR)/dispatch.o \
+                                    $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                                    $(BUILDDIR)/worker.o \
+                                    $(TESTDIR)/test_worker_cache_diag.f90 | dirs
+	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
+
 $(BUILDDIR)/test_swiglu: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
