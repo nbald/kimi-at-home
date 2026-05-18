@@ -2,6 +2,7 @@ module gpu_launch
   use cudafor
   use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
+  use iso_fortran_env, only: error_unit
   implicit none
   private
 
@@ -37,16 +38,32 @@ module gpu_launch
       import :: c_ptr, c_int
       type(c_ptr), value :: module
     end function
+
+    integer(c_int) function cuGetErrorName(error, pstr) &
+        bind(C, name='cuGetErrorName')
+      import :: c_ptr, c_int
+      integer(c_int), value :: error
+      type(c_ptr), intent(out) :: pstr
+    end function
+
+    integer(c_int) function cuGetErrorString(error, pstr) &
+        bind(C, name='cuGetErrorString')
+      import :: c_ptr, c_int
+      integer(c_int), value :: error
+      type(c_ptr), intent(out) :: pstr
+    end function
   end interface
 
   type(c_ptr) :: cu_mod = c_null_ptr
   type(c_ptr) :: cu_gemv_k = c_null_ptr
   type(c_ptr) :: cu_gemv_batched_k = c_null_ptr
   logical :: loaded = .false.
+  character(len=1024) :: gemv_cubin_path = ''
 
   type(c_ptr) :: cu_attn_mod = c_null_ptr
   type(c_ptr) :: cu_attn_vec_k = c_null_ptr
   logical :: attn_loaded = .false.
+  character(len=1024) :: attn_cubin_path = ''
 
   public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s
   public :: gpu_launch_gemv_batched_s
@@ -55,26 +72,78 @@ module gpu_launch
 
 contains
 
+  function c_string_to_fortran(cstr) result(str)
+    type(c_ptr), value :: cstr
+    character(len=:), allocatable :: str
+    character(kind=c_char), pointer :: chars(:)
+    integer :: i, n
+
+    if (.not. c_associated(cstr)) then
+      str = '<unavailable>'
+      return
+    end if
+
+    call c_f_pointer(cstr, chars, [4096])
+    n = 0
+    do i = 1, 4096
+      if (chars(i) == c_null_char) exit
+      n = n + 1
+    end do
+
+    allocate(character(len=n) :: str)
+    do i = 1, n
+      str(i:i) = chars(i)
+    end do
+  end function
+
+  subroutine check_cu(rc, where, kernel, cubin_path)
+    integer(c_int), intent(in) :: rc
+    character(len=*), intent(in) :: where
+    character(len=*), intent(in), optional :: kernel, cubin_path
+    type(c_ptr) :: name_ptr, str_ptr
+    integer(c_int) :: name_rc, str_rc
+    character(len=:), allocatable :: name, msg
+
+    if (rc == 0_c_int) return
+
+    name_ptr = c_null_ptr
+    str_ptr = c_null_ptr
+    name_rc = cuGetErrorName(rc, name_ptr)
+    str_rc = cuGetErrorString(rc, str_ptr)
+    if (name_rc == 0_c_int) then
+      name = c_string_to_fortran(name_ptr)
+    else
+      name = '<name unavailable>'
+    end if
+    if (str_rc == 0_c_int) then
+      msg = c_string_to_fortran(str_ptr)
+    else
+      msg = '<message unavailable>'
+    end if
+
+    write(error_unit,'(a,": CUDA Driver error ",i0," (",a,"): ",a)') &
+         trim(where), rc, trim(name), trim(msg)
+    if (present(kernel)) then
+      write(error_unit,'("  kernel: ",a)') trim(kernel)
+    end if
+    if (present(cubin_path)) then
+      write(error_unit,'("  cubin: ",a)') trim(cubin_path)
+    end if
+    error stop 1
+  end subroutine
+
   subroutine gpu_launch_init(cubin_path)
     character(*), intent(in) :: cubin_path
     integer(c_int) :: rc
 
     if (loaded) return
+    gemv_cubin_path = trim(cubin_path)
     rc = cuModuleLoad(cu_mod, trim(cubin_path)//c_null_char)
-    if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleLoad failed: ', rc
-      error stop
-    end if
+    call check_cu(rc, 'cuModuleLoad q8 GEMV cubin', cubin_path=gemv_cubin_path)
     rc = cuModuleGetFunction(cu_gemv_k, cu_mod, 'q8_gemv_k'//c_null_char)
-    if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleGetFunction q8_gemv_k failed: ', rc
-      error stop
-    end if
+    call check_cu(rc, 'cuModuleGetFunction', 'q8_gemv_k', gemv_cubin_path)
     rc = cuModuleGetFunction(cu_gemv_batched_k, cu_mod, 'q8_gemv_batched_k'//c_null_char)
-    if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleGetFunction q8_gemv_batched_k failed: ', rc
-      error stop
-    end if
+    call check_cu(rc, 'cuModuleGetFunction', 'q8_gemv_batched_k', gemv_cubin_path)
     loaded = .true.
   end subroutine
 
@@ -106,6 +175,7 @@ contains
     args(5) = c_loc(c_nr)
 
     rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_null_ptr, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'q8_gemv_k', gemv_cubin_path)
   end subroutine
 
   ! Stream-aware variant for CUDA graph capture
@@ -139,6 +209,7 @@ contains
 
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'q8_gemv_k', gemv_cubin_path)
   end subroutine
 
   ! Batched GEMV: grid (n_rows, n_heads). ggml mmvq pattern.
@@ -173,6 +244,7 @@ contains
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_gemv_batched_k, &
          (n_rows + 3) / 4, n_heads, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'q8_gemv_batched_k', gemv_cubin_path)
   end subroutine
 
   subroutine gpu_launch_gemv_bench(d_w, d_x, d_y, n_cols, n_rows, n_iters, elapsed_ms)
@@ -211,11 +283,15 @@ contains
     integer(c_int) :: rc
     if (loaded) then
       rc = cuModuleUnload(cu_mod)
+      call check_cu(rc, 'cuModuleUnload q8 GEMV cubin', cubin_path=gemv_cubin_path)
       loaded = .false.
+      gemv_cubin_path = ''
     end if
     if (attn_loaded) then
       rc = cuModuleUnload(cu_attn_mod)
+      call check_cu(rc, 'cuModuleUnload MLA attention cubin', cubin_path=attn_cubin_path)
       attn_loaded = .false.
+      attn_cubin_path = ''
     end if
   end subroutine
 
@@ -224,17 +300,12 @@ contains
     integer(c_int) :: rc
 
     if (attn_loaded) return
+    attn_cubin_path = trim(cubin_path)
     rc = cuModuleLoad(cu_attn_mod, trim(cubin_path)//c_null_char)
-    if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleLoad (attn) failed: ', rc
-      error stop
-    end if
+    call check_cu(rc, 'cuModuleLoad MLA attention cubin', cubin_path=attn_cubin_path)
     rc = cuModuleGetFunction(cu_attn_vec_k, cu_attn_mod, &
          'mla_attn_vec_f32'//c_null_char)
-    if (rc /= 0) then
-      write(*,'(a,i0)') 'cuModuleGetFunction mla_attn_vec_f32 failed: ', rc
-      error stop
-    end if
+    call check_cu(rc, 'cuModuleGetFunction', 'mla_attn_vec_f32', attn_cubin_path)
     attn_loaded = .true.
   end subroutine
 
@@ -274,6 +345,7 @@ contains
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_attn_vec_k, n_head, 1, 1, 32, 4, 1, &
          16, c_stream, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'mla_attn_vec_f32', attn_cubin_path)
   end subroutine
 
 end module gpu_launch
