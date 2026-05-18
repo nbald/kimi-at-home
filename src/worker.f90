@@ -1,6 +1,6 @@
 module worker
   use iso_fortran_env, only: error_unit, int8, int64, real32
-  use iso_c_binding, only: c_ptr, c_float, c_int, c_loc, c_intptr_t
+  use iso_c_binding, only: c_ptr, c_float, c_int, c_loc, c_intptr_t, c_f_pointer
   use quant, only: q4_0_matvec_f32, q4_0_matvec_q8_0_int, q4_0_matvec_q8_0_asm, &
                    q4_0_matvec_q8_0_asm_preq, q4_0_matvec_q8_0_int_preq, &
                    q8_0_quantize_row, q4_0_row_bytes, Q4_0_BLOCK_SIZE, &
@@ -503,7 +503,7 @@ contains
     type(worker_state_t), intent(in) :: ws
     type(dispatch_t), intent(in) :: disp
 
-    integer :: global_layer, moe_layer, ns, k, il, lid
+    integer :: global_layer, moe_layer, ns, k, il, lid, resp_off
     real(real32), allocatable :: partial(:), local_out(:)
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
     integer(c_int) :: fbuf(1)
@@ -545,7 +545,8 @@ contains
         end do
       end if
 
-      call shmem_float_put_nbi(disp%resp_out((ws%w_id - 1) * ws%n_embd + 1), &
+      resp_off = (ws%w_id - 1) * ws%n_embd + 1
+      call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
            partial, int(ws%n_embd, c_size_t), 0_c_int)
       fbuf(1) = global_layer
       call shmem_putmem_nbi(my_rflag, fbuf, 4_c_size_t, 0_c_int)

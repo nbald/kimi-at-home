@@ -181,7 +181,7 @@ contains
     real(real32), intent(in) :: h_norm(:)
     integer, intent(in) :: w_nsel(:), w_lids(:,:), layer_id
     real(real32), intent(in) :: w_wts(:,:)
-    integer(c_int) :: fbuf(1)
+    integer(c_int) :: fbuf(1), nsel_buf(1), layer_buf(1)
     integer :: ww
 
     d%global_layer = d%global_layer + 1
@@ -189,18 +189,18 @@ contains
       if (w_nsel(ww) > 0) then
         call shmem_float_put_nbi(d%req_act, h_norm, &
              int(d%n_embd, c_size_t), int(ww, c_int))
-        fbuf(1) = w_nsel(ww)
-        call shmem_int_put_nbi(d%req_nsel, fbuf, 1_c_size_t, int(ww, c_int))
+        nsel_buf(1) = w_nsel(ww)
+        call shmem_int_put(d%req_nsel, nsel_buf, 1_c_size_t, int(ww, c_int))
         call shmem_int_put_nbi(d%req_ids, w_lids(1:d%n_used, ww), &
              int(d%n_used, c_size_t), int(ww, c_int))
         call shmem_float_put_nbi(d%req_wts, w_wts(1:d%n_used, ww), &
              int(d%n_used, c_size_t), int(ww, c_int))
       else
-        fbuf(1) = 0
-        call shmem_int_put_nbi(d%req_nsel, fbuf, 1_c_size_t, int(ww, c_int))
+        nsel_buf(1) = 0
+        call shmem_int_put(d%req_nsel, nsel_buf, 1_c_size_t, int(ww, c_int))
       end if
-      fbuf(1) = layer_id
-      call shmem_int_put_nbi(d%req_layer, fbuf, 1_c_size_t, int(ww, c_int))
+      layer_buf(1) = layer_id
+      call shmem_int_put(d%req_layer, layer_buf, 1_c_size_t, int(ww, c_int))
     end do
     call shmem_quiet()
     fbuf(1) = d%global_layer

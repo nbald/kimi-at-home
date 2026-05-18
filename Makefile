@@ -52,7 +52,7 @@ all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
      $(BUILDDIR)/test_engine_cache \
-     $(BUILDDIR)/test_dispatch_init \
+     $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_zero_worker \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
 dirs:
@@ -87,7 +87,8 @@ $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
 $(BUILDDIR)/dispatch.o: $(SRCDIR)/dispatch.f90 $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) -c $< -o $@
 
-$(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/quant.o $(BUILDDIR)/dispatch.o | dirs
+$(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/fmmap.o \
+                      $(BUILDDIR)/quant.o $(BUILDDIR)/dispatch.o | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) -c $< -o $@
 
 $(BUILDDIR)/quant_avx2.o: $(SRCDIR)/quant_avx2.S | dirs
@@ -121,10 +122,12 @@ $(BUILDDIR)/test_quant: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_worker: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/dispatch.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_worker.f90 | dirs
-	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@
+	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/test_worker_cache_diag: $(BUILDDIR)/fmmap.o \
                                     $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
@@ -135,10 +138,12 @@ $(BUILDDIR)/test_worker_cache_diag: $(BUILDDIR)/fmmap.o \
 	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/test_swiglu: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/dispatch.o \
                          $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
                          $(BUILDDIR)/worker.o \
                          $(TESTDIR)/test_swiglu.f90 | dirs
-	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@
+	$(FC) $(FFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/test_model: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                         $(BUILDDIR)/model.o \
@@ -162,6 +167,14 @@ $(BUILDDIR)/test_dispatch_init: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
                                 $(TESTDIR)/test_dispatch_init.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
+$(BUILDDIR)/test_dispatch_zero_worker: $(BUILDDIR)/fmmap.o \
+                                       $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                                       $(BUILDDIR)/dispatch.o \
+                                       $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                                       $(BUILDDIR)/worker.o \
+                                       $(TESTDIR)/test_dispatch_zero_worker.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
+
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                        $(BUILDDIR)/quant_avx2.o \
                        $(TESTDIR)/bench_moe.f90 | dirs
@@ -171,7 +184,7 @@ $(BUILDDIR)/bench_moe_real: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                             $(BUILDDIR)/model.o \
                             $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                             $(BUILDDIR)/quant_avx2.o $(BUILDDIR)/worker.o \
-                            $(BUILDDIR)/moe.o \
+                            $(BUILDDIR)/moe.o $(BUILDDIR)/dispatch.o \
                             $(TESTDIR)/bench_moe_real.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
 
@@ -294,8 +307,9 @@ test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUIL
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 
-test-dispatch: $(BUILDDIR)/test_dispatch_init
+test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_zero_worker
 	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
+	$(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_zero_worker
 	@set +e; \
 	  $(OSHRUN) -np 1 $(BUILDDIR)/test_dispatch_init too_many_workers > $(BUILDDIR)/test_dispatch_init.invalid.log 2>&1; \
 	  rc=$$?; \
