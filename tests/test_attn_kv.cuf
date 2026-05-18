@@ -1,0 +1,355 @@
+program test_attn_kv
+  use cudafor
+  use iso_c_binding
+  use ggml_oracle
+  use model, only: model_load, model_unload, model_t, model_tensor_ptr
+  use attention
+  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
+  implicit none
+
+  character(len=512) :: gguf_path
+  type(model_t) :: mdl
+  type(attn_layer_t) :: layer
+  type(attn_scratch_t) :: sc
+  type(kv_cache_t) :: kv
+  integer :: n_embd, kv_lr, kv_dim, n_head, qk_nope, qk_rope, head_k, out_dim
+  integer :: istat, i, h, pass, fail
+  integer(cuda_stream_kind) :: stream
+
+  real(4), allocatable :: h_x0(:), h_x1(:), h_out0(:), h_out1(:)
+  real(4), device, allocatable :: d_x0(:), d_x1(:), d_out0(:), d_out1(:)
+
+  ! Oracle intermediates
+  real(4), allocatable :: ref_normed(:), ref_kv(:), ref_kv_cmpr(:), ref_k_pe(:)
+  real(4), allocatable :: ref_q_full(:), ref_qa(:), ref_qa_n(:)
+  real(4), allocatable :: ref_q_nope(:), ref_q_pe(:)
+  real(4), allocatable :: ref_absorbed(:,:)  ! (kv_lr, n_head)
+  real(4), allocatable :: ref_kv_cache(:,:)  ! (kv_dim, 2)
+  real(4), allocatable :: ref_scores(:)      ! (n_head)
+  real(4), allocatable :: ref_v_weighted(:,:) ! (kv_lr, n_head)
+  real(4), allocatable :: ref_v_out(:), ref_wo_out(:), ref_out(:)
+  real(4), allocatable :: h_attn_norm(:), h_kv_a_norm(:), h_qa_norm(:)
+
+  ! GPU intermediates for comparison
+  real(4), allocatable :: gpu_kv_cache(:,:), gpu_absorbed(:), gpu_v_out(:)
+
+  real(4) :: l2_diff, l2_ref, rel_err, scale
+  type(c_ptr) :: wq_a_ptr, wq_b_ptr, wkv_a_ptr, wk_b_ptr, wv_b_ptr, wo_ptr
+
+  pass = 0; fail = 0
+  call oracle_cpu_init()
+
+  call get_command_argument(1, gguf_path)
+  if (len_trim(gguf_path) == 0) then
+    write(*,'(a)') 'Usage: test_attn_kv <shard1.gguf>'
+    error stop
+  end if
+
+  istat = cudaStreamCreate(stream)
+  call gpu_launch_init('/home/nicolas/kimi-engine/build/q8_gemv.cubin')
+  call gpu_launch_attn_init('/home/nicolas/kimi-engine/build/mla_attn.cubin')
+
+  mdl = model_load(trim(gguf_path))
+  call attn_load_layer(layer, mdl, 1)  ! blk.1
+
+  n_embd = layer%n_embd
+  kv_lr = layer%kv_lora_rank
+  qk_rope = layer%qk_rope
+  qk_nope = layer%qk_nope
+  kv_dim = kv_lr + qk_rope
+  n_head = layer%n_head
+  head_k = qk_nope + qk_rope
+  out_dim = layer%out_dim
+
+  write(*,'(a)') '=== test_attn_kv: 2-token attention with KV cache ==='
+  write(*,'(a,i0,a,i0,a,i0,a,i0)') '  n_embd=', n_embd, ' kv_lr=', kv_lr, &
+       ' n_head=', n_head, ' out=', out_dim
+
+  call attn_scratch_alloc(sc, n_embd, layer%q_lora_rank, layer%q_full, &
+       kv_dim, kv_lr, n_head, out_dim, 32)
+  call kv_cache_alloc(kv, kv_dim, 32)
+
+  ! Generate two distinct input vectors
+  allocate(h_x0(n_embd), h_x1(n_embd))
+  allocate(h_out0(n_embd), h_out1(n_embd))
+  do i = 1, n_embd
+    h_x0(i) = sin(real(i) * 0.013) * 0.5 + cos(real(i) * 0.0037) * 0.3
+    h_x1(i) = cos(real(i) * 0.011) * 0.4 + sin(real(i) * 0.0029) * 0.6
+  end do
+
+  ! ===== GPU: run 2 tokens through attn_forward with KV cache =====
+  allocate(d_x0(n_embd), d_x1(n_embd), d_out0(n_embd), d_out1(n_embd))
+  d_x0 = h_x0
+  d_x1 = h_x1
+
+  call attn_forward(layer, d_x0, d_out0, 0, sc, stream, kv)
+  istat = cudaStreamSynchronize(stream)
+  h_out0 = d_out0
+
+  call attn_forward(layer, d_x1, d_out1, 1, sc, stream, kv)
+  istat = cudaStreamSynchronize(stream)
+  h_out1 = d_out1
+
+  ! Dump GPU KV cache for comparison
+  allocate(gpu_kv_cache(kv_dim, 2))
+  gpu_kv_cache = kv%k(:, 1:2)
+
+  ! Dump GPU absorbed Q and V output from last token (pos=1)
+  allocate(gpu_absorbed(kv_lr * n_head))
+  gpu_absorbed = sc%absorbed
+  allocate(gpu_v_out(out_dim))
+  gpu_v_out = sc%v_out
+
+  ! ===== CPU oracle: step-by-step for token 0 =====
+  allocate(ref_normed(n_embd), ref_kv(kv_dim), ref_kv_cmpr(kv_lr))
+  allocate(ref_k_pe(qk_rope), ref_kv_cache(kv_dim, 2))
+  block
+    real(4), device, allocatable :: d_tmp(:)
+    allocate(d_tmp(n_embd)); d_tmp = layer%d_attn_norm; allocate(h_attn_norm(n_embd)); h_attn_norm = d_tmp; deallocate(d_tmp)
+    allocate(d_tmp(kv_lr)); d_tmp = layer%d_kv_a_norm; allocate(h_kv_a_norm(kv_lr)); h_kv_a_norm = d_tmp; deallocate(d_tmp)
+    allocate(d_tmp(layer%q_lora_rank)); d_tmp = layer%d_q_a_norm; allocate(h_qa_norm(layer%q_lora_rank)); h_qa_norm = d_tmp; deallocate(d_tmp)
+  end block
+
+  wkv_a_ptr = model_tensor_ptr(mdl, 'blk.1.attn_kv_a_mqa.weight')
+  wq_a_ptr  = model_tensor_ptr(mdl, 'blk.1.attn_q_a.weight')
+  wq_b_ptr  = model_tensor_ptr(mdl, 'blk.1.attn_q_b.weight')
+  wk_b_ptr  = model_tensor_ptr(mdl, 'blk.1.attn_k_b.weight')
+  wv_b_ptr  = model_tensor_ptr(mdl, 'blk.1.attn_v_b.weight')
+  wo_ptr    = model_tensor_ptr(mdl, 'blk.1.attn_output.weight')
+
+  ! Token 0: KV projection
+  call ref_rmsnorm(h_x0, h_attn_norm, ref_normed, n_embd, 1.0e-5)
+  call ref_gemv_q8_0(wkv_a_ptr, kv_dim, n_embd, ref_normed, ref_kv)
+  call ref_rmsnorm(ref_kv(1:kv_lr), h_kv_a_norm, ref_kv_cmpr, kv_lr, 1.0e-5)
+  ref_k_pe = ref_kv(kv_lr+1 : kv_dim)
+  call ref_rope_yarn_neox(ref_k_pe, ref_k_pe, qk_rope, 0, 50000.0, &
+       1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+  ref_kv_cache(1:kv_lr, 1) = ref_kv_cmpr
+  ref_kv_cache(kv_lr+1:kv_dim, 1) = ref_k_pe
+
+  ! Check: KV cache token 0
+  l2_ref = sqrt(sum(ref_kv_cache(:,1)**2))
+  l2_diff = sqrt(sum((gpu_kv_cache(:,1) - ref_kv_cache(:,1))**2))
+  rel_err = l2_diff / max(l2_ref, 1e-10)
+  write(*,'(a,es10.3)') '  kv_cache[0] rel_err=', rel_err
+  if (rel_err < 1e-5) then
+    write(*,'(a)') '  PASS  kv_cache token 0'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  kv_cache token 0'
+    write(*,'(a,4f10.6)') '    gpu:', gpu_kv_cache(1:4, 1)
+    write(*,'(a,4f10.6)') '    ref:', ref_kv_cache(1:4, 1)
+    fail = fail + 1
+  end if
+
+  ! Token 1: full Q + KV + attention
+  call ref_rmsnorm(h_x1, h_attn_norm, ref_normed, n_embd, 1.0e-5)
+  call ref_gemv_q8_0(wkv_a_ptr, kv_dim, n_embd, ref_normed, ref_kv)
+  call ref_rmsnorm(ref_kv(1:kv_lr), h_kv_a_norm, ref_kv_cmpr, kv_lr, 1.0e-5)
+  ref_k_pe = ref_kv(kv_lr+1 : kv_dim)
+  call ref_rope_yarn_neox(ref_k_pe, ref_k_pe, qk_rope, 1, 50000.0, &
+       1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+  ref_kv_cache(1:kv_lr, 2) = ref_kv_cmpr
+  ref_kv_cache(kv_lr+1:kv_dim, 2) = ref_k_pe
+
+  ! Check: KV cache token 1
+  l2_ref = sqrt(sum(ref_kv_cache(:,2)**2))
+  l2_diff = sqrt(sum((gpu_kv_cache(:,2) - ref_kv_cache(:,2))**2))
+  rel_err = l2_diff / max(l2_ref, 1e-10)
+  write(*,'(a,es10.3)') '  kv_cache[1] rel_err=', rel_err
+  if (rel_err < 1e-5) then
+    write(*,'(a)') '  PASS  kv_cache token 1'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  kv_cache token 1'
+    write(*,'(a,4f10.6)') '    gpu:', gpu_kv_cache(1:4, 2)
+    write(*,'(a,4f10.6)') '    ref:', ref_kv_cache(1:4, 2)
+    fail = fail + 1
+  end if
+
+  ! Q projection for token 1
+  allocate(ref_qa(layer%q_lora_rank), ref_qa_n(layer%q_lora_rank))
+  allocate(ref_q_full(layer%q_full))
+  call ref_gemv_q8_0(wq_a_ptr, layer%q_lora_rank, n_embd, ref_normed, ref_qa)
+  call ref_rmsnorm(ref_qa, h_qa_norm, ref_qa_n, layer%q_lora_rank, 1.0e-5)
+  call ref_gemv_q8_0(wq_b_ptr, layer%q_full, layer%q_lora_rank, ref_qa_n, ref_q_full)
+
+  ! Apply RoPE to q_pe for each head
+  allocate(ref_q_pe(qk_rope))
+  do h = 1, n_head
+    ref_q_pe = ref_q_full((h-1)*head_k + qk_nope + 1 : (h-1)*head_k + head_k)
+    call ref_rope_yarn_neox(ref_q_pe, ref_q_pe, qk_rope, 1, 50000.0, &
+         1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+    ref_q_full((h-1)*head_k + qk_nope + 1 : (h-1)*head_k + head_k) = ref_q_pe
+  end do
+
+  ! wk_b absorption: Q_absorbed[h] = wk_b[h]^T * q_nope[h]
+  allocate(ref_absorbed(kv_lr, n_head))
+  block
+    integer(1), pointer :: wk_b_bytes(:)
+    integer :: row_bytes, h_off
+    type(c_ptr) :: h_ptr
+
+    call c_f_pointer(wk_b_ptr, wk_b_bytes, &
+         [int(n_head, 8) * int(kv_lr, 8) * int(qk_nope/32, 8) * 34_8])
+    row_bytes = (qk_nope / 32) * 34  ! bytes per row of wk_b per head
+
+    do h = 1, n_head
+      allocate(ref_q_nope(qk_nope))
+      ref_q_nope = ref_q_full((h-1)*head_k + 1 : (h-1)*head_k + qk_nope)
+      h_off = (h - 1) * kv_lr * row_bytes
+      h_ptr = c_loc(wk_b_bytes(h_off + 1))
+      call ref_gemv_q8_0(h_ptr, kv_lr, qk_nope, ref_q_nope, ref_absorbed(:, h))
+      deallocate(ref_q_nope)
+    end do
+  end block
+
+  ! Check: absorbed Q
+  block
+    real(4) :: gpu_abs_val, ref_abs_val
+    l2_ref = sqrt(sum(ref_absorbed**2))
+    l2_diff = sqrt(sum((gpu_absorbed - reshape(ref_absorbed, [kv_lr * n_head]))**2))
+    rel_err = l2_diff / max(l2_ref, 1e-10)
+    write(*,'(a,es10.3)') '  absorbed Q rel_err=', rel_err
+    write(*,'(a,4f10.6)') '    gpu:', gpu_absorbed(1:4)
+    write(*,'(a,4f10.6)') '    ref:', ref_absorbed(1:4, 1)
+    if (rel_err < 0.005) then
+      write(*,'(a)') '  PASS  absorbed Q'
+      pass = pass + 1
+    else
+      write(*,'(a)') '  FAIL  absorbed Q'
+      fail = fail + 1
+    end if
+  end block
+
+  ! Attention scores + softmax + V weighted sum (2 KV positions)
+  ! kq_scale (same as in attn_with_kv_cache)
+  block
+    real(4) :: mscale, attn_factor_org
+    attn_factor_org = 0.70627 * (1.0 + 0.1 * log(64.0))
+    mscale = attn_factor_org * (1.0 + 0.1 * 1.0 * log(64.0))
+    scale = mscale * mscale / sqrt(real(head_k))
+  end block
+
+  allocate(ref_v_weighted(kv_lr, n_head))
+  allocate(ref_scores(2))
+
+  do h = 1, n_head
+    ! Score for each KV position
+    do i = 1, 2
+      ref_scores(i) = dot_product(ref_absorbed(:,h), ref_kv_cache(1:kv_lr, i)) &
+           + dot_product(ref_q_full((h-1)*head_k+qk_nope+1:(h-1)*head_k+head_k), &
+                         ref_kv_cache(kv_lr+1:kv_dim, i))
+      ref_scores(i) = ref_scores(i) * scale
+    end do
+
+    ! Softmax
+    block
+      real(4) :: maxs, sums, s1, s2
+      maxs = maxval(ref_scores(1:2))
+      s1 = exp(ref_scores(1) - maxs)
+      s2 = exp(ref_scores(2) - maxs)
+      sums = s1 + s2
+      s1 = s1 / sums
+      s2 = s2 / sums
+
+      ! Weighted V sum
+      ref_v_weighted(:, h) = s1 * ref_kv_cache(1:kv_lr, 1) + &
+                              s2 * ref_kv_cache(1:kv_lr, 2)
+    end block
+  end do
+
+  ! Check: V weighted output (pre wv_b)
+  block
+    real(4), allocatable :: gpu_mla_v(:)
+    allocate(gpu_mla_v(kv_lr * n_head))
+    gpu_mla_v = sc%d_mla_v_out
+    l2_ref = sqrt(sum(ref_v_weighted**2))
+    l2_diff = sqrt(sum((gpu_mla_v - reshape(ref_v_weighted, [kv_lr * n_head]))**2))
+    rel_err = l2_diff / max(l2_ref, 1e-10)
+    write(*,'(a,es10.3)') '  mla_v_out rel_err=', rel_err
+    write(*,'(a,4f10.6)') '    gpu:', gpu_mla_v(1:4)
+    write(*,'(a,4f10.6)') '    ref:', ref_v_weighted(1:4, 1)
+    if (rel_err < 0.005) then
+      write(*,'(a)') '  PASS  mla_v_out'
+      pass = pass + 1
+    else
+      write(*,'(a)') '  FAIL  mla_v_out'
+      fail = fail + 1
+    end if
+    deallocate(gpu_mla_v)
+  end block
+
+  ! wv_b + wo + residual → final output
+  allocate(ref_v_out(out_dim), ref_wo_out(n_embd), ref_out(n_embd))
+  call ref_gemv_q8_0(wv_b_ptr, out_dim, kv_lr, &
+       reshape(ref_v_weighted, [kv_lr * n_head]), ref_v_out)
+
+  ! Actually wv_b is batched per-head: [kv_lr→v_head] × n_head
+  ! Need to replicate the batched GEMV: each head maps kv_lr→v_head(128)
+  block
+    integer :: v_head
+    integer(1), pointer :: wvb_bytes(:)
+    integer :: row_bytes, h_off
+    type(c_ptr) :: h_ptr
+
+    v_head = layer%v_head
+    call c_f_pointer(wv_b_ptr, wvb_bytes, &
+         [int(n_head, 8) * int(v_head, 8) * int(kv_lr/32, 8) * 34_8])
+    row_bytes = (kv_lr / 32) * 34
+
+    ref_v_out = 0.0
+    do h = 1, n_head
+      h_off = (h - 1) * v_head * row_bytes
+      h_ptr = c_loc(wvb_bytes(h_off + 1))
+      call ref_gemv_q8_0(h_ptr, v_head, kv_lr, ref_v_weighted(:,h), &
+           ref_v_out((h-1)*v_head+1 : h*v_head))
+    end do
+  end block
+
+  ! Check: v_out after wv_b
+  l2_ref = sqrt(sum(ref_v_out**2))
+  l2_diff = sqrt(sum((gpu_v_out - ref_v_out)**2))
+  rel_err = l2_diff / max(l2_ref, 1e-10)
+  write(*,'(a,es10.3)') '  v_out (wv_b) rel_err=', rel_err
+  if (rel_err < 0.005) then
+    write(*,'(a)') '  PASS  v_out'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  v_out'
+    write(*,'(a,4f10.6)') '    gpu:', gpu_v_out(1:4)
+    write(*,'(a,4f10.6)') '    ref:', ref_v_out(1:4)
+    fail = fail + 1
+  end if
+
+  ! wo + residual
+  call ref_gemv_q8_0(wo_ptr, n_embd, out_dim, ref_v_out, ref_wo_out)
+  ref_out = h_x1 + ref_wo_out
+
+  ! Check: final output
+  l2_ref = sqrt(sum(ref_out**2))
+  l2_diff = sqrt(sum((h_out1 - ref_out)**2))
+  rel_err = l2_diff / max(l2_ref, 1e-10)
+  write(*,'(a,es10.3)') '  final output rel_err=', rel_err
+  write(*,'(a,4f10.6)') '    gpu:', h_out1(1:4)
+  write(*,'(a,4f10.6)') '    ref:', ref_out(1:4)
+  if (rel_err < 0.005) then
+    write(*,'(a)') '  PASS  final output'
+    pass = pass + 1
+  else
+    write(*,'(a)') '  FAIL  final output'
+    fail = fail + 1
+  end if
+
+  ! Cleanup
+  call attn_scratch_free(sc)
+  call attn_free_layer(layer)
+  call kv_cache_free(kv)
+  call model_unload(mdl)
+
+  write(*,*)
+  write(*,'(a,i0,a,i0,a,i0)') 'TOTAL: ', pass, ' pass, ', fail, &
+       ' fail / ', pass + fail
+  if (fail > 0) error stop 'ATTN KV TEST FAILED'
+  write(*,'(a)') 'ALL ATTN KV TESTS PASSED'
+end program test_attn_kv

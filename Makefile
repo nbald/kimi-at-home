@@ -323,7 +323,16 @@ $(BUILDDIR)/test_layer_attn: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.
 test-unit-gpu: $(BUILDDIR)/test_rmsnorm $(BUILDDIR)/test_rope \
                $(BUILDDIR)/test_q8_quant $(BUILDDIR)/test_gemv
 
-test-layer: $(BUILDDIR)/test_layer_attn
+$(BUILDDIR)/test_attn_kv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                          $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                          $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                          $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
+                          $(BUILDDIR)/ggml_oracle.o \
+                          $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                          $(TESTDIR)/test_attn_kv.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
+
+test-layer: $(BUILDDIR)/test_layer_attn $(BUILDDIR)/test_attn_kv
 
 clean:
 	rm -rf $(BUILDDIR)
