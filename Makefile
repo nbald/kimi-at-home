@@ -8,6 +8,7 @@ FC       := gfortran
 CC       ?= gcc
 OSHFORT  ?= oshfort
 OSHRUN   ?= oshrun
+GPU_HOST ?= gpu-5-ib
 
 SRCDIR   := src
 TESTDIR  := tests
@@ -39,10 +40,13 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 CUDAFLAGS := -cuda -gpu=cc70
 NVCC     ?= /home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/cuda/12.9/bin/nvcc
 NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
+PTXAS    ?= $(dir $(NVCC))ptxas
+GGUF     ?= /home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
 
 # --- Targets ---
 
-.PHONY: all clean test test-dispatch bench bench-q4_0 bench-moe dirs
+.PHONY: all clean test test-dispatch bench bench-q4_0 bench-moe dirs \
+        smoke-core smoke-core-local smoke-core-build smoke-core-run
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
@@ -178,10 +182,10 @@ $(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o |
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
 $(BUILDDIR)/q8_gemv.cubin: $(SRCDIR)/gpu_gemv_sm70.ptx | dirs
-	ptxas --gpu-name sm_70 -o $@ $<
+	$(PTXAS) --gpu-name sm_70 -o $@ $<
 
 $(BUILDDIR)/mla_attn.cubin: $(SRCDIR)/gpu_attn_sm70.ptx | dirs
-	ptxas --gpu-name sm_70 -o $@ $<
+	$(PTXAS) --gpu-name sm_70 -o $@ $<
 
 $(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
@@ -410,6 +414,36 @@ $(BUILDDIR)/test_moe_layer: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/
 
 test-layer: $(BUILDDIR)/test_layer_attn $(BUILDDIR)/test_attn_kv
 test-moe: $(BUILDDIR)/test_moe_layer
+
+# Living smoke gate for the core GPU correctness tests.  It builds the
+# binaries with nvfortran, then runs the small oracle/RoPE/attention/GEMV
+# suite.  From worker nodes the target re-enters on gpu-5, where the V100s live.
+CORE_SMOKE_BINS := $(BUILDDIR)/test_oracle_sanity \
+                   $(BUILDDIR)/test_rope \
+                   $(BUILDDIR)/test_attn \
+                   $(BUILDDIR)/test_attn_kv \
+                   $(BUILDDIR)/test_gemv
+
+smoke-core:
+	@if [ "$$(hostname -s)" = "gpu-5" ] || [ "$$(hostname)" = "$(GPU_HOST)" ]; then \
+	  make FC=nvfortran smoke-core-local GGUF="$(GGUF)"; \
+	else \
+	  ssh $(GPU_HOST) '$(CURDIR)/scripts/gpu-run.sh make FC=nvfortran smoke-core-local GGUF="$(GGUF)"'; \
+	fi
+
+smoke-core-local: smoke-core-build smoke-core-run
+
+smoke-core-build:
+	$(MAKE) clean
+	$(MAKE) FC=nvfortran $(CORE_SMOKE_BINS)
+
+smoke-core-run:
+	@test -f "$(GGUF)" || { echo "GGUF not found: $(GGUF)"; exit 1; }
+	$(BUILDDIR)/test_oracle_sanity
+	$(BUILDDIR)/test_rope
+	$(BUILDDIR)/test_attn "$(GGUF)"
+	$(BUILDDIR)/test_attn_kv "$(GGUF)"
+	$(BUILDDIR)/test_gemv "$(GGUF)"
 
 clean:
 	rm -rf $(BUILDDIR)
