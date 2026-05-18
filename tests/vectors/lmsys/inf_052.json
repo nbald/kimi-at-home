@@ -1,0 +1,56 @@
+{
+  "prompt_id": 52,
+  "prompt": "Today is  Thursday, April 20. Rewrite the following with all date ranges into the following format: \"between X and Y days from today\":\nOriginal: What basketball games are happening this weekend?\nRewritten:",
+  "source": "Infomaniak BF16",
+  "tokens": [
+    " What",
+    " basketball",
+    " games",
+    " are",
+    " happening"
+  ],
+  "token_logprobs": [
+    -0.01805700734257698,
+    -0.0007696765242144465,
+    -0.00039307496626861393,
+    -0.0009735850035212934,
+    -0.00046659549116156995
+  ],
+  "top_logprobs": [
+    {
+      " What": -0.01805700734257698,
+      " between": -5.518056869506836,
+      " \"": -5.643056869506836,
+      " ": -6.143056869506836,
+      " \n": -6.268056869506836
+    },
+    {
+      " basketball": -0.0007696765242144465,
+      " games": -8.43826961517334,
+      " are": -8.87576961517334,
+      " basket": -9.31326961517334,
+      " ": -9.37576961517334
+    },
+    {
+      " games": -0.00039307496626861393,
+      " game": -9.18789291381836,
+      " are": -9.68789291381836,
+      " ": -10.06289291381836,
+      "s": -10.25039291381836
+    },
+    {
+      " are": -0.0009735850035212934,
+      " will": -7.375973701477051,
+      " happening": -9.50097370147705,
+      " that": -9.62597370147705,
+      " happen": -9.68847370147705
+    },
+    {
+      " happening": -0.00046659549116156995,
+      " between": -8.562966346740723,
+      " happen": -9.875466346740723,
+      " coming": -10.625466346740723,
+      " going": -10.625466346740723
+    }
+  ]
+}

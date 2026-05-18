@@ -16,6 +16,7 @@ program test_decode
   implicit none
 
   integer, parameter :: MAX_CTX = 512
+  integer, parameter :: MAX_PROMPT = 128
 
   integer(c_int) :: me, npes, n_workers, istat
   type(model_t) :: mdl
@@ -23,7 +24,8 @@ program test_decode
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
   integer :: token_id = 1, cfg_n_total = -1, n_generate = 0
-  integer :: prompt_ids(16), n_prompt
+  integer :: prompt_ids(MAX_PROMPT), n_prompt
+  character(len=1024) :: prompt_str
 
   call stdout_line_buffered()
   call shmem_init()
@@ -75,10 +77,11 @@ contains
     integer :: i, k
     if (command_argument_count() < 1) then
       if (me == 0) write(*,'(a)') &
-        'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [token_id]'
+        'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [token_id]'
       call shmem_finalize(); stop
     end if
     call get_command_argument(1, gguf_path)
+    prompt_str = ''
     i = 2
     do while (i <= command_argument_count())
       call get_command_argument(i, arg)
@@ -86,6 +89,8 @@ contains
         call get_command_argument(i + 1, arg); read(arg, *) cfg_n_total; i = i + 2
       else if (arg == '--generate') then
         call get_command_argument(i + 1, arg); read(arg, *) n_generate; i = i + 2
+      else if (arg == '--prompt') then
+        call get_command_argument(i + 1, prompt_str); i = i + 2
       else
         read(arg, *, iostat=k) token_id; i = i + 1
       end if
@@ -108,13 +113,39 @@ contains
     call shmem_barrier_all()
     write(*,'(a)') '  all ready'; flush(6)
 
-    prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
-    prompt_ids(4) = 15383; prompt_ids(5) = 387
-    n_prompt = 5
-    if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
+    if (len_trim(prompt_str) > 0) then
+      call parse_prompt_ids(prompt_str, prompt_ids, n_prompt)
+    else
+      prompt_ids(1) = 1008; prompt_ids(2) = 10484; prompt_ids(3) = 318
+      prompt_ids(4) = 15383; prompt_ids(5) = 387
+      n_prompt = 5
+      if (token_id /= 1) then; prompt_ids(1) = token_id; n_prompt = 1; end if
+    end if
 
     call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
     call engine_free(eng)
+  end subroutine
+
+  subroutine parse_prompt_ids(str, ids, n)
+    character(len=*), intent(in) :: str
+    integer, intent(out) :: ids(:), n
+    integer :: pos, comma_pos, val, ios
+    character(len=1024) :: buf
+    n = 0
+    buf = trim(str)
+    pos = 1
+    do while (pos <= len_trim(buf) .and. n < size(ids))
+      comma_pos = index(buf(pos:), ',')
+      if (comma_pos == 0) then
+        read(buf(pos:), *, iostat=ios) val
+        if (ios == 0) then; n = n + 1; ids(n) = val; end if
+        exit
+      else
+        read(buf(pos:pos+comma_pos-2), *, iostat=ios) val
+        if (ios == 0) then; n = n + 1; ids(n) = val; end if
+        pos = pos + comma_pos
+      end if
+    end do
   end subroutine
 
 end program test_decode

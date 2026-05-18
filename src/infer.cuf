@@ -620,8 +620,10 @@ contains
         write(*,'(a,f8.1,a)') '  last prefill (warm): ', &
              real(t1-t0)/real(trate)*1e3, ' ms'
         write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
+        call print_top5(h_logits, eng%n_vocab)
       else
         write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', argmax-1, '  val=', max_val
+        call print_top5(h_logits, eng%n_vocab)
       end if
     end do
 
@@ -642,6 +644,37 @@ contains
 
     deallocate(d_logits, h_logits)
     call dispatch_shutdown(disp)
+  end subroutine
+
+  subroutine print_top5(logits, n)
+    real(4), intent(in) :: logits(:)
+    integer, intent(in) :: n
+    integer :: top_ids(5), i, j, best, p
+    real(4) :: top_vals(5), best_val
+    logical :: skip
+
+    top_vals = -1e30
+    top_ids = 0
+    do i = 1, 5
+      best_val = -1e30; best = 1
+      do j = 1, n
+        if (logits(j) > best_val) then
+          skip = .false.
+          do p = 1, i - 1
+            if (top_ids(p) == j) then; skip = .true.; exit; end if
+          end do
+          if (.not. skip) then; best_val = logits(j); best = j; end if
+        end if
+      end do
+      top_ids(i) = best
+      top_vals(i) = best_val
+    end do
+
+    write(*,'(a)', advance='no') '    top5:'
+    do i = 1, 5
+      write(*,'(a,i0,a,f8.3,a)', advance='no') ' ', top_ids(i)-1, '(', top_vals(i), ')'
+    end do
+    write(*,*)
   end subroutine
 
 end module infer
