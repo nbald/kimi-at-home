@@ -10,6 +10,7 @@ program test_router
 
   call test_rmsnorm()
   call test_synthetic_router()
+  call test_moe_config_init()
   call test_partition_routes()
   call test_partition_cache_coherence()
 
@@ -133,6 +134,54 @@ contains
     write(*, '(a)') '  synthetic router OK'
   end subroutine
 
+  subroutine test_moe_config_init()
+    type(moe_config_t) :: cfg
+    logical :: ok
+    character(len=160) :: reason
+
+    call moe_config_init(cfg, 384, 8, -1, ok, reason)
+    if (.not. ok) then
+      write(*, '(a,a)') 'FAIL: default K2.6 placement rejected: ', trim(reason)
+      error stop
+    end if
+    if (cfg%n_primary /= 48 .or. cfg%n_replicas /= 38 .or. cfg%n_total /= 86) then
+      write(*, '(a,3i0)') 'FAIL: default K2.6 placement: ', &
+           cfg%n_primary, cfg%n_replicas, cfg%n_total
+      error stop
+    end if
+
+    call moe_config_init(cfg, 384, 4, -1, ok, reason)
+    if (.not. ok) then
+      write(*, '(a,a)') 'FAIL: default 4-worker placement rejected: ', trim(reason)
+      error stop
+    end if
+    if (cfg%n_primary /= 96 .or. cfg%n_replicas /= 0 .or. cfg%n_total /= 96) then
+      write(*, '(a,3i0)') 'FAIL: default 4-worker placement: ', &
+           cfg%n_primary, cfg%n_replicas, cfg%n_total
+      error stop
+    end if
+
+    call moe_config_init(cfg, 384, 4, 97, ok, reason)
+    if (ok) then
+      write(*, '(a)') 'FAIL: replicated non-8-worker placement was accepted'
+      error stop
+    end if
+
+    call moe_config_init(cfg, 385, 8, -1, ok, reason)
+    if (ok) then
+      write(*, '(a)') 'FAIL: non-divisible expert count was accepted'
+      error stop
+    end if
+
+    call moe_config_init(cfg, 384, 8, 47, ok, reason)
+    if (ok) then
+      write(*, '(a)') 'FAIL: undersized n_total override was accepted'
+      error stop
+    end if
+
+    write(*, '(a)') '  moe config init OK'
+  end subroutine
+
   subroutine test_partition_routes()
     type(moe_config_t) :: cfg, cfg4
     integer :: ids(2), nsel(8), lids(2, 8), i
@@ -143,9 +192,7 @@ contains
     real(real32) :: wts4(2, 4), small_wts(1, 8)
     logical :: ok
 
-    cfg%n_primary = 48
-    cfg%n_replicas = 38
-    cfg%n_total = 86
+    call must_init_cfg(cfg, 384, 8, -1)
 
     ! Experts 0 and 7 both have worker 0 as primary and worker 7 as a
     ! replica. The partitioner should balance them one route per worker.
@@ -194,9 +241,7 @@ contains
     end if
 
     ! Non-replicated stripe placement can still support other worker counts.
-    cfg4%n_primary = 96
-    cfg4%n_replicas = 0
-    cfg4%n_total = 96
+    call must_init_cfg(cfg4, 384, 4, -1)
     ids = [1, 97]
     weights = [0.5_real32, 0.5_real32]
     call moe_partition_routes(cfg4, ids, weights, 2, 384, 4, nsel4, lids4, wts4, ok)
@@ -252,9 +297,7 @@ contains
     real(real32) :: weights(2), wts(8, 8)
     logical :: ok
 
-    cfg%n_primary = 48
-    cfg%n_replicas = 38
-    cfg%n_total = 86
+    call must_init_cfg(cfg, 384, 8, -1)
 
     coverage = 0
     do w = 0, 7
@@ -310,6 +353,19 @@ contains
     call assert_partition_maps_to_cache(cfg, 8, ids, 2, nsel, lids)
 
     write(*, '(a)') '  partition/cache placement coherence OK'
+  end subroutine
+
+  subroutine must_init_cfg(cfg, n_expert, n_workers, n_total_override)
+    type(moe_config_t), intent(out) :: cfg
+    integer, intent(in) :: n_expert, n_workers, n_total_override
+    logical :: ok
+    character(len=160) :: reason
+
+    call moe_config_init(cfg, n_expert, n_workers, n_total_override, ok, reason)
+    if (.not. ok) then
+      write(*, '(a,a)') 'FAIL: moe_config_init: ', trim(reason)
+      error stop
+    end if
   end subroutine
 
   subroutine assert_partition_maps_to_cache(cfg, n_workers, ids, n_used, nsel, lids)

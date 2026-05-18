@@ -10,7 +10,7 @@ program test_decode
   use model, only: model_t, model_load, model_unload
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, engine_generate
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free
-  use moe, only: moe_config_t
+  use moe, only: moe_config_t, moe_config_init
   use worker, only: worker_state_t, worker_init, worker_loop
   use utils, only: stdout_line_buffered
   !$ use omp_lib, only: omp_get_max_threads
@@ -28,6 +28,8 @@ program test_decode
   integer :: prompt_ids(MAX_PROMPT), n_prompt
   character(len=1024) :: prompt_str
   logical :: prompt_seen = .false.
+  logical :: cfg_ok
+  character(len=160) :: cfg_reason
 
   call stdout_line_buffered()
   call shmem_init()
@@ -48,8 +50,9 @@ program test_decode
   call build_prompt()
   call validate_prompt_ids(prompt_ids, n_prompt, mdl%params%vocab_size)
 
-  moe_cfg%n_primary = mdl%params%n_expert / n_workers
-  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
+  call moe_config_init(moe_cfg, mdl%params%n_expert, n_workers, cfg_n_total, &
+       cfg_ok, cfg_reason)
+  if (.not. cfg_ok) call fatal('invalid MoE placement: '//trim(cfg_reason))
   if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
     '  expert config: primary=', moe_cfg%n_primary, &
     ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
@@ -113,7 +116,6 @@ contains
         i = i + 1
       end if
     end do
-    if (cfg_n_total > 0) moe_cfg%n_total = cfg_n_total
   end subroutine
 
   subroutine run_engine()

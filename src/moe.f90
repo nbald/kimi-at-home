@@ -4,14 +4,16 @@ module moe
   private
 
   type, public :: moe_config_t
-    integer :: n_primary = 48     ! 384 / 8 workers
-    integer :: n_replicas = 38    ! extra experts per worker (from foreign workers)
-    integer :: n_total = 86       ! n_primary + n_replicas
+    integer :: n_primary = 0
+    integer :: n_replicas = 0
+    integer :: n_total = 0
   end type
 
   public :: moe_router
   public :: moe_router_select
   public :: moe_partition_routes
+  public :: moe_config_init
+  public :: moe_default_n_total
   public :: moe_config_hash
   public :: moe_expert_owner
   public :: moe_replica_local_id
@@ -20,6 +22,93 @@ module moe
   public :: rmsnorm
 
 contains
+
+  pure function moe_default_n_total(n_expert, n_workers) result(n_total)
+    integer, intent(in) :: n_expert, n_workers
+    integer :: n_total
+    integer :: n_primary, n_replicas
+
+    n_total = 0
+    if (n_expert <= 0 .or. n_workers <= 0) return
+    if (mod(n_expert, n_workers) /= 0) return
+
+    n_primary = n_expert / n_workers
+
+    if (n_workers == 8) then
+      ! Current Kimi placement policy: replicate roughly 79% of each
+      ! worker stripe. For K2.6 this derives 48 primary + 38 replicas.
+      n_replicas = min(n_primary, (n_primary * 19) / 24)
+      n_total = n_primary + n_replicas
+    else
+      ! Replica layout is only defined for the validated 8-worker topology.
+      n_total = n_primary
+    end if
+  end function
+
+  subroutine moe_config_init(cfg, n_expert, n_workers, n_total_override, ok, reason)
+    type(moe_config_t), intent(out) :: cfg
+    integer, intent(in) :: n_expert, n_workers, n_total_override
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: reason
+    integer :: n_total
+
+    cfg%n_primary = 0
+    cfg%n_replicas = 0
+    cfg%n_total = 0
+    ok = .false.
+    reason = ''
+
+    if (n_expert <= 0) then
+      reason = 'n_expert must be positive'
+      return
+    end if
+    if (n_workers <= 0) then
+      reason = 'n_workers must be positive'
+      return
+    end if
+    if (mod(n_expert, n_workers) /= 0) then
+      write(reason, '(a,i0,a,i0)') 'n_expert=', n_expert, &
+           ' is not divisible by n_workers=', n_workers
+      return
+    end if
+
+    cfg%n_primary = n_expert / n_workers
+    if (n_total_override > 0) then
+      n_total = n_total_override
+    else
+      n_total = moe_default_n_total(n_expert, n_workers)
+    end if
+
+    if (n_total < cfg%n_primary) then
+      write(reason, '(a,i0,a,i0)') 'n_total=', n_total, &
+           ' is smaller than primary experts per worker=', cfg%n_primary
+      cfg%n_primary = 0
+      return
+    end if
+
+    cfg%n_total = n_total
+    cfg%n_replicas = cfg%n_total - cfg%n_primary
+
+    if (cfg%n_replicas > cfg%n_primary) then
+      write(reason, '(a,i0,a,i0)') 'n_replicas=', cfg%n_replicas, &
+           ' exceeds primary experts per worker=', cfg%n_primary
+      cfg%n_primary = 0
+      cfg%n_replicas = 0
+      cfg%n_total = 0
+      return
+    end if
+
+    if (cfg%n_replicas > 0 .and. n_workers /= 8) then
+      write(reason, '(a,i0)') 'replicated cache placement currently supports exactly 8 workers, got ', &
+           n_workers
+      cfg%n_primary = 0
+      cfg%n_replicas = 0
+      cfg%n_total = 0
+      return
+    end if
+
+    ok = .true.
+  end subroutine
 
   subroutine moe_router(hidden, gate_inp, exp_probs_b, n_embd, n_expert, &
                          n_expert_used, scaling_factor, &

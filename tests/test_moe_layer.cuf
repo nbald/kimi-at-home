@@ -15,7 +15,7 @@ program test_moe_layer
                    engine_decode_token
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free, &
                       dispatch_send, dispatch_wait, dispatch_shutdown
-  use moe, only: moe_config_t, moe_partition_routes
+  use moe, only: moe_config_t, moe_config_init, moe_partition_routes
   use worker, only: worker_state_t, worker_init, worker_loop, &
                     worker_swiglu_expert
   use attention, only: rms_norm_k, f32_gemv_k, sigmoid_bias_k, &
@@ -34,6 +34,8 @@ program test_moe_layer
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
+  logical :: cfg_ok
+  character(len=160) :: cfg_reason
 
   call stdout_line_buffered()
   call shmem_init()
@@ -48,8 +50,13 @@ program test_moe_layer
   end if
 
   mdl = model_load(trim(gguf_path))
-  moe_cfg%n_primary = mdl%params%n_expert / n_workers
-  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
+  call moe_config_init(moe_cfg, mdl%params%n_expert, n_workers, -1, &
+       cfg_ok, cfg_reason)
+  if (.not. cfg_ok) then
+    if (me == 0) write(*,'(a,a)') 'ERROR: invalid MoE placement: ', trim(cfg_reason)
+    call shmem_finalize()
+    error stop
+  end if
 
   call dispatch_init(disp, n_workers, mdl%params%n_embd, mdl%params%n_expert_used)
 

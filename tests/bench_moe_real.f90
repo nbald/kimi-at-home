@@ -13,7 +13,8 @@ program bench_moe_real
   use model, only: model_t, model_load, model_unload, model_tensor_ptr
   use quant, only: q4_0_row_bytes, Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   use worker, only: worker_swiglu_expert, worker_swiglu_q8_0, WORKER_BACKEND_ASM
-  use moe, only: moe_router, moe_partition_routes, moe_config_t, rmsnorm
+  use moe, only: moe_router, moe_partition_routes, moe_config_t, &
+                 moe_config_init, rmsnorm
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
@@ -30,6 +31,8 @@ program bench_moe_real
 
   type(moe_config_t) :: moe_cfg
   integer(c_int) :: me, npes, n_workers, experts_per_worker
+  logical :: cfg_ok
+  character(len=160) :: cfg_reason
 
   ! SHMEM symmetric heap pointers
   type(c_ptr) :: flag_cp, act_cp, nsel_cp, ids_cp, wts_cp
@@ -82,12 +85,16 @@ program bench_moe_real
   me = shmem_my_pe()
   npes = shmem_n_pes()
   n_workers = npes - 1
-  moe_cfg%n_primary = N_EXPERT / max(n_workers, 1)
-  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
 
   if (n_workers < 1 .or. n_workers > MAX_WORKERS) then
     if (me == 0) write(*, '(a,i0)') 'ERROR: need 2-9 PEs, got ', npes
     call shmem_finalize(); stop
+  end if
+  call moe_config_init(moe_cfg, N_EXPERT, n_workers, -1, cfg_ok, cfg_reason)
+  if (.not. cfg_ok) then
+    if (me == 0) write(*,'(a,a)') 'ERROR: invalid MoE placement: ', trim(cfg_reason)
+    call shmem_finalize()
+    error stop
   end if
 
   experts_per_worker = N_EXPERT / n_workers

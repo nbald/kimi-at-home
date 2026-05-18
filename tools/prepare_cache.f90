@@ -2,22 +2,21 @@
 ! Run once per node (not under oshrun). Reads GGUF via pread (no mmap page
 ! cache buildup) + posix_fadvise(FADV_DONTNEED) to evict NFS pages.
 !
-! Layout per worker: n_total experts/layer × 60 layers × 3 projections
-!   Positions 0..47 = primary experts (round-robin: w*48..(w+1)*48-1)
-!   Positions 48..n_total-1 = replicas from foreign workers
+! Layout per worker: n_total experts/layer × n_moe_layers × 3 projections
+!   Positions 0..n_primary-1 = primary experts
+!   Positions n_primary..n_total-1 = replicas from foreign workers
 !
-! Usage: prepare_cache <shard-1.gguf> [--n-total 86] [--node-id N] [--n-workers 8]
+! Usage: prepare_cache <shard-1.gguf> [--n-total N] [--node-id N] [--n-workers 8]
 program prepare_cache
   use iso_c_binding
   use iso_fortran_env, only: error_unit, int8, int32, int64, real32
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
   use model, only: model_t, model_load, model_unload, model_tensor_location
-  use moe, only: moe_config_t, moe_config_hash, moe_local_global_expert_id
+  use moe, only: moe_config_t, moe_config_hash, moe_config_init, &
+                 moe_local_global_expert_id
   use quant, only: q4_0_row_bytes
   implicit none
 
-  integer, parameter :: N_EMBD = 7168, N_FF = 2048
-  integer, parameter :: N_EXPERT = 384, N_LAYERS = 61, N_MOE_LAYERS = 60
   integer, parameter :: CACHE_HEADER_SIZE = 64
   integer, parameter :: CACHE_MAGIC = int(Z'454D494B')
   integer, parameter :: FADV_DONTNEED = 4
@@ -39,11 +38,13 @@ program prepare_cache
     end function
   end interface
 
-  character(len=512) :: gguf_path, shm_path, tname, arg
+  character(len=512) :: gguf_path, shm_path, arg
   type(model_t) :: mdl
   type(moe_config_t) :: moe_cfg
   integer :: node_id = -1, n_workers = 8
-  integer :: socket, w_id, il, i
+  integer :: socket, w_id, moe_il, tensor_layer, i
+  integer :: n_embd, n_ff, n_expert, n_moe_layers, n_dense_lead
+  integer :: cfg_n_total = -1
   integer(int64) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
   integer(int64) :: layer_bytes, total_payload, total_bytes
   integer(int64) :: t0, t1, trate, my_hash, file_hash
@@ -55,6 +56,8 @@ program prepare_cache
   type(c_ptr) :: pp
   real(real32) :: copy_gb
   character(len=64) :: hostname
+  logical :: cfg_ok
+  character(len=160) :: cfg_reason
 
   ! Parse args
   if (command_argument_count() < 1) then
@@ -67,7 +70,7 @@ program prepare_cache
   do while (i <= command_argument_count())
     call get_command_argument(i, arg)
     if (arg == '--n-total') then
-      call get_command_argument(i+1, arg); read(arg,*) moe_cfg%n_total; i = i + 2
+      call get_command_argument(i+1, arg); read(arg,*) cfg_n_total; i = i + 2
     else if (arg == '--node-id') then
       call get_command_argument(i+1, arg); read(arg,*) node_id; i = i + 2
     else if (arg == '--n-workers') then
@@ -76,29 +79,6 @@ program prepare_cache
       i = i + 1
     end if
   end do
-
-  if (n_workers <= 0) then
-    write(*,'(a,i0)') 'FATAL: --n-workers must be positive, got ', n_workers
-    stop
-  end if
-  if (mod(N_EXPERT, n_workers) /= 0) then
-    write(*,'(a,i0,a,i0)') 'FATAL: n_expert=', N_EXPERT, &
-         ' is not divisible by n_workers=', n_workers
-    stop
-  end if
-
-  moe_cfg%n_primary = N_EXPERT / n_workers
-  moe_cfg%n_replicas = moe_cfg%n_total - moe_cfg%n_primary
-  if (moe_cfg%n_replicas < 0) then
-    write(*,'(a,i0,a,i0)') 'FATAL: --n-total is smaller than primary experts per worker: ', &
-         moe_cfg%n_total, ' < ', moe_cfg%n_primary
-    stop
-  end if
-  if (moe_cfg%n_replicas > 0 .and. n_workers /= 8) then
-    write(*,'(a,i0)') 'FATAL: replicated cache placement currently supports exactly 8 workers, got ', &
-         n_workers
-    stop
-  end if
 
   ! Auto-detect node-id from hostname
   if (node_id < 0) then
@@ -127,25 +107,48 @@ program prepare_cache
     end if
   end if
 
-  write(*,'(a,i0,a,i0,a,i0,a,i0)') 'prepare_cache: node=', node_id, &
-       ' n_primary=', moe_cfg%n_primary, ' n_replicas=', moe_cfg%n_replicas, &
-       ' n_total=', moe_cfg%n_total
-
   ! Load model index (mmap headers only, lazy — no expert data touched)
   mdl = model_load(trim(gguf_path))
   if (.not. mdl%loaded) then
     write(*,'(a)') 'FATAL: model_load failed'; stop
   end if
 
-  ! Expert sizes (per expert per layer)
-  gate_exp_bytes = int(q4_0_row_bytes(N_EMBD), int64) * int(N_FF, int64)
-  up_exp_bytes = gate_exp_bytes
-  down_exp_bytes = int(q4_0_row_bytes(N_FF), int64) * int(N_EMBD, int64)
+  n_embd = mdl%params%n_embd
+  n_ff = mdl%params%n_ff_exp
+  n_expert = mdl%params%n_expert
+  n_dense_lead = mdl%params%dense_lead
+  n_moe_layers = mdl%params%n_layer - n_dense_lead
+  call require_positive(n_embd, 'n_embd')
+  call require_positive(n_ff, 'n_ff_exp')
+  call require_positive(n_expert, 'n_expert')
+  call require_positive(mdl%params%n_layer, 'n_layer')
+  if (n_dense_lead < 0 .or. n_dense_lead >= mdl%params%n_layer) then
+    write(error_unit,'(a,i0,a,i0)') 'FATAL: invalid dense_lead=', n_dense_lead, &
+         ' for n_layer=', mdl%params%n_layer
+    stop
+  end if
+  call require_positive(n_moe_layers, 'n_moe_layers')
 
-  ! Cache layout: [gate n_total×60L] [up n_total×60L] [down n_total×60L]
+  call moe_config_init(moe_cfg, n_expert, n_workers, cfg_n_total, cfg_ok, cfg_reason)
+  if (.not. cfg_ok) then
+    write(error_unit,'(a,a)') 'FATAL: invalid MoE cache placement: ', trim(cfg_reason)
+    stop
+  end if
+
+  write(*,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'prepare_cache: node=', node_id, &
+       ' n_embd=', n_embd, ' n_ff=', n_ff, ' n_expert=', n_expert, &
+       ' n_moe_layers=', n_moe_layers, ' n_primary=', moe_cfg%n_primary, &
+       ' n_total=', moe_cfg%n_total
+
+  ! Expert sizes (per expert per layer)
+  gate_exp_bytes = int(q4_0_row_bytes(n_embd), int64) * int(n_ff, int64)
+  up_exp_bytes = gate_exp_bytes
+  down_exp_bytes = int(q4_0_row_bytes(n_ff), int64) * int(n_embd, int64)
+
+  ! Cache layout: [gate n_total×MoE layers] [up n_total×MoE layers] [down ...]
   layer_bytes = int(moe_cfg%n_total, int64) * gate_exp_bytes
-  total_payload = layer_bytes * N_MOE_LAYERS * 2 + &
-       int(moe_cfg%n_total, int64) * down_exp_bytes * N_MOE_LAYERS
+  total_payload = layer_bytes * n_moe_layers * 2 + &
+       int(moe_cfg%n_total, int64) * down_exp_bytes * n_moe_layers
   total_bytes = int(CACHE_HEADER_SIZE, int64) + total_payload
   copy_gb = real(total_payload) / 1.0e9
 
@@ -195,12 +198,15 @@ program prepare_cache
     call system_clock(count_rate=trate)
     call system_clock(t0)
 
-    do il = 1, N_MOE_LAYERS
-      call copy_layer_pread(il, 'gate', gate_exp_bytes, 0_int64)
-      call copy_layer_pread(il, 'up', up_exp_bytes, layer_bytes * N_MOE_LAYERS)
-      call copy_layer_pread(il, 'down', down_exp_bytes, &
-           layer_bytes * N_MOE_LAYERS * 2)
-      if (mod(il, 10) == 0) write(*,'(a,i0,a,i0)') '    layer ', il, '/', N_MOE_LAYERS
+    do moe_il = 1, n_moe_layers
+      tensor_layer = n_dense_lead + moe_il - 1
+      call copy_layer_pread(moe_il, tensor_layer, 'gate', gate_exp_bytes, 0_int64)
+      call copy_layer_pread(moe_il, tensor_layer, 'up', up_exp_bytes, &
+           layer_bytes * n_moe_layers)
+      call copy_layer_pread(moe_il, tensor_layer, 'down', down_exp_bytes, &
+           layer_bytes * n_moe_layers * 2)
+      if (mod(moe_il, 10) == 0) write(*,'(a,i0,a,i0)') '    layer ', moe_il, '/', &
+           n_moe_layers
     end do
 
     call system_clock(t1)
@@ -217,8 +223,8 @@ program prepare_cache
 
 contains
 
-  subroutine copy_layer_pread(layer, proj_name, exp_bytes, section_offset)
-    integer, intent(in) :: layer
+  subroutine copy_layer_pread(moe_layer, tensor_layer, proj_name, exp_bytes, section_offset)
+    integer, intent(in) :: moe_layer, tensor_layer
     character(*), intent(in) :: proj_name
     integer(int64), intent(in) :: exp_bytes, section_offset
     integer :: local_id, global_eid
@@ -230,7 +236,8 @@ contains
     integer(c_long) :: nread
     integer(c_int) :: rc
 
-    write(tensor_name, '(a,i0,a,a,a)') 'blk.', layer, '.ffn_', trim(proj_name), '_exps.weight'
+    write(tensor_name, '(a,i0,a,a,a)') 'blk.', tensor_layer, '.ffn_', &
+         trim(proj_name), '_exps.weight'
     call model_tensor_location(mdl, trim(tensor_name), shard_fd, file_off)
     if (shard_fd < 0) then
       write(*,'(a,a)') '  FATAL: tensor not found: ', trim(tensor_name)
@@ -248,7 +255,7 @@ contains
 
       ! Destination in tmpfs
       dst_offset = section_offset + &
-           int(layer - 1, int64) * int(moe_cfg%n_total, int64) * exp_bytes + &
+           int(moe_layer - 1, int64) * int(moe_cfg%n_total, int64) * exp_bytes + &
            int(local_id, int64) * exp_bytes
       da = transfer(c_loc(shm_ptr(1)), da) + int(dst_offset, c_intptr_t)
       dp = transfer(da, dp)
@@ -257,16 +264,27 @@ contains
       nread = c_pread(int(shard_fd, c_int), dp, &
            int(exp_bytes, c_size_t), &
            int(file_off + int(global_eid, int64) * exp_bytes, c_long))
-      call require_full_pread(nread, exp_bytes, trim(tensor_name), layer, &
+      call require_full_pread(nread, exp_bytes, trim(tensor_name), tensor_layer, &
            proj_name, local_id, global_eid, &
            file_off + int(global_eid, int64) * exp_bytes)
     end do
 
-    ! Evict NFS pages for this tensor (all 384 experts)
+    ! Evict NFS pages for this tensor (all routed experts)
     rc = c_fadvise(int(shard_fd, c_int), &
          int(file_off, c_long), &
-         int(int(N_EXPERT, int64) * exp_bytes, c_long), &
+         int(int(n_expert, int64) * exp_bytes, c_long), &
          int(FADV_DONTNEED, c_int))
+    if (rc /= 0) write(error_unit,'(a,a,a,i0)') '  WARN: posix_fadvise failed for ', &
+         trim(tensor_name), ' rc=', rc
+  end subroutine
+
+  subroutine require_positive(value, name)
+    integer, intent(in) :: value
+    character(*), intent(in) :: name
+
+    if (value > 0) return
+    write(error_unit,'(a,a,a,i0)') 'FATAL: invalid model parameter ', trim(name), '=', value
+    stop
   end subroutine
 
   subroutine require_full_pread(nread, expected, tensor_name, layer, proj_name, &
