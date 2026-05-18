@@ -332,7 +332,20 @@ $(BUILDDIR)/test_attn_kv: $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                           $(TESTDIR)/test_attn_kv.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ $(ORACLE_LINK) -lcudadevrt -lcuda
 
+$(BUILDDIR)/test_moe_layer: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                            $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
+                            $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                            $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                            $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                            $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
+                            $(BUILDDIR)/infer.o $(BUILDDIR)/ggml_oracle.o \
+                            $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                            $(TESTDIR)/test_moe_layer.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \
+	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) $(ORACLE_LINK) -lcudadevrt -lcuda
+
 test-layer: $(BUILDDIR)/test_layer_attn $(BUILDDIR)/test_attn_kv
+test-moe: $(BUILDDIR)/test_moe_layer
 
 clean:
 	rm -rf $(BUILDDIR)
