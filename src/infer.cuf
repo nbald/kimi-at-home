@@ -668,7 +668,8 @@ contains
   end subroutine
 
   ! Prefill + auto-regressive generation loop
-  subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
+  subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
+       forced_ids, n_forced)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_shutdown
     use moe, only: moe_config_t
@@ -677,19 +678,31 @@ contains
     type(model_t), intent(in) :: mdl
     integer, intent(in) :: prompt_ids(:), n_prompt, n_generate
     type(moe_config_t), intent(in) :: moe_cfg
+    integer, intent(in), optional :: forced_ids(:), n_forced
 
     real(4), device, allocatable :: d_logits(:)
     real(4), allocatable :: h_logits(:)
-    integer :: it, n_total, pos, cur_token, argmax, k
+    integer :: it, n_total, pos, cur_token, argmax, k, forced_limit, gen_pos
     real(4) :: max_val, lse
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
-    logical :: is_last_prefill
+    logical :: is_last_prefill, use_forced
 
     if (n_prompt <= 0) error stop 'engine_generate: prompt must not be empty'
     if (n_prompt > size(prompt_ids)) error stop 'engine_generate: n_prompt exceeds prompt_ids size'
     do k = 1, n_prompt
       call validate_token_id(prompt_ids(k), eng%n_vocab, 'engine_generate prompt')
     end do
+    forced_limit = 0
+    if (present(forced_ids) .or. present(n_forced)) then
+      if (.not. present(forced_ids) .or. .not. present(n_forced)) &
+        error stop 'engine_generate: forced_ids and n_forced must be passed together'
+      if (n_forced < 0) error stop 'engine_generate: n_forced must be non-negative'
+      if (n_forced > size(forced_ids)) error stop 'engine_generate: n_forced exceeds forced_ids size'
+      forced_limit = min(n_forced, max(0, n_generate))
+      do k = 1, forced_limit
+        call validate_token_id(forced_ids(k), eng%n_vocab, 'engine_generate teacher forcing')
+      end do
+    end if
 
     allocate(d_logits(eng%n_vocab), h_logits(eng%n_vocab))
 
@@ -698,12 +711,23 @@ contains
     call system_clock(count_rate=trate)
 
     write(*,'(a,i0,a,i0,a)') '  prefill: ', n_prompt, ', generate: ', n_generate, ' tokens'
+    if (forced_limit > 0) &
+      write(*,'(a,i0,a)') '  teacher forcing: ', forced_limit, ' generated input tokens'
 
     do it = 1, n_total
       if (pos >= eng%max_ctx) then
         write(*,'(a,i0)') '  KV cache full at pos=', pos; exit
       end if
-      cur_token = merge(prompt_ids(it), argmax - 1, it <= n_prompt)
+      use_forced = .false.
+      gen_pos = it - n_prompt
+      if (it <= n_prompt) then
+        cur_token = prompt_ids(it)
+      else if (gen_pos <= forced_limit) then
+        cur_token = forced_ids(gen_pos)
+        use_forced = .true.
+      else
+        cur_token = argmax - 1
+      end if
       is_last_prefill = (it == n_prompt)
       if (is_last_prefill) call system_clock(t0)
       if (it == n_prompt + 1) call system_clock(t_gen_start)
@@ -734,7 +758,13 @@ contains
         call print_topk(h_logits, eng%n_vocab, 20, lse)
       else
         lse = logsumexp(h_logits, eng%n_vocab)
-        write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', argmax-1, '  val=', max_val
+        if (use_forced) then
+          write(*,'(a,i0,a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', &
+               argmax-1, '  forced=', cur_token, '  val=', max_val
+        else
+          write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', &
+               argmax-1, '  val=', max_val
+        end if
         call print_topk(h_logits, eng%n_vocab, 20, lse)
       end if
     end do

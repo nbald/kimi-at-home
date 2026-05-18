@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end logprob validation against llama.cpp CPU reference vectors.
 
-Runs kimi-engine on the cluster for each reference prompt, parses the
-TOP output lines, and computes comparison metrics.
+Runs kimi-engine on the cluster for each reference prompt, teacher-forces
+the reference continuation after the first generated position, parses the
+TOP output lines, and computes comparison metrics on the reference prefix.
 
 Usage:
   python3 tests/test_logprobs.py [--quick] [--all] [--max-tok N]
@@ -16,7 +17,7 @@ GGUF = "/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD
 HPCX_BIN = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/bin"
 HPCX_LIB = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/lib"
 NV_BIN = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin"
-N_GEN = 5  # tokens to generate per prompt
+N_GEN = 5  # reference positions to compare per prompt
 
 def load_refs(max_tok):
     refs = []
@@ -31,8 +32,14 @@ def load_refs(max_tok):
             refs.append(v)
     return refs
 
-def run_engine(prompt_ids, n_gen):
+def run_engine(prompt_ids, n_positions, forced_ids):
     prompt_arg = ",".join(str(x) for x in prompt_ids)
+    forced_arg = ",".join(str(x) for x in forced_ids)
+    # test_decode prints one TOP line after the last prompt token, then one
+    # more after each generated input token. To compare N reference positions,
+    # feed the first N-1 reference tokens as generated inputs.
+    n_steps = max(0, n_positions - 1)
+    forced_clause = f" --teacher-forcing {forced_arg}" if forced_ids else ""
     script = f"""cd /home/nicolas/kimi-engine
 export PATH={NV_BIN}:{HPCX_BIN}:$PATH
 export LD_LIBRARY_PATH={HPCX_LIB}:${{LD_LIBRARY_PATH:-}}
@@ -40,7 +47,7 @@ export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_B
 oshrun -np 9 \\
   --host gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2 \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  build/test_decode '{GGUF}' --prompt {prompt_arg} --generate {n_gen}
+  build/test_decode '{GGUF}' --prompt {prompt_arg} --generate {n_steps}{forced_clause}
 """
     try:
         r = subprocess.run(["ssh", "gpu-5-ib", "bash"],
@@ -133,7 +140,7 @@ def main():
 
     refs = load_refs(max_tok)
     print(f"=== kimi-engine logprob validation ===")
-    print(f"Prompts: {len(refs)} (max {max_tok} tokens), generating {N_GEN} tokens each")
+    print(f"Prompts: {len(refs)} (max {max_tok} tokens), comparing {N_GEN} teacher-forced positions each")
     print()
 
     all_metrics = []
@@ -143,11 +150,12 @@ def main():
         n_prompt = ref["n_prompt_tokens"]
         prompt_ids = ref["prompt_token_ids"]
         ref_tokens = ref["tokens"][:N_GEN]
+        forced_ids = [tok["id"] for tok in ref_tokens[:-1]]
 
         print(f"[{ti+1}/{len(refs)}] #{pid} ({n_prompt} tok) ", end="", flush=True)
 
         kill_stale()
-        output = run_engine(prompt_ids, N_GEN)
+        output = run_engine(prompt_ids, len(ref_tokens), forced_ids)
 
         our_positions = parse_top_lines(output)
         if not our_positions:
