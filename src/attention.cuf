@@ -622,15 +622,15 @@ contains
     n_head = layer%n_head        ! 64
     head_k = layer%qk_nope + qk_r  ! 192
     ! YaRN-adjusted kq_scale (matches llama.cpp deepseek2.cpp)
-    ! K2.6: yarn_attn_factor=0.7063 (after pre-adjustment), freq_scale=1/64, yarn_log_mul=0.1
-    ! attn_factor_org = 0.7063 * (1+0.1*ln(64)) = 1.0
-    ! mscale = 1.0 * (1+0.01*ln(64)) = 1.0416
-    ! kq_scale = 1.0416^2 / sqrt(192) = 0.0783
+    ! llama.cpp divides GGUF yarn_log_multiplier (0.1) by 0.1 → internal value 1.0
+    ! attn_factor_org = 0.70627 * (1+0.1*ln(64)) = 1.0
+    ! mscale = 1.0 * (1+0.1*1.0*ln(64)) = 1.4159
+    ! kq_scale = 1.4159^2 / sqrt(192) = 0.1447
     block
       real(4) :: mscale, attn_factor_org
-      real(4), parameter :: YARN_ATTN_FACTOR = 0.70627  ! pre-adjusted by llama.cpp context init
+      real(4), parameter :: YARN_ATTN_FACTOR = 0.70627
       real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
-      real(4), parameter :: YARN_LOG_MUL = 0.1
+      real(4), parameter :: YARN_LOG_MUL = 1.0  ! GGUF 0.1 / 0.1 (deepseek2.cpp line 37)
       attn_factor_org = YARN_ATTN_FACTOR * (1.0 + 0.1 * log(1.0 / FREQ_SCALE))
       mscale = attn_factor_org * (1.0 + 0.1 * YARN_LOG_MUL * log(1.0 / FREQ_SCALE))
       scale = mscale * mscale / sqrt(real(head_k))
