@@ -30,6 +30,13 @@ module attention
     integer :: q_full       = 0
     integer :: kv_a_dim     = 0
     integer :: out_dim      = 0
+    real(4) :: rope_freq_base = 10000.0
+    real(4) :: rope_freq_scale = 1.0
+    real(4) :: rope_ext_factor = 0.0
+    real(4) :: rope_mscale = 1.0
+    real(4) :: rope_kq_mscale = 1.0
+    real(4) :: rope_corr_dim_low = 0.0
+    real(4) :: rope_corr_dim_high = 0.0
     logical :: loaded = .false.
   end type
 
@@ -130,21 +137,17 @@ contains
   ! YaRN RoPE in GGML_ROPE_TYPE_NORMAL layout: pairs are consecutive
   ! values (0,1), (2,3), ... . DeepSeek2/Kimi reports rope type 0 in
   ! llama.cpp; using NEOX half-split pairs here diverges from llama.
-  ! K2.6 params: freq_base=50000, freq_scale=1/64, ext_factor=1.0,
-  ! corr_dims=[8,20], mscale≈1.0 (attn_factor=0.70627 pre-adjusted)
-  attributes(global) subroutine rope_normal_k(x, n_dim, n_heads, stride, pos, theta)
+  ! RoPE/YaRN parameters are loaded from GGUF and finalized once on host;
+  ! the kernel receives only cheap scalar values for the hot path.
+  attributes(global) subroutine rope_normal_k(x, n_dim, n_heads, stride, pos, &
+       freq_base, freq_scale, ext_factor, mscale, corr_dim_low, corr_dim_high)
     real(4), intent(inout) :: x(*)
     integer, value :: n_dim, n_heads, stride, pos
-    real(4), value :: theta
+    real(4), value :: freq_base, freq_scale, ext_factor, mscale
+    real(4), value :: corr_dim_low, corr_dim_high
     integer :: h, i, i0, half, base, j
-    real(4) :: freq, theta_ext, theta_int, theta_final, ramp_mix, y
+    real(4) :: theta_ext, theta_int, theta_final, ramp_mix, y
     real(4) :: angle, cs, sn, a, b
-    ! YaRN parameters (K2.6 specific)
-    real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
-    real(4), parameter :: EXT_FACTOR = 1.0
-    real(4), parameter :: CORR_DIM_LOW = 8.0
-    real(4), parameter :: CORR_DIM_HIGH = 20.0
-    real(4), parameter :: MSCALE = 1.0  ! 0.70627 * (1+0.1*ln(64)) ≈ 1.0
 
     h = blockIdx%x - 1
     if (h >= n_heads) return
@@ -156,18 +159,21 @@ contains
     i0 = 2 * i  ! dimension index (0, 2, 4, ...)
 
     ! Base frequency for this dimension
-    theta_ext = 1.0 / (theta ** (real(i0) / real(n_dim)))
+    theta_ext = 1.0 / (freq_base ** (real(i0) / real(n_dim)))
 
     ! YaRN frequency interpolation
-    theta_int = FREQ_SCALE * theta_ext
-    ! Ramp: 1.0 for low dims (extrapolate), 0.0 for high dims (interpolate)
-    y = (real(i0) / 2.0 - CORR_DIM_LOW) / max(0.001, CORR_DIM_HIGH - CORR_DIM_LOW)
-    ramp_mix = (1.0 - min(1.0, max(0.0, y))) * EXT_FACTOR
-    theta_final = theta_int * (1.0 - ramp_mix) + theta_ext * ramp_mix
+    theta_int = freq_scale * theta_ext
+    theta_final = theta_int
+    if (ext_factor /= 0.0) then
+      ! Ramp: 1.0 for low dims (extrapolate), 0.0 for high dims (interpolate)
+      y = (real(i0) / 2.0 - corr_dim_low) / max(0.001, corr_dim_high - corr_dim_low)
+      ramp_mix = (1.0 - min(1.0, max(0.0, y))) * ext_factor
+      theta_final = theta_int * (1.0 - ramp_mix) + theta_ext * ramp_mix
+    end if
 
     angle = real(pos) * theta_final
-    cs = cos(angle) * MSCALE
-    sn = sin(angle) * MSCALE
+    cs = cos(angle) * mscale
+    sn = sin(angle) * mscale
     j = 2 * i
     a = x(base + j + 1)
     b = x(base + j + 2)
@@ -459,6 +465,13 @@ contains
     layer%kv_lora_rank = mdl%params%kv_lora_rank
     layer%qk_rope     = mdl%params%key_length - mdl%params%kv_lora_rank
     layer%kv_a_dim    = mdl%params%key_length
+    layer%rope_freq_base = mdl%params%rope_freq_base
+    layer%rope_freq_scale = mdl%params%rope_freq_scale
+    layer%rope_ext_factor = mdl%params%yarn_ext_factor
+    layer%rope_mscale = mdl%params%rope_mscale
+    layer%rope_kq_mscale = mdl%params%rope_kq_mscale
+    layer%rope_corr_dim_low = mdl%params%rope_corr_dim_low
+    layer%rope_corr_dim_high = mdl%params%rope_corr_dim_high
 
     idx = model_find_tensor(mdl, trim(pfx)//'attn_k_b.weight')
     if (idx == 0) then; write(*,'(a)') 'attn_load: attn_k_b not found'; return; end if
@@ -566,9 +579,13 @@ contains
       call dump_d('a.kvc', sc%kv_cmpr, 8, stream)
     end if
     call rope_normal_k<<<layer%n_head, 32, 0, stream>>>(sc%q(layer%qk_nope + 1), &
-         layer%qk_rope, layer%n_head, head_k, pos, 50000.0)
+         layer%qk_rope, layer%n_head, head_k, pos, layer%rope_freq_base, &
+         layer%rope_freq_scale, layer%rope_ext_factor, layer%rope_mscale, &
+         layer%rope_corr_dim_low, layer%rope_corr_dim_high)
     call rope_normal_k<<<1, 32, 0, stream>>>(sc%kv(layer%kv_lora_rank + 1), &
-         layer%qk_rope, 1, layer%qk_rope, pos, 50000.0)
+         layer%qk_rope, 1, layer%qk_rope, pos, layer%rope_freq_base, &
+         layer%rope_freq_scale, layer%rope_ext_factor, layer%rope_mscale, &
+         layer%rope_corr_dim_low, layer%rope_corr_dim_high)
 
     ! --- 5. wk_b absorption ---
     block
@@ -634,20 +651,8 @@ contains
     kv_dim = kv_lr + qk_r       ! 576
     n_head = layer%n_head        ! 64
     head_k = layer%qk_nope + qk_r  ! 192
-    ! YaRN-adjusted kq_scale (matches llama.cpp deepseek2.cpp)
-    ! llama.cpp divides GGUF yarn_log_multiplier (0.1) by 0.1 → internal value 1.0
-    ! attn_factor_org = 0.70627 * (1+0.1*ln(64)) = 1.0
-    ! mscale = 1.0 * (1+0.1*1.0*ln(64)) = 1.4159
-    ! kq_scale = 1.4159^2 / sqrt(192) = 0.1447
-    block
-      real(4) :: mscale, attn_factor_org
-      real(4), parameter :: YARN_ATTN_FACTOR = 0.70627
-      real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
-      real(4), parameter :: YARN_LOG_MUL = 1.0  ! GGUF 0.1 / 0.1 (deepseek2.cpp line 37)
-      attn_factor_org = YARN_ATTN_FACTOR * (1.0 + 0.1 * log(1.0 / FREQ_SCALE))
-      mscale = attn_factor_org * (1.0 + 0.1 * YARN_LOG_MUL * log(1.0 / FREQ_SCALE))
-      scale = mscale * mscale / sqrt(real(head_k))
-    end block
+    ! YaRN-adjusted kq_scale, finalized from GGUF model metadata.
+    scale = layer%rope_kq_mscale * layer%rope_kq_mscale / sqrt(real(head_k))
     n_ctx = pos + 1
     nb_kv = kv_lr / QK
 

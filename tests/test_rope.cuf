@@ -11,8 +11,11 @@ program test_rope
   integer :: i, istat, pos, pass, fail
   real(4), parameter :: FREQ_BASE = 50000.0
   real(4), parameter :: FREQ_SCALE = 1.0 / 64.0
+  real(4), parameter :: EXT_FACTOR = 1.0
   real(4), parameter :: ATTN_FACTOR = 0.70627
   real(4), parameter :: BETA_FAST = 32.0, BETA_SLOW = 1.0
+  real(4), parameter :: CORR_DIM_LOW = 8.0, CORR_DIM_HIGH = 20.0
+  real(4), parameter :: ROPE_MSCALE = ATTN_FACTOR * (1.0 + 0.1 * log(1.0 / FREQ_SCALE))
   integer, parameter :: N_CTX_ORIG = 4096
   ! Frozen fixtures generated from the llama.cpp fork via ggml_rope_ext
   ! with GGML_ROPE_TYPE_NORMAL and the K2.6 YaRN parameters above.
@@ -63,12 +66,13 @@ program test_rope
     h_x(i) = sin(real(i) * 0.3)
   end do
   d_x = h_x
-  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, 0, &
+       FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, 0, FREQ_BASE, FREQ_SCALE, &
-       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+       EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
   l2_diff = sqrt(sum((h_gpu - h_ref)**2))
@@ -93,12 +97,13 @@ program test_rope
     h_x(i) = sin(real(i) * 0.3)
   end do
   d_x = h_x
-  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
+       FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
-       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+       EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
   l2_diff = sqrt(sum((h_gpu - h_ref)**2))
@@ -123,12 +128,13 @@ program test_rope
     h_x(i) = cos(real(i) * 0.15) * 0.5
   end do
   d_x = h_x
-  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
+       FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
   call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
-       1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+       EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
 
   l2_ref  = sqrt(sum(h_ref * h_ref))
   l2_diff = sqrt(sum((h_gpu - h_ref)**2))
@@ -155,7 +161,8 @@ program test_rope
     h_x(i) = real(i) * 0.01
   end do
   d_x = h_x
-  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+  call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
+       FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
   istat = cudaDeviceSynchronize()
   h_gpu = d_x
 
@@ -195,7 +202,8 @@ contains
     end do
 
     d_x = h_x
-    call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, FREQ_BASE)
+    call rope_normal_k<<<N_HEADS, 32>>>(d_x, N_DIM, N_HEADS, STRIDE, pos, &
+         FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ROPE_MSCALE, CORR_DIM_LOW, CORR_DIM_HIGH)
     istat = cudaDeviceSynchronize()
     h_gpu = d_x
 
@@ -216,7 +224,7 @@ contains
     end if
 
     call ref_rope_yarn_normal(h_x, h_ref, N_DIM, pos, FREQ_BASE, FREQ_SCALE, &
-         1.0, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
+         EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW, N_CTX_ORIG)
     oracle_err = maxval(abs(h_ref - expected))
     write(*,'(a,a,a,es10.3)') '  ', trim(name), &
          ' oracle max_err=', oracle_err

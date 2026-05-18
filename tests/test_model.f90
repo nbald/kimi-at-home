@@ -56,6 +56,46 @@ contains
       write(*, '(a,es12.4)') 'FAIL: rope_theta = ', m%params%rope_theta
       error stop
     end if
+    if (abs(m%params%rope_freq_base - 50000.0) > 1.0) then
+      write(*, '(a,es12.4)') 'FAIL: rope_freq_base = ', m%params%rope_freq_base
+      error stop
+    end if
+    if (abs(m%params%rope_freq_scale - 1.0/64.0) > 1.0e-6) then
+      write(*, '(a,es12.4)') 'FAIL: rope_freq_scale = ', m%params%rope_freq_scale
+      error stop
+    end if
+    call assert_eq(m%params%n_ctx_train, 262144, 'n_ctx_train')
+    call assert_eq(m%params%n_ctx_orig_yarn, 4096, 'n_ctx_orig_yarn')
+    if (trim(m%params%rope_scaling_type) /= 'yarn') then
+      write(*, '(a,a)') 'FAIL: rope_scaling_type = ', trim(m%params%rope_scaling_type)
+      error stop
+    end if
+    if (abs(m%params%yarn_ext_factor - 1.0) > 1.0e-6) then
+      write(*, '(a,es12.4)') 'FAIL: yarn_ext_factor = ', m%params%yarn_ext_factor
+      error stop
+    end if
+    if (abs(m%params%yarn_attn_factor - 0.70627) > 1.0e-4) then
+      write(*, '(a,es12.4)') 'FAIL: yarn_attn_factor = ', m%params%yarn_attn_factor
+      error stop
+    end if
+    if (abs(m%params%rope_yarn_log_mul - 1.0) > 1.0e-6) then
+      write(*, '(a,es12.4)') 'FAIL: rope_yarn_log_mul = ', m%params%rope_yarn_log_mul
+      error stop
+    end if
+    if (abs(m%params%rope_corr_dim_low - 8.0) > 1.0e-6 .or. &
+        abs(m%params%rope_corr_dim_high - 20.0) > 1.0e-6) then
+      write(*, '(a,2es12.4)') 'FAIL: rope_corr_dims = ', &
+           m%params%rope_corr_dim_low, m%params%rope_corr_dim_high
+      error stop
+    end if
+    if (abs(m%params%rope_mscale - 1.0) > 1.0e-4) then
+      write(*, '(a,es12.4)') 'FAIL: rope_mscale = ', m%params%rope_mscale
+      error stop
+    end if
+    if (abs(m%params%rope_kq_mscale - 1.4159) > 1.0e-3) then
+      write(*, '(a,es12.4)') 'FAIL: rope_kq_mscale = ', m%params%rope_kq_mscale
+      error stop
+    end if
 
     write(*, '(a)') '  params OK'
   end subroutine

@@ -128,8 +128,11 @@ program test_attn_kv
   call ref_gemv_q8_0(wkv_a_ptr, kv_dim, n_embd, ref_normed, ref_kv)
   call ref_rmsnorm(ref_kv(1:kv_lr), h_kv_a_norm, ref_kv_cmpr, kv_lr, 1.0e-5)
   ref_k_pe = ref_kv(kv_lr+1 : kv_dim)
-  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 0, 50000.0, &
-       1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 0, &
+       mdl%params%rope_freq_base, mdl%params%rope_freq_scale, &
+       mdl%params%yarn_ext_factor, mdl%params%yarn_attn_factor, &
+       mdl%params%yarn_beta_fast, mdl%params%yarn_beta_slow, &
+       mdl%params%n_ctx_orig_yarn)
   ref_kv_cache(1:kv_lr, 1) = ref_kv_cmpr
   ref_kv_cache(kv_lr+1:kv_dim, 1) = ref_k_pe
 
@@ -153,8 +156,11 @@ program test_attn_kv
   call ref_gemv_q8_0(wkv_a_ptr, kv_dim, n_embd, ref_normed, ref_kv)
   call ref_rmsnorm(ref_kv(1:kv_lr), h_kv_a_norm, ref_kv_cmpr, kv_lr, 1.0e-5)
   ref_k_pe = ref_kv(kv_lr+1 : kv_dim)
-  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 1, 50000.0, &
-       1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 1, &
+       mdl%params%rope_freq_base, mdl%params%rope_freq_scale, &
+       mdl%params%yarn_ext_factor, mdl%params%yarn_attn_factor, &
+       mdl%params%yarn_beta_fast, mdl%params%yarn_beta_slow, &
+       mdl%params%n_ctx_orig_yarn)
   ref_kv_cache(1:kv_lr, 2) = ref_kv_cmpr
   ref_kv_cache(kv_lr+1:kv_dim, 2) = ref_k_pe
 
@@ -178,8 +184,11 @@ program test_attn_kv
   call ref_gemv_q8_0(wkv_a_ptr, kv_dim, n_embd, ref_normed, ref_kv)
   call ref_rmsnorm(ref_kv(1:kv_lr), h_kv_a_norm, ref_kv_cmpr, kv_lr, 1.0e-5)
   ref_k_pe = ref_kv(kv_lr+1 : kv_dim)
-  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 2, 50000.0, &
-       1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+  call ref_rope_yarn_normal(ref_k_pe, ref_k_pe, qk_rope, 2, &
+       mdl%params%rope_freq_base, mdl%params%rope_freq_scale, &
+       mdl%params%yarn_ext_factor, mdl%params%yarn_attn_factor, &
+       mdl%params%yarn_beta_fast, mdl%params%yarn_beta_slow, &
+       mdl%params%n_ctx_orig_yarn)
   ref_kv_cache(1:kv_lr, 3) = ref_kv_cmpr
   ref_kv_cache(kv_lr+1:kv_dim, 3) = ref_k_pe
 
@@ -209,8 +218,11 @@ program test_attn_kv
   allocate(ref_q_pe(qk_rope))
   do h = 1, n_head
     ref_q_pe = ref_q_full((h-1)*head_k + qk_nope + 1 : (h-1)*head_k + head_k)
-    call ref_rope_yarn_normal(ref_q_pe, ref_q_pe, qk_rope, 2, 50000.0, &
-         1.0/64.0, 1.0, 0.70627, 32.0, 1.0, 4096)
+    call ref_rope_yarn_normal(ref_q_pe, ref_q_pe, qk_rope, 2, &
+         mdl%params%rope_freq_base, mdl%params%rope_freq_scale, &
+         mdl%params%yarn_ext_factor, mdl%params%yarn_attn_factor, &
+         mdl%params%yarn_beta_fast, mdl%params%yarn_beta_slow, &
+         mdl%params%n_ctx_orig_yarn)
     ref_q_full((h-1)*head_k + qk_nope + 1 : (h-1)*head_k + head_k) = ref_q_pe
   end do
 
@@ -255,12 +267,7 @@ program test_attn_kv
 
   ! Attention scores + softmax + V weighted sum (3 KV positions)
   ! kq_scale (same as in attn_with_kv_cache)
-  block
-    real(4) :: mscale, attn_factor_org
-    attn_factor_org = 0.70627 * (1.0 + 0.1 * log(64.0))
-    mscale = attn_factor_org * (1.0 + 0.1 * 1.0 * log(64.0))
-    scale = mscale * mscale / sqrt(real(head_k))
-  end block
+  scale = mdl%params%rope_kq_mscale * mdl%params%rope_kq_mscale / sqrt(real(head_k))
 
   allocate(ref_v_weighted(kv_lr, n_head))
   allocate(ref_scores(3))

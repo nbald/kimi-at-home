@@ -24,7 +24,23 @@ module model
     integer :: n_head_kv = 0
     integer :: key_length = 0
     integer :: value_length = 0
+    integer :: n_ctx_train = 0
+    integer :: n_ctx_orig_yarn = 0
+    character(len=16) :: rope_scaling_type = 'linear'
     real(real32) :: rope_theta = 0.0
+    real(real32) :: rope_freq_base = 10000.0
+    real(real32) :: rope_scaling_factor = 0.0
+    real(real32) :: rope_freq_scale = 1.0
+    real(real32) :: yarn_ext_factor = -1.0
+    real(real32) :: yarn_attn_factor = 1.0
+    real(real32) :: yarn_beta_fast = 32.0
+    real(real32) :: yarn_beta_slow = 1.0
+    real(real32) :: rope_yarn_log_mul = 0.0
+    real(real32) :: rope_attn_factor = 1.0
+    real(real32) :: rope_corr_dim_low = 0.0
+    real(real32) :: rope_corr_dim_high = 0.0
+    real(real32) :: rope_mscale = 1.0
+    real(real32) :: rope_kq_mscale = 1.0
     real(real32) :: routed_scaling_factor = 1.0
     integer :: expert_gating_func = 0
     integer :: expert_weights_norm = 0
@@ -266,13 +282,29 @@ contains
     call get_u32(gf, pfx // 'attention.q_lora_rank', m%params%q_lora_rank)
     call get_u32(gf, pfx // 'attention.key_length', m%params%key_length)
     call get_u32(gf, pfx // 'attention.value_length', m%params%value_length)
-    call get_f32(gf, pfx // 'rope.freq_base', m%params%rope_theta)
+    call get_u32(gf, pfx // 'context_length', m%params%n_ctx_train)
+    call get_f32(gf, pfx // 'rope.freq_base', m%params%rope_freq_base)
+    call get_str(gf, pfx // 'rope.scaling.type', m%params%rope_scaling_type)
+    call get_f32(gf, pfx // 'rope.scaling.factor', m%params%rope_scaling_factor)
+    if (m%params%rope_scaling_factor == 0.0) &
+      call get_f32(gf, pfx // 'rope.scale_linear', m%params%rope_scaling_factor)
+    m%params%n_ctx_orig_yarn = m%params%n_ctx_train
+    call get_u32(gf, pfx // 'rope.scaling.original_context_length', &
+         m%params%n_ctx_orig_yarn)
+    call get_f32(gf, pfx // 'rope.scaling.attn_factor', m%params%rope_attn_factor)
+    call get_f32(gf, pfx // 'rope.scaling.yarn_ext_factor', m%params%yarn_ext_factor)
+    call get_f32(gf, pfx // 'rope.scaling.yarn_attn_factor', m%params%yarn_attn_factor)
+    call get_f32(gf, pfx // 'rope.scaling.yarn_beta_fast', m%params%yarn_beta_fast)
+    call get_f32(gf, pfx // 'rope.scaling.yarn_beta_slow', m%params%yarn_beta_slow)
+    call get_f32(gf, pfx // 'rope.scaling.yarn_log_multiplier', &
+         m%params%rope_yarn_log_mul)
     call get_f32(gf, pfx // 'expert_weights_scale', m%params%routed_scaling_factor)
     call get_u32(gf, pfx // 'expert_gating_func', m%params%expert_gating_func)
     call get_u32(gf, pfx // 'expert_weights_norm', m%params%expert_weights_norm)
     call get_u32(gf, pfx // 'expert_group_count', m%params%n_expert_groups)
     call get_u32(gf, pfx // 'expert_group_used_count', m%params%n_group_used)
 
+    call finalize_rope_params(m%params, pfx)
     call infer_n_ff_exp(m)
   end subroutine
 
@@ -292,6 +324,105 @@ contains
     integer :: idx
     idx = gguf_find_key(gf, key)
     if (idx > 0) val = gf%kvs(idx)%val_f32
+  end subroutine
+
+  subroutine get_str(gf, key, val)
+    type(gguf_file_t), intent(in) :: gf
+    character(len=*), intent(in) :: key
+    character(len=*), intent(inout) :: val
+    integer :: idx
+    idx = gguf_find_key(gf, key)
+    if (idx > 0) val = gf%kvs(idx)%val_str
+  end subroutine
+
+  subroutine finalize_rope_params(p, pfx)
+    type(model_params_t), intent(inout) :: p
+    character(len=*), intent(in) :: pfx
+    real(real32) :: factor, attn_factor_org, low, high
+
+    if (p%rope_freq_base == 0.0) p%rope_freq_base = 10000.0
+    p%rope_theta = p%rope_freq_base
+
+    if (p%rope_scaling_factor /= 0.0) then
+      p%rope_freq_scale = 1.0 / p%rope_scaling_factor
+    else
+      p%rope_freq_scale = 1.0
+    end if
+
+    if (trim(p%rope_scaling_type) == 'none') p%rope_freq_scale = 1.0
+
+    if (p%yarn_ext_factor < 0.0) then
+      if (trim(p%rope_scaling_type) == 'yarn') then
+        p%yarn_ext_factor = 1.0
+      else
+        p%yarn_ext_factor = 0.0
+      end if
+    end if
+
+    if (trim(pfx) == 'deepseek2.' .and. p%rope_yarn_log_mul /= 0.0) then
+      ! llama.cpp cancels the DeepSeek2 converter's fixed 0.1 multiplier.
+      p%rope_yarn_log_mul = p%rope_yarn_log_mul / 0.1
+    end if
+
+    factor = 1.0 / p%rope_freq_scale
+    if (p%yarn_ext_factor /= 0.0) then
+      if (p%rope_yarn_log_mul /= 0.0) then
+        if (trim(pfx) == 'deepseek2.' .and. p%rope_yarn_log_mul /= 1.0) then
+          p%yarn_attn_factor = 1.0
+        else
+          p%yarn_attn_factor = rope_get_mscale(factor, 1.0_real32) / &
+                               rope_get_mscale(factor, p%rope_yarn_log_mul)
+        end if
+      else
+        p%yarn_attn_factor = rope_get_mscale(factor, 1.0_real32)
+      end if
+      p%yarn_attn_factor = p%yarn_attn_factor / rope_get_mscale(factor, 1.0_real32)
+    end if
+    p%yarn_attn_factor = p%yarn_attn_factor * p%rope_attn_factor
+
+    p%rope_mscale = p%yarn_attn_factor * rope_get_mscale(factor, 1.0_real32)
+    attn_factor_org = p%rope_mscale
+    p%rope_kq_mscale = attn_factor_org * rope_get_mscale(factor, p%rope_yarn_log_mul)
+
+    call rope_corr_dims(p%key_length - p%kv_lora_rank, p%n_ctx_orig_yarn, &
+         p%rope_freq_base, p%yarn_beta_fast, p%yarn_beta_slow, low, high)
+    p%rope_corr_dim_low = low
+    p%rope_corr_dim_high = high
+  end subroutine
+
+  pure function rope_get_mscale(scale, mscale) result(v)
+    real(real32), intent(in) :: scale, mscale
+    real(real32) :: v
+    if (scale <= 1.0) then
+      v = 1.0
+    else
+      v = 1.0 + 0.1 * mscale * log(scale)
+    end if
+  end function
+
+  subroutine rope_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, &
+       low, high)
+    integer, intent(in) :: n_dims, n_ctx_orig
+    real(real32), intent(in) :: freq_base, beta_fast, beta_slow
+    real(real32), intent(out) :: low, high
+    real(real32), parameter :: PI = 3.14159265358979323846
+    real(real32) :: start_dim, end_dim
+
+    if (n_dims <= 0 .or. n_ctx_orig <= 0 .or. freq_base <= 1.0) then
+      low = 0.0
+      high = 0.0
+      return
+    end if
+
+    start_dim = real(n_dims, real32) * &
+         log(real(n_ctx_orig, real32) / (beta_fast * 2.0 * PI)) / &
+         (2.0 * log(freq_base))
+    end_dim = real(n_dims, real32) * &
+         log(real(n_ctx_orig, real32) / (beta_slow * 2.0 * PI)) / &
+         (2.0 * log(freq_base))
+
+    low = max(0.0_real32, real(floor(start_dim), real32))
+    high = min(real(n_dims - 1, real32), real(ceiling(end_dim), real32))
   end subroutine
 
   subroutine infer_n_ff_exp(m)
