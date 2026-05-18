@@ -642,10 +642,10 @@ contains
         write(*,'(a,f8.1,a)') '  last prefill (warm): ', &
              real(t1-t0)/real(trate)*1e3, ' ms'
         write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
-        call print_top5(h_logits, eng%n_vocab)
+        call print_topk(h_logits, eng%n_vocab, 20)
       else
         write(*,'(a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', argmax-1, '  val=', max_val
-        call print_top5(h_logits, eng%n_vocab)
+        call print_topk(h_logits, eng%n_vocab, 20)
       end if
     end do
 
@@ -671,13 +671,21 @@ contains
   subroutine print_top5(logits, n)
     real(4), intent(in) :: logits(:)
     integer, intent(in) :: n
-    integer :: top_ids(5), i, j, best, p
-    real(4) :: top_vals(5), best_val
+    call print_topk(logits, n, 5)
+  end subroutine
+
+  subroutine print_topk(logits, n, k)
+    real(4), intent(in) :: logits(:)
+    integer, intent(in) :: n, k
+    integer, parameter :: MAXK = 20
+    integer :: top_ids(MAXK), i, j, best, p, kk
+    real(4) :: top_vals(MAXK), best_val
     logical :: skip
 
+    kk = min(k, MAXK)
     top_vals = -1e30
     top_ids = 0
-    do i = 1, 5
+    do i = 1, kk
       best_val = -1e30; best = 1
       do j = 1, n
         if (logits(j) > best_val) then
@@ -693,8 +701,15 @@ contains
     end do
 
     write(*,'(a)', advance='no') '    top5:'
-    do i = 1, 5
+    do i = 1, min(kk, 5)
       write(*,'(a,i0,a,f8.3,a)', advance='no') ' ', top_ids(i)-1, '(', top_vals(i), ')'
+    end do
+    write(*,*)
+    ! Machine-parseable: TOP id:logit,id:logit,... (raw logits, Python converts to logprobs)
+    write(*,'(a)', advance='no') '    TOP '
+    do i = 1, kk
+      if (i > 1) write(*,'(a)', advance='no') ','
+      write(*,'(i0,a,f9.4)', advance='no') top_ids(i)-1, ':', top_vals(i)
     end do
     write(*,*)
   end subroutine
