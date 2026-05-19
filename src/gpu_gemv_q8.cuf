@@ -60,7 +60,7 @@ module gpu_gemv_q8
   end interface
 
   public :: q8_gemv, q8_gemv_bench, q8_gemv_kernel_bench
-  public :: q8_1_quant_k, q8_0_q8_1_gemv_k
+  public :: q8_0_quant_k, q8_1_quant_k, q8_0_q8_1_gemv_k
   public :: q8_0_dequant_f16_k
   public :: QK, BB0, BB1, NWARPS, WS
 
@@ -85,6 +85,64 @@ contains
     bits = ior(bits, ishft(iand(int(arr(off+1), 4), 255), 8))
     f = fp16_to_f32(bits)
   end function
+
+  ! Quantize F32 → Q8_0 (34 bytes/block: 2 byte FP16 scale + 32 int8 qs).
+  ! Grid: (nb_total), Block: (32). One block per Q8_0 block.
+  ! For batch: pass nb_total = nb * C (contiguous columns).
+  attributes(global) subroutine q8_0_quant_k(x, q, nb)
+    real(4),    intent(in)    :: x(*)
+    integer(1), intent(inout) :: q(*)
+    integer, value :: nb
+
+    real(4), shared :: sm(32)
+    integer :: ib, iqs, gid, q_off, k
+    real(4) :: xi, amax, d, id
+    integer(4) :: qi
+    integer(1) :: qb
+
+    ib = blockIdx%x - 1
+    if (ib >= nb) return
+    iqs = threadIdx%x - 1
+    gid = ib * QK + iqs + 1
+
+    xi = x(gid)
+    sm(iqs + 1) = xi
+    call syncthreads()
+
+    if (iqs == 0) then
+      amax = 0.0
+      do k = 1, QK
+        if (abs(sm(k)) > amax) amax = abs(sm(k))
+      end do
+      sm(1) = amax
+    end if
+    call syncthreads()
+    amax = sm(1)
+
+    if (amax > 0.0) then
+      id = 127.0 / amax
+    else
+      id = 0.0
+    end if
+    d = amax / 127.0
+    qi = nint(xi * id)
+    qb = qi
+
+    q_off = ib * BB0
+    q(q_off + 2 + iqs + 1) = qb
+
+    if (iqs == 0) then
+      block
+        integer(4) :: dbits
+        integer(1) :: lo, hi
+        dbits = f32_to_fp16_bits(d)
+        lo = iand(dbits, 255)
+        hi = iand(ishft(dbits, -8), 255)
+        q(q_off + 1) = lo
+        q(q_off + 2) = hi
+      end block
+    end if
+  end subroutine
 
   attributes(global) subroutine q8_1_quant_k(x, q, nb)
     real(4),    intent(in)    :: x(*)

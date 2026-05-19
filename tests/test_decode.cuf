@@ -90,7 +90,7 @@ program test_decode
     '  expert config: primary=', moe_cfg%n_primary, &
     ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
 
-  call dispatch_init(disp, n_workers, params%n_embd, params%n_expert_used)
+  call dispatch_init(disp, n_workers, params%n_embd, params%n_expert_used, max_batch=256)
 
   if (me == 0) then
     call run_engine()
@@ -99,7 +99,8 @@ program test_decode
       type(worker_state_t) :: ws
       call worker_init(ws, disp, moe_cfg, me, n_workers, &
            params%n_embd, params%n_ff_exp, &
-           params%n_layer - params%dense_lead)
+           params%n_layer - params%dense_lead, &
+           n_expert=params%n_expert)
       call shmem_barrier_all()
       call worker_loop(ws, disp)
     end block

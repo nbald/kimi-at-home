@@ -261,6 +261,7 @@ if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
 fi
 remote_script+=(
   "export UCX_WARN_UNUSED_ENV_VARS=n"
+  "export SHMEM_SYMMETRIC_SIZE=${SHMEM_SYMMETRIC_SIZE:-256m}"
   "export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}"
   "export OMP_PLACES=${OMP_PLACES:-cores}"
   "export OMP_PROC_BIND=${OMP_PROC_BIND:-false}"

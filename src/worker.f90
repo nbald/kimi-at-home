@@ -19,7 +19,10 @@ module worker
     integer(int64) :: layer_gate_bytes, layer_up_bytes, layer_down_bytes
     integer(int64) :: gate_exp_bytes, up_exp_bytes, down_exp_bytes
     integer :: n_embd, n_ff, n_moe_layers, n_total
+    integer :: n_expert
+    integer :: n_primary
     integer :: w_id
+    integer, allocatable :: global_to_local(:)
     logical :: ready = .false.
   end type
 
@@ -195,10 +198,36 @@ contains
     if (present(reason)) reason = msg
   end subroutine
 
+  ! Unpack Q8_0 wire format into worker internal buffers (buf_q8e, buf_sce).
+  ! Wire: nb blocks × 34 bytes = [2 FP16 scale | 32 int8 qs] per block.
+  ! Output: buf_q8e(1:n) int8 flat, buf_sce(1:nb) float32 scales.
+  ! Skips the F32→Q8_0 quantize: wire Q8_0 → worker Q8_0 directly.
+  subroutine q8_0_unpack_to_bufs(wire_bytes, tok, n_embd)
+    use quant, only: fp16_to_real32_bits
+    integer(1), intent(in) :: wire_bytes(*)
+    integer, intent(in) :: tok, n_embd
+    integer, parameter :: QK = 32, BB = 34
+    integer :: nb, ib, j, boff
+    integer(4) :: hbits
+
+    nb = n_embd / QK
+    boff = (tok - 1) * nb * BB
+
+    do ib = 0, nb - 1
+      hbits = iand(int(wire_bytes(boff + ib * BB + 1), 4), 255) + &
+              ishft(iand(int(wire_bytes(boff + ib * BB + 2), 4), 255), 8)
+      buf_sce(ib + 1) = fp16_to_real32_bits(hbits)
+      do j = 1, QK
+        buf_q8e(ib * QK + j) = wire_bytes(boff + ib * BB + 2 + j)
+      end do
+    end do
+  end subroutine
+
   ! --- Q4_0 SwiGLU: single parallel region (gate+up+SiLU+quantize+down) ---
 
   subroutine worker_swiglu_expert(gate_blocks, up_blocks, down_blocks, &
-                                   activation, n_embd, n_ff, output, backend)
+                                   activation, n_embd, n_ff, output, backend, &
+                                   pre_quantized)
     integer(int8), intent(in), target :: gate_blocks(:)
     integer(int8), intent(in), target :: up_blocks(:)
     integer(int8), intent(in), target :: down_blocks(:)
@@ -206,20 +235,24 @@ contains
     integer, intent(in) :: n_embd, n_ff
     real(real32), intent(out) :: output(:)
     integer, intent(in), optional :: backend
+    logical, intent(in), optional :: pre_quantized
 
     integer :: be, row, nb_gu, rb_gu, nb_d, rb_d, ib, bk, j
     integer(c_intptr_t) :: base_g, base_u, base_d
     type(c_ptr) :: qs_p, sc_p, qs_d_p, sc_d_p
     real(real32) :: g, amax, qd, qid
+    logical :: preq
 
     be = WORKER_BACKEND_ASM
     if (present(backend)) be = backend
+    preq = .false.
+    if (present(pre_quantized)) preq = pre_quantized
 
     call ensure_bufs(n_embd, n_ff)
 
     select case (be)
     case (WORKER_BACKEND_ASM)
-      call q8_0_quantize_row(activation, n_embd, buf_q8e, buf_sce)
+      if (.not. preq) call q8_0_quantize_row(activation, n_embd, buf_q8e, buf_sce)
 
       nb_gu = n_embd / Q4_0_BLOCK_SIZE
       rb_gu = q4_0_row_bytes(n_embd)
@@ -370,15 +403,17 @@ contains
     !$omp end parallel do
   end subroutine
 
-  subroutine worker_init(ws, disp, moe_cfg, me, n_workers, n_embd, n_ff, n_moe_layers)
+  subroutine worker_init(ws, disp, moe_cfg, me, n_workers, n_embd, n_ff, n_moe_layers, &
+       n_expert)
     use iso_c_binding, only: c_size_t, c_intptr_t, c_f_pointer, c_int32_t => c_int32_t
     use dispatch, only: dispatch_t, c_ptr_add, CACHE_HEADER_SIZE, CACHE_MAGIC
-    use moe, only: moe_config_t, moe_config_hash
+    use moe, only: moe_config_t, moe_config_hash, moe_expert_local_id
     use fmmap, only: mmap_t, mmap_open_populate, mmap_status_ok
     type(worker_state_t), intent(inout) :: ws
     type(dispatch_t), intent(in) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
     integer, intent(in) :: me, n_workers, n_embd, n_ff, n_moe_layers
+    integer, intent(in), optional :: n_expert
     type(mmap_t) :: shm_cache
     character(len=128) :: shm_path
     integer(c_size_t) :: total_bytes
@@ -468,6 +503,19 @@ contains
     ws%up_cp = transfer(base_addr, ws%up_cp)
     base_addr = base_addr + int(total_up, c_intptr_t)
     ws%down_cp = transfer(base_addr, ws%down_cp)
+
+    ws%n_expert = 384
+    if (present(n_expert)) ws%n_expert = n_expert
+    ws%n_primary = moe_cfg%n_primary
+    block
+      integer :: eid
+      allocate(ws%global_to_local(0:ws%n_expert - 1))
+      ws%global_to_local = -1
+      do eid = 0, ws%n_expert - 1
+        ws%global_to_local(eid) = moe_expert_local_id(moe_cfg, n_workers, eid, me - 1)
+      end do
+    end block
+
     ws%ready = .true.
   end subroutine
 
@@ -586,7 +634,8 @@ contains
     type(dispatch_t), intent(in) :: disp
 
     integer :: request_id, last_request_id, moe_layer, ns, k, il, lid, resp_off
-    real(real32), allocatable :: partial(:), local_out(:)
+    integer :: ntok, t, tok_off, ids_off
+    real(real32), allocatable :: partial(:), local_out(:), batch_out(:)
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
     integer(c_int) :: fbuf(1)
     integer(int64) :: offset
@@ -594,6 +643,7 @@ contains
     type(c_ptr) :: my_rflag_cp
 
     allocate(partial(ws%n_embd), local_out(ws%n_embd))
+    allocate(batch_out(ws%n_embd * disp%max_batch))
     my_rflag_cp = c_ptr_add(disp%rflag_cp, int(ws%w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
@@ -608,39 +658,143 @@ contains
       moe_layer = disp%req_layer(1)
       if (moe_layer < 0) exit
 
-      ns = disp%req_nsel(1)
-      partial = 0.0_real32
+      ntok = disp%req_ntok(1)
 
-      if (ns > 0) then
-        do k = 1, ns
-          lid = disp%req_ids(k)
-          offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
-          call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
-               ws%gate_exp_bytes, g_slice)
-          offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
-          call get_slice_cp(ws%up_cp, offset, lid, ws%n_total, &
-               ws%up_exp_bytes, u_slice)
-          offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
-          call get_slice_cp(ws%down_cp, offset, lid, ws%n_total, &
-               ws%down_exp_bytes, d_slice)
+      if (ntok > 1) then
+        ! --- Batch path: expert-first iteration for L3 cache reuse ---
+        ! Build (expert_lid, token, weight) work list, sorted by expert.
+        ! Expert weights (~8 MB) stay in L3 CCD (32 MB) across all tokens
+        ! that selected that expert, avoiding DRAM reloads.
+        block
+          integer :: n_work, iw, eid, prev_lid
+          integer :: work_lid(disp%n_used * ntok)
+          integer :: work_tok(disp%n_used * ntok)
+          real(real32) :: work_wt(disp%n_used * ntok)
 
-          call worker_swiglu_expert(g_slice, u_slice, d_slice, &
-               disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM)
-          do il = 1, ws%n_embd
-            partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
+          ! Phase 1: collect work items from pre-partitioned routes.
+          ! PE 0 already ran moe_partition_routes per token and packed
+          ! LOCAL expert IDs for this worker. No global→local mapping needed.
+          n_work = 0
+          do t = 1, ntok
+            ids_off = (t - 1) * disp%n_used
+            ns = disp%req_tok_nsel(t)
+            do k = 1, ns
+              lid = disp%req_tok_ids(ids_off + k)
+              if (lid < 0) cycle
+              n_work = n_work + 1
+              work_lid(n_work) = lid
+              work_tok(n_work) = t
+              work_wt(n_work) = disp%req_tok_wts(ids_off + k)
+            end do
           end do
-        end do
+
+          ! Phase 2: sort by expert local_id (insertion sort, n_work ~ 500)
+          call sort_work_by_expert(work_lid, work_tok, work_wt, n_work)
+
+          ! Phase 3: zero batch output
+          batch_out(1:ws%n_embd * ntok) = 0.0_real32
+
+          ! Ensure scratch buffers exist before q8_0_unpack_to_bufs writes
+          ! to buf_q8e/buf_sce (they are module-level allocatables).
+          call ensure_bufs(ws%n_embd, ws%n_ff)
+
+          ! Phase 4: iterate expert-first — weights stay in L3
+          prev_lid = -1
+          do iw = 1, n_work
+            lid = work_lid(iw)
+            t = work_tok(iw)
+            tok_off = (t - 1) * ws%n_embd
+
+            if (lid /= prev_lid) then
+              offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
+              call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
+                   ws%gate_exp_bytes, g_slice)
+              offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
+              call get_slice_cp(ws%up_cp, offset, lid, ws%n_total, &
+                   ws%up_exp_bytes, u_slice)
+              offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
+              call get_slice_cp(ws%down_cp, offset, lid, ws%n_total, &
+                   ws%down_exp_bytes, d_slice)
+              prev_lid = lid
+            end if
+
+            ! Unpack Q8_0 wire bytes directly into worker buffers,
+            ! skipping the F32 round-trip (dequant + re-quantize).
+            block
+              integer(1), pointer :: act_bytes(:)
+              call c_f_pointer(disp%act_cp, act_bytes, &
+                   [34 * (ws%n_embd / 32) * ntok])
+              call q8_0_unpack_to_bufs(act_bytes, t, ws%n_embd)
+            end block
+            call worker_swiglu_expert(g_slice, u_slice, d_slice, &
+                 partial, &
+                 ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM, &
+                 pre_quantized=.true.)
+            do il = 1, ws%n_embd
+              batch_out(tok_off + il) = batch_out(tok_off + il) + &
+                   work_wt(iw) * local_out(il)
+            end do
+          end do
+        end block
+
+        resp_off = (ws%w_id - 1) * (ws%n_embd * ntok) + 1
+        call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd * ntok - 1), &
+             batch_out(1:ws%n_embd * ntok), int(ws%n_embd * ntok, c_size_t), 0_c_int)
+      else
+        ! --- Single-token path (unchanged) ---
+        ns = disp%req_nsel(1)
+        partial = 0.0_real32
+
+        if (ns > 0) then
+          do k = 1, ns
+            lid = disp%req_ids(k)
+            offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
+            call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
+                 ws%gate_exp_bytes, g_slice)
+            offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
+            call get_slice_cp(ws%up_cp, offset, lid, ws%n_total, &
+                 ws%up_exp_bytes, u_slice)
+            offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
+            call get_slice_cp(ws%down_cp, offset, lid, ws%n_total, &
+                 ws%down_exp_bytes, d_slice)
+
+            call worker_swiglu_expert(g_slice, u_slice, d_slice, &
+                 disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM)
+            do il = 1, ws%n_embd
+              partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
+            end do
+          end do
+        end if
+
+        resp_off = (ws%w_id - 1) * ws%n_embd + 1
+        call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
+             partial, int(ws%n_embd, c_size_t), 0_c_int)
       end if
 
-      resp_off = (ws%w_id - 1) * ws%n_embd + 1
-      call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
-           partial, int(ws%n_embd, c_size_t), 0_c_int)
       fbuf(1) = request_id
       call shmem_putmem_nbi(my_rflag, fbuf, 4_c_size_t, 0_c_int)
       call shmem_quiet()
     end do
 
-    deallocate(partial, local_out)
+    deallocate(partial, local_out, batch_out)
+  end subroutine
+
+  subroutine sort_work_by_expert(lid, tok, wt, n)
+    integer, intent(inout) :: lid(:), tok(:)
+    real(real32), intent(inout) :: wt(:)
+    integer, intent(in) :: n
+    integer :: i, j, tl, tt
+    real(real32) :: tw
+
+    do i = 2, n
+      tl = lid(i); tt = tok(i); tw = wt(i)
+      j = i - 1
+      do while (j >= 1 .and. lid(j) > tl)
+        lid(j+1) = lid(j); tok(j+1) = tok(j); wt(j+1) = wt(j)
+        j = j - 1
+      end do
+      lid(j+1) = tl; tok(j+1) = tt; wt(j+1) = tw
+    end do
   end subroutine
 
   subroutine get_slice_cp(base, layer_offset, local_id, n_total, expert_bytes, slice)

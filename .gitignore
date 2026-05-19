@@ -23,6 +23,7 @@ docs/*
 # Local investigation artifacts. Keep these out of status unless they are
 # promoted with a maintained harness or documentation.
 logprobs/
+research/
 tests/nvfortran_bugs/
 tools/sim_placement.py
 *.mod

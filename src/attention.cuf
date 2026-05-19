@@ -110,7 +110,7 @@ module attention
   public :: vec_add_k, vec_iadd_k
   public :: topk_select_k
   public :: topk_select_check_capacity
-  public :: merge_workers_k
+  public :: merge_workers_k, merge_workers_batch_k, vec_add3_batch_k
 
 contains
 
@@ -529,6 +529,89 @@ contains
     end if
   end subroutine
 
+  ! Batch sigmoid + bias: scores[i,t] = sigmoid(x[i,t]), biased[i,t] = scores[i,t] + bias[i]
+  ! Grid = ((n+255)/256, n_tok), Block = 256.
+  attributes(global) subroutine sigmoid_bias_batch_k(x, bias, scores, biased, n, stride)
+    real(4), intent(in)  :: x(*), bias(*)
+    real(4), intent(out) :: scores(*), biased(*)
+    integer, value :: n, stride
+    integer :: i, t, off
+    real(4) :: s
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    t = blockIdx%y
+    if (i > n) return
+    off = (t - 1) * stride + i
+    s = 1.0 / (1.0 + exp(-x(off)))
+    scores(off) = s
+    biased(off) = s + bias(i)
+  end subroutine
+
+  ! Batch top-8 selection: one block per token.
+  ! Grid = (n_tok), Block = 32. Token t reads from biased/scores at offset (t-1)*n_expert.
+  attributes(global) subroutine topk_select_batch_k(biased, scores, sel_ids, sel_wts, &
+       n_expert, n_used, scaling)
+    real(4), intent(in)  :: biased(*), scores(*)
+    integer, intent(out) :: sel_ids(*)
+    real(4), intent(out) :: sel_wts(*)
+    integer, value :: n_expert, n_used
+    real(4), value :: scaling
+
+    real(4), shared :: s_biased(TOPK_SELECT_MAX_EXPERTS)
+    real(4), shared :: wv(32)
+    integer, shared :: wi(32)
+    integer :: tid, k, i, best_idx, tok, b_off, s_off
+    real(4) :: my_val, best_val, wsum
+
+    tid = threadIdx%x
+    tok = blockIdx%x
+    b_off = (tok - 1) * n_expert
+    s_off = (tok - 1) * n_used
+
+    if (n_expert <= 0 .or. n_expert > TOPK_SELECT_MAX_EXPERTS) return
+    if (n_used <= 0 .or. n_used > n_expert) return
+
+    do i = tid, n_expert, 32
+      s_biased(i) = biased(b_off + i)
+    end do
+    call syncthreads()
+
+    wsum = 0.0
+    do k = 1, n_used
+      my_val = -1.0e30
+      best_idx = 1
+      do i = tid, n_expert, 32
+        if (s_biased(i) > my_val) then
+          my_val = s_biased(i)
+          best_idx = i
+        end if
+      end do
+      wv(tid) = my_val
+      wi(tid) = best_idx
+      call syncthreads()
+      if (tid == 1) then
+        best_val = wv(1)
+        best_idx = wi(1)
+        do i = 2, 32
+          if (wv(i) > best_val) then
+            best_val = wv(i)
+            best_idx = wi(i)
+          end if
+        end do
+        sel_ids(s_off + k) = best_idx
+        sel_wts(s_off + k) = scores(b_off + best_idx)
+        wsum = wsum + scores(b_off + best_idx)
+        s_biased(best_idx) = -1.0e30
+      end if
+      call syncthreads()
+    end do
+
+    if (tid == 1 .and. wsum > 1.0e-20) then
+      do k = 1, n_used
+        sel_wts(s_off + k) = sel_wts(s_off + k) / wsum * scaling
+      end do
+    end if
+  end subroutine
+
   ! GPU merge+residual: accumulate worker outputs from flat buffer and add
   ! shared expert + residual in one pass. Replaces CPU merge + H2D + 2× vec_iadd.
   ! worker_buf[n_embd, n_active]: worker outputs (H2D'd as one block)
@@ -549,6 +632,48 @@ contains
       acc = acc + worker_buf((w - 1) * n_embd + i)
     end do
     hidden(i) = hidden(i) + acc + shared(i)
+  end subroutine
+
+  ! Batch merge: sum worker responses + shared expert + residual for C tokens.
+  ! Grid: (ceil(n_embd/256), n_tokens), Block: 256.
+  ! worker_buf layout: [n_embd*ntok per worker], workers contiguous.
+  ! shared layout: [n_embd, ntok] contiguous.
+  ! hidden: [n_embd, ntok] — residual add in place.
+  attributes(global) subroutine merge_workers_batch_k(worker_buf, shared, hidden, &
+       n_embd, n_active, n_tokens)
+    real(4), intent(in)    :: worker_buf(*), shared(*)
+    real(4), intent(inout) :: hidden(*)
+    integer, value :: n_embd, n_active, n_tokens
+    integer :: i, t, w, tok_off, wk_stride
+    real(4) :: acc
+
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i > n_embd) return
+    t = blockIdx%y
+    if (t > n_tokens) return
+    tok_off = (t - 1) * n_embd
+    wk_stride = n_embd * n_tokens
+    acc = 0.0
+    do w = 0, n_active - 1
+      acc = acc + worker_buf(w * wk_stride + tok_off + i)
+    end do
+    hidden(tok_off + i) = hidden(tok_off + i) + acc + shared(tok_off + i)
+  end subroutine
+
+  ! MoE residual: out[i,t] = src[i,t] + a[i,t] + b[i,t] for C tokens.
+  ! src = post-attention hidden, a = merged workers, b = shared expert.
+  ! Grid: (ceil(n/256), C), Block: 256.
+  attributes(global) subroutine vec_add3_batch_k(out, src, a, b, n, ntok)
+    real(4), intent(out) :: out(*)
+    real(4), intent(in)  :: src(*), a(*), b(*)
+    integer, value :: n, ntok
+    integer :: i, t, off
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (i > n) return
+    t = blockIdx%y
+    if (t > ntok) return
+    off = (t - 1) * n
+    out(off + i) = src(off + i) + a(off + i) + b(off + i)
   end subroutine
 
   ! Extract Q_pe from q_full: q_pe[h*qk_rope+i] = q[h*head_k + qk_nope + i]
