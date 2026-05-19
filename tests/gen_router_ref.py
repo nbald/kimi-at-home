@@ -46,6 +46,7 @@ def parse_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Environment overrides:
   KIMI_ENGINE_ROOT   repository root
+  KIMI_DEFAULTS_FILE shared fallback values
   KIMI_K26_GGUF_DIR  directory containing Kimi K2.6 GGUF shards
   GGUF               GGUF shard containing the selected layer router tensors
   METADATA_GGUF      GGUF shard containing model metadata
@@ -79,12 +80,25 @@ def path_from_root(root, value):
     return root / path
 
 
-def default_gguf_dir():
-    return (
-        Path.home()
-        / "local-kimi/.ktransformers/models/unsloth/"
-        / "Kimi-K2.6-GGUF/UD-Q4_K_XL"
-    )
+def load_shared_defaults(root):
+    path = Path(os.environ.get("KIMI_DEFAULTS_FILE", root / "kimi-common.env"))
+    defaults = {}
+    if not path.is_file():
+        raise SystemExit(f"defaults file not found: {path}")
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        defaults[key.strip()] = os.path.expandvars(value.strip())
+    return defaults
+
+
+def shared_default(defaults, name):
+    try:
+        return defaults[name]
+    except KeyError as exc:
+        raise SystemExit(f"missing {name} in shared defaults") from exc
 
 
 def infer_metadata_gguf_path(gguf_path):
@@ -97,14 +111,17 @@ def infer_metadata_gguf_path(gguf_path):
 
 def build_config(args):
     root = repo_root_from_env()
+    defaults = load_shared_defaults(root)
     gguf_dir = path_from_root(
         root,
-        str(args.gguf_dir or os.environ.get("KIMI_K26_GGUF_DIR") or default_gguf_dir()),
+        str(args.gguf_dir or os.environ.get("KIMI_K26_GGUF_DIR") or shared_default(
+            defaults, "KIMI_DEFAULT_K26_GGUF_DIR"
+        )),
     )
     if args.gguf or os.environ.get("GGUF"):
         gguf_path = path_from_root(root, args.gguf or os.environ["GGUF"])
     else:
-        gguf_path = gguf_dir / "Kimi-K2.6-UD-Q4_K_XL-00002-of-00014.gguf"
+        gguf_path = gguf_dir / shared_default(defaults, "KIMI_DEFAULT_GGUF_Q4_SHARD")
     if args.metadata_gguf or os.environ.get("METADATA_GGUF"):
         metadata_gguf_path = path_from_root(root, args.metadata_gguf or os.environ["METADATA_GGUF"])
     else:

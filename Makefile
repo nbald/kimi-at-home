@@ -8,13 +8,18 @@ ifeq ($(origin FC),default)
   FC := gfortran
 endif
 CC       ?= gcc
+
+KIMI_DEFAULTS_FILE ?= kimi-common.env
+include $(KIMI_DEFAULTS_FILE)
+export KIMI_DEFAULT_GGUF_SHARD KIMI_DEFAULT_GGUF_Q4_SHARD
+
 OSHFORT  ?= oshfort
-OSHRUN   ?= oshrun
-GPU_HOST ?= gpu-5-ib
+OSHRUN   ?= $(KIMI_DEFAULT_OSHRUN)
+GPU_HOST ?= $(KIMI_DEFAULT_GPU_HOST)
 
 SRCDIR   := src
 TESTDIR  := tests
-BUILDDIR ?= build
+BUILDDIR ?= $(KIMI_DEFAULT_BUILDDIR)
 MODDIR   := $(BUILDDIR)/mod
 
 FFLAGS_COMMON := -O2 -Wall -fPIC
@@ -40,14 +45,16 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 # CUDA (nvfortran + nvcc for PTX assembly)
 CUDAFLAGS := -cuda -gpu=cc70
-NVHPC_HOME ?= $(HOME)/nvidia/hpc_sdk/Linux_x86_64/26.3
+NVHPC_HOME ?= $(KIMI_DEFAULT_NVHPC_HOME)
 CUDA_HOME  ?= $(NVHPC_HOME)/cuda/12.9
 NVCC     ?= $(if $(wildcard $(CUDA_HOME)/bin/nvcc),$(CUDA_HOME)/bin/nvcc,nvcc)
 NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
 PTXAS    ?= $(if $(findstring /,$(NVCC)),$(dir $(NVCC))ptxas,ptxas)
-KIMI_K26_GGUF_DIR ?= $(HOME)/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL
-GGUF     ?= $(KIMI_K26_GGUF_DIR)/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
-CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2
+KIMI_K26_GGUF_DIR ?= $(KIMI_DEFAULT_K26_GGUF_DIR)
+GGUF     ?= $(KIMI_K26_GGUF_DIR)/$(KIMI_DEFAULT_GGUF_SHARD)
+GGUF_Q4  ?= $(KIMI_K26_GGUF_DIR)/$(KIMI_DEFAULT_GGUF_Q4_SHARD)
+CLUSTER_HOSTS ?= $(KIMI_DEFAULT_CLUSTER_HOSTS)
+OSHRUN_NP ?= $(shell printf '%s\n' '$(CLUSTER_HOSTS)' | awk -v RS=, -F: 'NF { s += ($$2 == "" ? 1 : $$2) } END { print s }')
 SMOKE_DEBUG_DUMPS ?= 0
 IEEE_RUN ?= scripts/run_with_ieee_policy.sh
 
@@ -361,8 +368,8 @@ test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid
 	$(IEEE_RUN) $(BUILDDIR)/test_cache_bytes
 	$(IEEE_RUN) $(BUILDDIR)/test_gguf_invalid
 	$(IEEE_RUN) $(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
-	$(IEEE_RUN) $(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
-	$(IEEE_RUN) $(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+	$(IEEE_RUN) $(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+	$(IEEE_RUN) $(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 
 test-ieee-policy:
 	IEEE_RUN="$(IEEE_RUN)" python3 $(TESTDIR)/test_ieee_policy.py
@@ -396,22 +403,22 @@ bench: $(BUILDDIR)/bench_shmem
 	    --map-by :OVERSUBSCRIBE $(BUILDDIR)/bench_shmem
 
 bench-q4_0: $(BUILDDIR)/bench_q4_0
-	$(BUILDDIR)/bench_q4_0 $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
+	$(BUILDDIR)/bench_q4_0 $(or $(GGUF_Q4),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
 	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
 
 bench-dot: $(BUILDDIR)/bench_dot
-	$(BUILDDIR)/bench_dot $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
+	$(BUILDDIR)/bench_dot $(or $(GGUF_Q4),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors)) \
 	    $(or $(TENSOR),blk.1.ffn_down_exps.weight) $(or $(ITERS),20)
 
 decode: $(BUILDDIR)/test_decode
-	$(OSHRUN) -np 9 \
+	$(OSHRUN) -np $(OSHRUN_NP) \
 	  --host $(CLUSTER_HOSTS) \
 	  --bind-to socket --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/test_decode \
 	  $(GGUF)
 
 bench-moe: $(BUILDDIR)/bench_moe
-	$(OSHRUN) -np 9 \
+	$(OSHRUN) -np $(OSHRUN_NP) \
 	  --host $(CLUSTER_HOSTS) \
 	  --bind-to socket --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/bench_moe

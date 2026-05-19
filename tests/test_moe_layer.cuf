@@ -1,5 +1,5 @@
 ! test_moe_layer.cuf — Compare MoE dispatch+merge against CPU oracle.
-! Run: oshrun -np 9 ... build/test_moe_layer <shard1.gguf>
+! Run: oshrun -np <1+n_workers> ... build/test_moe_layer <shard1.gguf>
 ! PE 0: engine on GPU, runs layer 1 MoE on a known input and compares
 !       the distributed production path against local CPU oracles.
 ! PE 1-8: workers (same as test_decode)
@@ -46,7 +46,7 @@ program test_moe_layer
 
   call get_command_argument(1, gguf_path)
   if (len_trim(gguf_path) == 0) then
-    if (me == 0) write(*,'(a)') 'Usage: oshrun -np 9 test_moe_layer <shard1.gguf>'
+    if (me == 0) write(*,'(a)') 'Usage: oshrun -np <1+n_workers> test_moe_layer <shard1.gguf>'
     call shmem_finalize(); stop
   end if
 

@@ -7,6 +7,7 @@ usage: tests/vectors/generate_remaining.sh
 
 Environment overrides:
   KIMI_ENGINE_ROOT    repository root
+  KIMI_DEFAULTS_FILE  shared defaults file
   GGUF                Kimi K2.6 GGUF shard path
   KIMI_K26_GGUF_DIR   directory containing the K2.6 GGUF shards
   LLAMA_DIR           llama.cpp checkout containing llama-server
@@ -37,6 +38,12 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/../.." && pwd)}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+    echo "error: defaults file not found: $defaults_file" >&2
+    exit 2
+fi
+source "$defaults_file"
 
 path_from_root() {
     local root="$1"
@@ -95,8 +102,8 @@ print(value)
 PY
 }
 
-KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
-GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$KIMI_DEFAULT_K26_GGUF_DIR}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/$KIMI_DEFAULT_GGUF_SHARD}"
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-build}"
 llama_build_path="$(path_from_root "$LLAMA_DIR" "$LLAMA_BUILD_DIR")"

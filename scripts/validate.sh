@@ -8,31 +8,39 @@
 # --all:  all 89 prompts (~3h)
 #
 # Environment:
+#   KIMI_DEFAULTS_FILE loads shared fallback values.
 #   KIMI_CUDA_DEVICE selects the logical CUDA device for the engine PE.
+#   KIMI_NP overrides the total oshrun PE count; otherwise CLUSTER_HOSTS is summed.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
-KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
-GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$ROOT/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+    echo "error: defaults file not found: $defaults_file" >&2
+    exit 2
+fi
+source "$defaults_file"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$KIMI_DEFAULT_K26_GGUF_DIR}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/$KIMI_DEFAULT_GGUF_SHARD}"
 MODE="${1:---quick}"
 REF_DIR="${KIMI_REF_DIR:-$ROOT/tests/vectors/lmsys}"
 LOG_DIR="${KIMI_VALIDATE_LOG_DIR:-${TMPDIR:-/tmp}/kimi-validate-$$}"
-BUILDDIR="${BUILDDIR:-build}"
-TEST_DECODE="${TEST_DECODE:-$BUILDDIR/test_decode}"
+BUILDDIR="${BUILDDIR:-$KIMI_DEFAULT_BUILDDIR}"
+TEST_DECODE="${TEST_DECODE:-$KIMI_DEFAULT_TEST_DECODE}"
 if [[ "$TEST_DECODE" = /* ]]; then
     TEST_DECODE_PATH="$TEST_DECODE"
 else
     TEST_DECODE_PATH="$ROOT/$TEST_DECODE"
 fi
 REMOTE_ROOT="${KIMI_REMOTE_ROOT:-$ROOT}"
-GPU_HOST="${GPU_HOST:-gpu-5-ib}"
-CLUSTER_HOSTS="${CLUSTER_HOSTS:-gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2}"
+GPU_HOST="${GPU_HOST:-$KIMI_DEFAULT_GPU_HOST}"
+CLUSTER_HOSTS="${CLUSTER_HOSTS:-$KIMI_DEFAULT_CLUSTER_HOSTS}"
 CLUSTER_SSH_HOSTS="${KIMI_CLUSTER_SSH_HOSTS:-$(printf '%s' "$CLUSTER_HOSTS" | tr ',' '\n' | sed 's/:.*//' | awk '!seen[$0]++' | paste -sd ' ' -)}"
-OSHRUN="${OSHRUN:-oshrun}"
+OSHRUN="${OSHRUN:-$KIMI_DEFAULT_OSHRUN}"
 
-NVHPC_HOME="${NVHPC_HOME:-$HOME/nvidia/hpc_sdk/Linux_x86_64/26.3}"
-CUDA_VERSION="${CUDA_VERSION:-12.9}"
+NVHPC_HOME="${NVHPC_HOME:-$KIMI_DEFAULT_NVHPC_HOME}"
+CUDA_VERSION="${CUDA_VERSION:-$KIMI_DEFAULT_CUDA_VERSION}"
 NV_BIN="${NVHPC_BIN:-$NVHPC_HOME/compilers/bin}"
 if [ -z "${HPCX_OMPI_HOME:-}" ]; then
     hpcx_base="$NVHPC_HOME/comm_libs/$CUDA_VERSION/hpcx"
@@ -78,6 +86,31 @@ GPU_HOST = sys.argv[9]
 CLUSTER_HOSTS = sys.argv[10]
 OSHRUN = sys.argv[11]
 TEST_DECODE = sys.argv[12]
+
+def cluster_slot_sum(spec):
+    total = 0
+    for entry in spec.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        slots = entry.rsplit(":", 1)[1] if ":" in entry else "1"
+        try:
+            n = int(slots)
+        except ValueError as exc:
+            raise SystemExit(f"invalid CLUSTER_HOSTS slot count: {slots}") from exc
+        if n <= 0:
+            raise SystemExit(f"invalid CLUSTER_HOSTS slot count: {slots}")
+        total += n
+    if total <= 0:
+        raise SystemExit("CLUSTER_HOSTS must contain at least one PE")
+    return total
+
+try:
+    NP = int(os.environ.get("KIMI_NP") or cluster_slot_sum(CLUSTER_HOSTS))
+except ValueError as exc:
+    raise SystemExit("KIMI_NP must be a positive integer") from exc
+if NP <= 0:
+    raise SystemExit("KIMI_NP must be a positive integer")
 
 # Load vocab for decoding IDs → text
 def load_vocab(path):
@@ -211,7 +244,7 @@ export UCX_WARN_UNUSED_ENV_VARS=n
 export OMP_NUM_THREADS=16
 export OMP_PLACES=cores
 export OMP_PROC_BIND=false
-{shlex.quote(OSHRUN)} -np 9 \\
+{shlex.quote(OSHRUN)} -np {NP} \\
   --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
   {shlex.quote(TEST_DECODE)} {shlex.quote(GGUF)} --prompt {shlex.quote(prompt_arg)} --generate {n_engine_generate} --jsonl

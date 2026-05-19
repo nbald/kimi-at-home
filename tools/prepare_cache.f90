@@ -6,7 +6,7 @@
 !   Positions 0..n_primary-1 = primary experts
 !   Positions n_primary..n_total-1 = replicas from foreign workers
 !
-! Usage: prepare_cache <shard-1.gguf> [--n-total N] [--node-id N] [--n-workers 8]
+! Usage: prepare_cache <shard-1.gguf> [--n-total N] [--node-id N] --n-workers N
 program prepare_cache
   use iso_c_binding
   use iso_fortran_env, only: error_unit, int8, int32, int64, real32
@@ -41,7 +41,7 @@ program prepare_cache
   character(len=512) :: gguf_path, shm_path, arg
   type(model_t) :: mdl
   type(moe_config_t) :: moe_cfg
-  integer :: node_id = -1, n_workers = 8
+  integer :: node_id = -1, n_workers = -1
   integer :: socket, w_id, moe_il, tensor_layer, i
   integer :: n_embd, n_ff, n_expert, n_moe_layers, n_dense_lead
   integer :: cfg_n_total = -1
@@ -58,12 +58,14 @@ program prepare_cache
   character(len=64) :: hostname
   logical :: cfg_ok
   character(len=160) :: cfg_reason
+  integer :: io, env_len, env_status
+  character(len=32) :: env_value
 
   ! Parse args
   if (command_argument_count() < 1) then
     write(*,'(a)') 'Usage: prepare_cache <shard-1.gguf> [--n-total N] ' // &
-         '[--node-id N] [--n-workers N]'
-    stop
+         '[--node-id N] --n-workers N'
+    stop 1
   end if
   call get_command_argument(1, gguf_path)
   i = 2
@@ -79,6 +81,22 @@ program prepare_cache
       i = i + 1
     end if
   end do
+
+  if (n_workers <= 0) then
+    call get_environment_variable('KIMI_N_WORKERS', env_value, length=env_len, &
+                                  status=env_status)
+    if (env_status == 0 .and. env_len > 0) then
+      read(env_value(1:env_len), *, iostat=io) n_workers
+      if (io /= 0) then
+        write(error_unit,'(a)') 'FATAL: invalid KIMI_N_WORKERS'
+        stop 1
+      end if
+    end if
+  end if
+  if (n_workers <= 0) then
+    write(error_unit,'(a)') 'FATAL: set --n-workers N or KIMI_N_WORKERS=N'
+    stop 1
+  end if
 
   ! Auto-detect node-id from hostname
   if (node_id < 0) then

@@ -451,7 +451,8 @@ contains
   subroutine resolve_gguf_path(path)
     character(len=*), intent(out) :: path
     character(len=1024) :: value
-    integer :: arg_status, env_status, value_len
+    character(len=256) :: shard
+    integer :: arg_status, env_status, value_len, shard_len, shard_status
 
     path = ''
 
@@ -477,11 +478,17 @@ contains
     call get_environment_variable('KIMI_K26_GGUF_DIR', value, length=value_len, status=env_status)
     if (env_status == 0) then
       if (value_len <= 0) return
-      if (value_len + len('/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf') > len(path)) then
+      call get_environment_variable('KIMI_DEFAULT_GGUF_SHARD', shard, length=shard_len, &
+                                    status=shard_status)
+      if (shard_status /= 0 .or. shard_len <= 0) then
+        write(*, '(a)') '  SKIP: KIMI_DEFAULT_GGUF_SHARD is not set'
+        return
+      end if
+      if (value_len + 1 + shard_len > len(path)) then
         write(*, '(a)') '  SKIP: KIMI_K26_GGUF_DIR environment value is too long'
         return
       end if
-      path = trim(value(1:value_len)) // '/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf'
+      path = trim(value(1:value_len)) // '/' // shard(1:shard_len)
     else if (env_status == -1) then
       write(*, '(a)') '  SKIP: KIMI_K26_GGUF_DIR environment value is too long'
     end if

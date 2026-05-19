@@ -16,6 +16,7 @@ usage: scripts/overnight.sh [--bg|--fg]
 
 Environment overrides:
   KIMI_ENGINE_ROOT         repository root
+  KIMI_DEFAULTS_FILE       shared defaults file
   GGUF                     Kimi K2.6 GGUF shard path
   KIMI_K26_GGUF_DIR        directory containing the K2.6 GGUF shards
   LLAMA_DIR                llama.cpp checkout containing llama-expert-logger
@@ -33,6 +34,12 @@ USAGE
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+    echo "error: defaults file not found: $defaults_file" >&2
+    exit 2
+fi
+source "$defaults_file"
 
 path_from_root() {
     local root="$1"
@@ -48,8 +55,8 @@ shell_join() {
     printf '%q ' "$@"
 }
 
-KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
-GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$KIMI_DEFAULT_K26_GGUF_DIR}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/$KIMI_DEFAULT_GGUF_SHARD}"
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-build}"
 llama_build_path="$(path_from_root "$LLAMA_DIR" "$LLAMA_BUILD_DIR")"
@@ -58,7 +65,7 @@ PROMPTS="${PROMPTS:-$repo_root/tests/vectors/lmsys/prompts.txt}"
 OUTDIR="${OUTDIR:-/tmp/kimi-overnight}"
 N_GENERATE="${N_GENERATE:-20}"
 N_THREADS="${N_THREADS:-48}"  # 2x24 cores on h262-class CPU nodes
-KILL_HOSTS_DEFAULT="h262-1-ib h262-2-ib h262-3-ib gpu-5-ib"
+KILL_HOSTS_DEFAULT="$(printf '%s' "$KIMI_DEFAULT_CLUSTER_HOSTS" | tr ',' '\n' | sed 's/:.*//' | awk '!seen[$0]++' | paste -sd ' ' -)"
 read -r -a KILL_HOSTS <<< "${KIMI_OVERNIGHT_KILL_HOSTS:-$KILL_HOSTS_DEFAULT}"
 
 MODE="${1:---bg}"

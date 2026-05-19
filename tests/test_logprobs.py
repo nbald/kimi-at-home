@@ -8,6 +8,9 @@ logprob records, and computes comparison metrics on the reference prefix.
 Usage:
   python3 tests/test_logprobs.py [--quick] [--all] [--max-tok N]
   python3 tests/test_logprobs.py --self-test
+
+Set KIMI_NP to override the total oshrun PE count; otherwise CLUSTER_HOSTS
+slot counts are summed.
 """
 import json, subprocess, re, sys, os, time, math, shlex
 from pathlib import Path
@@ -16,30 +19,58 @@ ROOT = Path(os.environ.get(
     "KIMI_ENGINE_ROOT",
     Path(__file__).resolve().parent.parent,
 )).resolve()
+
+def load_shared_defaults(root):
+    path = Path(os.environ.get("KIMI_DEFAULTS_FILE", root / "kimi-common.env"))
+    defaults = {}
+    if not path.is_file():
+        raise SystemExit(f"defaults file not found: {path}")
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        defaults[key.strip()] = os.path.expandvars(value.strip())
+    return defaults
+
+DEFAULTS = load_shared_defaults(ROOT)
+
+def shared_default(name):
+    try:
+        return DEFAULTS[name]
+    except KeyError as exc:
+        raise SystemExit(f"missing {name} in shared defaults") from exc
+
 REF_DIR = Path(os.environ.get("KIMI_REF_DIR", ROOT / "tests" / "vectors" / "lmsys"))
 KIMI_K26_GGUF_DIR = Path(os.environ.get(
     "KIMI_K26_GGUF_DIR",
-    Path.home() / "local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL",
+    shared_default("KIMI_DEFAULT_K26_GGUF_DIR"),
 ))
 GGUF = Path(os.environ.get(
     "GGUF",
-    KIMI_K26_GGUF_DIR / "Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf",
+    KIMI_K26_GGUF_DIR / shared_default("KIMI_DEFAULT_GGUF_SHARD"),
 ))
 REMOTE_ROOT = os.environ.get("KIMI_REMOTE_ROOT", str(ROOT))
-TEST_DECODE = os.environ.get("TEST_DECODE", os.environ.get("KIMI_TEST_DECODE", "build/test_decode"))
-GPU_HOST = os.environ.get("GPU_HOST", "gpu-5-ib")
+TEST_DECODE = os.environ.get(
+    "TEST_DECODE",
+    os.environ.get("KIMI_TEST_DECODE", shared_default("KIMI_DEFAULT_TEST_DECODE")),
+)
+GPU_HOST = os.environ.get("GPU_HOST", shared_default("KIMI_DEFAULT_GPU_HOST"))
 CLUSTER_HOSTS = os.environ.get(
     "CLUSTER_HOSTS",
-    "gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2",
+    shared_default("KIMI_DEFAULT_CLUSTER_HOSTS"),
 )
 CLUSTER_SSH_HOSTS = os.environ.get(
     "KIMI_CLUSTER_SSH_HOSTS",
     " ".join(dict.fromkeys(part.split(":", 1)[0] for part in CLUSTER_HOSTS.split(",") if part)),
 ).split()
-OSHRUN = os.environ.get("OSHRUN", "oshrun")
+OSHRUN = os.environ.get("OSHRUN", shared_default("KIMI_DEFAULT_OSHRUN"))
 
-NVHPC_HOME = Path(os.environ.get("NVHPC_HOME", Path.home() / "nvidia/hpc_sdk/Linux_x86_64/26.3"))
-CUDA_VERSION = os.environ.get("CUDA_VERSION", "12.9")
+NVHPC_HOME = Path(os.environ.get(
+    "NVHPC_HOME",
+    shared_default("KIMI_DEFAULT_NVHPC_HOME"),
+))
+CUDA_VERSION = os.environ.get("CUDA_VERSION", shared_default("KIMI_DEFAULT_CUDA_VERSION"))
 NV_BIN = os.environ.get("NVHPC_BIN", str(NVHPC_HOME / "compilers" / "bin"))
 
 def detect_hpcx_ompi():
@@ -53,6 +84,31 @@ HPCX_OMPI_HOME = os.environ.get("HPCX_OMPI_HOME", detect_hpcx_ompi())
 HPCX_BIN = os.environ.get("HPCX_BIN", str(Path(HPCX_OMPI_HOME) / "bin") if HPCX_OMPI_HOME else "")
 HPCX_LIB = os.environ.get("HPCX_LIB", str(Path(HPCX_OMPI_HOME) / "lib") if HPCX_OMPI_HOME else "")
 N_GEN = 5  # reference positions to compare per prompt
+
+def cluster_slot_sum(spec):
+    total = 0
+    for entry in spec.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        slots = entry.rsplit(":", 1)[1] if ":" in entry else "1"
+        try:
+            n = int(slots)
+        except ValueError as exc:
+            raise SystemExit(f"invalid CLUSTER_HOSTS slot count: {slots}") from exc
+        if n <= 0:
+            raise SystemExit(f"invalid CLUSTER_HOSTS slot count: {slots}")
+        total += n
+    if total <= 0:
+        raise SystemExit("CLUSTER_HOSTS must contain at least one PE")
+    return total
+
+try:
+    NP = int(os.environ.get("KIMI_NP") or cluster_slot_sum(CLUSTER_HOSTS))
+except ValueError as exc:
+    raise SystemExit("KIMI_NP must be a positive integer") from exc
+if NP <= 0:
+    raise SystemExit("KIMI_NP must be a positive integer")
 
 def load_refs(max_tok):
     refs = []
@@ -88,7 +144,7 @@ def run_engine(prompt_ids, n_positions, forced_ids):
     script = f"""cd {shlex.quote(REMOTE_ROOT)}
 {env}
 export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_BIND=false
-{shlex.quote(OSHRUN)} -np 9 \\
+{shlex.quote(OSHRUN)} -np {NP} \\
   --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
   {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate {n_steps}{forced_clause} --jsonl

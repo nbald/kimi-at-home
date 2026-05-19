@@ -18,9 +18,11 @@ Options:
 
 Environment overrides:
   KIMI_ENGINE_ROOT       repository root
+  KIMI_DEFAULTS_FILE     shared defaults file
   KIMI_REMOTE_ROOT       checkout path on GPU_HOST
-  GPU_HOST               host used for remote execution (default: gpu-5-ib)
+  GPU_HOST               host used for remote execution
   CLUSTER_HOSTS          oshrun host list, passed through to run_test.sh
+  KIMI_NP                total oshrun PE count, passed through to run_test.sh
   KIMI_CLUSTER_SSH_HOSTS space-separated hosts for stale-process cleanup
   KIMI_BATCH_RUNNER      runner path on the remote/local checkout
   KIMI_BATCH_LOCAL=1     same as --local
@@ -35,11 +37,17 @@ USAGE
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+  echo "error: defaults file not found: $defaults_file" >&2
+  exit 2
+fi
+source "$defaults_file"
 
-GPU_HOST="${GPU_HOST:-gpu-5-ib}"
+GPU_HOST="${GPU_HOST:-$KIMI_DEFAULT_GPU_HOST}"
 REMOTE_ROOT="${KIMI_REMOTE_ROOT:-$repo_root}"
 RUNNER="${KIMI_BATCH_RUNNER:-scripts/run_test.sh}"
-CLUSTER_HOSTS="${CLUSTER_HOSTS:-gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2}"
+CLUSTER_HOSTS="${CLUSTER_HOSTS:-$KIMI_DEFAULT_CLUSTER_HOSTS}"
 CLUSTER_SSH_HOSTS="${KIMI_CLUSTER_SSH_HOSTS:-$(printf '%s' "$CLUSTER_HOSTS" | tr ',' '\n' | sed 's/:.*//' | awk '!seen[$0]++' | paste -sd ' ' -)}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout="${KIMI_SSH_CONNECT_TIMEOUT:-3}")
 
@@ -124,7 +132,7 @@ runner_path() {
 
 forward_env_exports() {
   local name
-  for name in GGUF KIMI_K26_GGUF_DIR BUILDDIR TEST_DECODE CLUSTER_HOSTS OSHRUN \
+  for name in KIMI_DEFAULTS_FILE GGUF KIMI_K26_GGUF_DIR BUILDDIR TEST_DECODE CLUSTER_HOSTS KIMI_NP OSHRUN \
               NVHPC_HOME CUDA_VERSION HPCX_OMPI_HOME HPCX_BIN HPCX_LIB \
               KIMI_CUDA_DEVICE CUDA_VISIBLE_DEVICES KIMI_GENERATE; do
     if [[ -v "$name" ]]; then

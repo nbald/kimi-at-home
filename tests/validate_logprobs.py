@@ -24,13 +24,35 @@ ROOT = Path(os.environ.get(
     "KIMI_ENGINE_ROOT",
     Path(__file__).resolve().parent.parent,
 )).resolve()
+
+def load_shared_defaults(root):
+    path = Path(os.environ.get("KIMI_DEFAULTS_FILE", root / "kimi-common.env"))
+    defaults = {}
+    if not path.is_file():
+        raise SystemExit(f"defaults file not found: {path}")
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        defaults[key.strip()] = os.path.expandvars(value.strip())
+    return defaults
+
+DEFAULTS = load_shared_defaults(ROOT)
+
+def shared_default(name):
+    try:
+        return DEFAULTS[name]
+    except KeyError as exc:
+        raise SystemExit(f"missing {name} in shared defaults") from exc
+
 KIMI_K26_GGUF_DIR = Path(os.environ.get(
     "KIMI_K26_GGUF_DIR",
-    Path.home() / "local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL",
+    shared_default("KIMI_DEFAULT_K26_GGUF_DIR"),
 ))
 GGUF_SHARD1 = os.environ.get(
     "GGUF",
-    str(KIMI_K26_GGUF_DIR / "Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"),
+    str(KIMI_K26_GGUF_DIR / shared_default("KIMI_DEFAULT_GGUF_SHARD")),
 )
 VECTORS_DIR = os.environ.get("KIMI_RAW_VECTOR_DIR", str(ROOT / "tests" / "vectors" / "raw"))
 ENV_FILE = os.environ.get("KIMI_ENV_FILE", str(ROOT / ".env"))

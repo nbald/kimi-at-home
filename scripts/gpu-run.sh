@@ -6,9 +6,15 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+  echo "error: defaults file not found: $defaults_file" >&2
+  exit 2
+fi
+source "$defaults_file"
 
-NVHPC_HOME="${NVHPC_HOME:-$HOME/nvidia/hpc_sdk/Linux_x86_64/26.3}"
-CUDA_HOME="${CUDA_HOME:-$NVHPC_HOME/cuda/12.9}"
+NVHPC_HOME="${NVHPC_HOME:-$KIMI_DEFAULT_NVHPC_HOME}"
+CUDA_HOME="${CUDA_HOME:-$NVHPC_HOME/cuda/$KIMI_DEFAULT_CUDA_VERSION}"
 NVHPC_BIN="${NVHPC_BIN:-$NVHPC_HOME/compilers/bin}"
 NVHPC_LIB="${NVHPC_LIB:-$NVHPC_HOME/compilers/lib}"
 CUDA_LIBDIR="${CUDA_LIBDIR:-$CUDA_HOME/lib64}"

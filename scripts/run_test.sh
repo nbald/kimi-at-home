@@ -7,11 +7,13 @@ usage: scripts/run_test.sh PROMPT_TOKENS [test_decode_args...]
 
 Environment overrides:
   KIMI_ENGINE_ROOT    repository root
+  KIMI_DEFAULTS_FILE  shared defaults file
   GGUF                Kimi K2.6 GGUF shard path
   KIMI_K26_GGUF_DIR   directory containing the K2.6 GGUF shards
   BUILDDIR            build directory, relative to KIMI_ENGINE_ROOT or absolute
   TEST_DECODE         test_decode binary, relative to KIMI_ENGINE_ROOT or absolute
   CLUSTER_HOSTS       oshrun host list
+  KIMI_NP             total oshrun PE count
   OSHRUN              oshrun executable
   NVHPC_HOME          NVIDIA HPC SDK root
   CUDA_VERSION        CUDA version below NVHPC comm_libs
@@ -28,6 +30,12 @@ fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+  echo "error: defaults file not found: $defaults_file" >&2
+  exit 2
+fi
+source "$defaults_file"
 
 path_from_root() {
   local path="$1"
@@ -52,19 +60,44 @@ prepend_ld_dir() {
   fi
 }
 
+die() {
+  echo "error: $*" >&2
+  exit 2
+}
+
+cluster_slot_sum() {
+  local spec="$1"
+  local entry slots total=0
+  IFS=',' read -r -a entries <<< "$spec"
+  for entry in "${entries[@]}"; do
+    [[ -n "$entry" ]] || continue
+    if [[ "$entry" == *:* ]]; then
+      slots="${entry##*:}"
+    else
+      slots=1
+    fi
+    [[ "$slots" =~ ^[0-9]+$ && "$slots" -gt 0 ]] || die "invalid CLUSTER_HOSTS slot count: $slots"
+    total=$((total + slots))
+  done
+  [[ "$total" -gt 0 ]] || die "CLUSTER_HOSTS must contain at least one PE"
+  printf '%s\n' "$total"
+}
+
 prompt_tokens="$1"
 shift
 
-KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
-GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
-BUILDDIR="${BUILDDIR:-build}"
-TEST_DECODE="${TEST_DECODE:-$BUILDDIR/test_decode}"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$KIMI_DEFAULT_K26_GGUF_DIR}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/$KIMI_DEFAULT_GGUF_SHARD}"
+BUILDDIR="${BUILDDIR:-$KIMI_DEFAULT_BUILDDIR}"
+TEST_DECODE="${TEST_DECODE:-$KIMI_DEFAULT_TEST_DECODE}"
 TEST_DECODE_PATH="$(path_from_root "$TEST_DECODE")"
-CLUSTER_HOSTS="${CLUSTER_HOSTS:-gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2}"
-OSHRUN="${OSHRUN:-oshrun}"
+CLUSTER_HOSTS="${CLUSTER_HOSTS:-$KIMI_DEFAULT_CLUSTER_HOSTS}"
+N_PES="${KIMI_NP:-$(cluster_slot_sum "$CLUSTER_HOSTS")}"
+[[ "$N_PES" =~ ^[0-9]+$ && "$N_PES" -gt 0 ]] || die "KIMI_NP must be a positive integer"
+OSHRUN="${OSHRUN:-$KIMI_DEFAULT_OSHRUN}"
 
-NVHPC_HOME="${NVHPC_HOME:-$HOME/nvidia/hpc_sdk/Linux_x86_64/26.3}"
-CUDA_VERSION="${CUDA_VERSION:-12.9}"
+NVHPC_HOME="${NVHPC_HOME:-$KIMI_DEFAULT_NVHPC_HOME}"
+CUDA_VERSION="${CUDA_VERSION:-$KIMI_DEFAULT_CUDA_VERSION}"
 NVHPC_BIN="${NVHPC_BIN:-$NVHPC_HOME/compilers/bin}"
 if [[ -z "${HPCX_OMPI_HOME:-}" ]]; then
   hpcx_base="$NVHPC_HOME/comm_libs/$CUDA_VERSION/hpcx"
@@ -87,7 +120,7 @@ export OMP_PLACES="${OMP_PLACES:-cores}"
 export OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
 
 cmd=(
-  "$OSHRUN" -np 9
+  "$OSHRUN" -np "$N_PES"
   --host "$CLUSTER_HOSTS"
   --bind-to socket --map-by :OVERSUBSCRIBE
   "$TEST_DECODE_PATH" "$GGUF"

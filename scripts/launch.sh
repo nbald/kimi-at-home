@@ -14,12 +14,16 @@ environment variable or the documented K2.6 default.
 Environment overrides:
   KIMI_ENGINE_ROOT    local repository root
   KIMI_REMOTE_ROOT    repository root visible from cluster nodes
+  KIMI_DEFAULTS_FILE  shared defaults file
   GGUF                Kimi K2.6 GGUF shard path
   KIMI_K26_GGUF_DIR   directory containing the K2.6 GGUF shards
   BUILDDIR            build directory, relative to KIMI_REMOTE_ROOT or absolute
   ENGINE              GPU host
   WORKERS             space-separated worker hosts
+  WORKER_SLOTS_PER_NODE worker PEs per worker host when CLUSTER_HOSTS is derived
   CLUSTER_HOSTS       oshrun host list
+  KIMI_N_WORKERS      worker PE count for cache placement
+  KIMI_NP             total oshrun PE count
   OSHRUN              oshrun executable
   NVHPC_HOME          NVIDIA HPC SDK root
   CUDA_VERSION        CUDA version below NVHPC comm_libs
@@ -32,6 +36,12 @@ USAGE
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
 remote_root="${KIMI_REMOTE_ROOT:-$repo_root}"
+defaults_file="${KIMI_DEFAULTS_FILE:-$repo_root/kimi-common.env}"
+if [[ ! -f "$defaults_file" ]]; then
+  echo "error: defaults file not found: $defaults_file" >&2
+  exit 2
+fi
+source "$defaults_file"
 
 path_from_root() {
   local root="$1"
@@ -45,6 +55,50 @@ path_from_root() {
 
 shell_join() {
   printf '%q ' "$@"
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 2
+}
+
+require_positive_int() {
+  local name="$1"
+  local value="$2"
+  [[ "$value" =~ ^[0-9]+$ && "$value" -gt 0 ]] || die "$name must be a positive integer"
+}
+
+cluster_slot_sum() {
+  local spec="$1"
+  local entry slots total=0
+  IFS=',' read -r -a entries <<< "$spec"
+  for entry in "${entries[@]}"; do
+    [[ -n "$entry" ]] || continue
+    if [[ "$entry" == *:* ]]; then
+      slots="${entry##*:}"
+    else
+      slots=1
+    fi
+    require_positive_int "CLUSTER_HOSTS slot count" "$slots"
+    total=$((total + slots))
+  done
+  printf '%s\n' "$total"
+}
+
+cluster_worker_hosts() {
+  local spec="$1"
+  local engine="$2"
+  local entry host seen=" "
+  IFS=',' read -r -a entries <<< "$spec"
+  for entry in "${entries[@]}"; do
+    [[ -n "$entry" ]] || continue
+    host="${entry%%:*}"
+    [[ -n "$host" && "$host" != "$engine" ]] || continue
+    if [[ "$seen" != *" $host "* ]]; then
+      printf '%s ' "$host"
+      seen+="$host "
+    fi
+  done
 }
 
 remote_run() {
@@ -78,30 +132,54 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
-GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$KIMI_DEFAULT_K26_GGUF_DIR}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/$KIMI_DEFAULT_GGUF_SHARD}"
 if [[ $# -gt 0 && "$1" != --* ]]; then
   GGUF="$1"
   shift
 fi
 EXTRA_ARGS=("$@")
 
-BUILDDIR="${BUILDDIR:-build}"
+BUILDDIR="${BUILDDIR:-$KIMI_DEFAULT_BUILDDIR}"
 REMOTE_BUILDDIR="$(path_from_root "$remote_root" "$BUILDDIR")"
-WORKERS_DEFAULT="h262-1-ib h262-2-ib h262-3-ib h262-4-ib"
-read -r -a WORKERS <<< "${WORKERS:-$WORKERS_DEFAULT}"
-ENGINE="${ENGINE:-gpu-5-ib}"
+ENGINE="${ENGINE:-$KIMI_DEFAULT_ENGINE}"
+WORKER_SLOTS_PER_NODE="${WORKER_SLOTS_PER_NODE:-$KIMI_DEFAULT_WORKER_SLOTS_PER_NODE}"
+require_positive_int "WORKER_SLOTS_PER_NODE" "$WORKER_SLOTS_PER_NODE"
+
+if [[ -n "${WORKERS:-}" ]]; then
+  read -r -a WORKERS <<< "$WORKERS"
+elif [[ -n "${CLUSTER_HOSTS:-}" ]]; then
+  read -r -a WORKERS <<< "$(cluster_worker_hosts "$CLUSTER_HOSTS" "$ENGINE")"
+else
+  CLUSTER_HOSTS="$KIMI_DEFAULT_CLUSTER_HOSTS"
+  read -r -a WORKERS <<< "$(cluster_worker_hosts "$CLUSTER_HOSTS" "$KIMI_DEFAULT_ENGINE")"
+  if [[ "$ENGINE" != "$KIMI_DEFAULT_ENGINE" ]]; then
+    CLUSTER_HOSTS=""
+  fi
+fi
 
 if [[ -z "${CLUSTER_HOSTS:-}" ]]; then
   CLUSTER_HOSTS="$ENGINE:1"
   for node in "${WORKERS[@]}"; do
-    CLUSTER_HOSTS+=",$node:2"
+    CLUSTER_HOSTS+=",$node:$WORKER_SLOTS_PER_NODE"
   done
 fi
-OSHRUN="${OSHRUN:-oshrun}"
+N_PES="${KIMI_NP:-$(cluster_slot_sum "$CLUSTER_HOSTS")}"
+require_positive_int "KIMI_NP" "$N_PES"
+if ((N_PES < 2)); then
+  die "launch requires at least 2 PEs: 1 engine + at least 1 worker"
+fi
+N_WORKERS=$((N_PES - 1))
+if [[ -n "${KIMI_N_WORKERS:-}" ]]; then
+  require_positive_int "KIMI_N_WORKERS" "$KIMI_N_WORKERS"
+  if ((KIMI_N_WORKERS != N_WORKERS)); then
+    die "KIMI_N_WORKERS must match KIMI_NP-1 / CLUSTER_HOSTS slots-1 (expected $N_WORKERS)"
+  fi
+fi
+OSHRUN="${OSHRUN:-$KIMI_DEFAULT_OSHRUN}"
 
-NVHPC_HOME="${NVHPC_HOME:-$HOME/nvidia/hpc_sdk/Linux_x86_64/26.3}"
-CUDA_VERSION="${CUDA_VERSION:-12.9}"
+NVHPC_HOME="${NVHPC_HOME:-$KIMI_DEFAULT_NVHPC_HOME}"
+CUDA_VERSION="${CUDA_VERSION:-$KIMI_DEFAULT_CUDA_VERSION}"
 NVHPC_BIN="${NVHPC_BIN:-$NVHPC_HOME/compilers/bin}"
 if [[ -z "${HPCX_OMPI_HOME:-}" ]]; then
   hpcx_base="$NVHPC_HOME/comm_libs/$CUDA_VERSION/hpcx"
@@ -128,6 +206,8 @@ if [[ "${KIMI_DRY_RUN:-0}" == "1" ]]; then
   echo "engine=$ENGINE"
   echo "workers=${WORKERS[*]}"
   echo "cluster_hosts=$CLUSTER_HOSTS"
+  echo "n_pes=$N_PES"
+  echo "n_workers=$N_WORKERS"
 fi
 
 echo "=== Killing stale processes ==="
@@ -151,9 +231,9 @@ echo "=== Preparing worker caches ==="
 for node in "${WORKERS[@]}"; do
   echo "  $node..."
   if [[ "${KIMI_DRY_RUN:-0}" == "1" ]]; then
-    remote_run "$node" "$REMOTE_BUILDDIR/prepare_cache" "$GGUF" "${EXTRA_ARGS[@]}"
+    remote_run "$node" "$REMOTE_BUILDDIR/prepare_cache" "$GGUF" --n-workers "$N_WORKERS" "${EXTRA_ARGS[@]}"
   else
-    remote_run "$node" "$REMOTE_BUILDDIR/prepare_cache" "$GGUF" "${EXTRA_ARGS[@]}" &
+    remote_run "$node" "$REMOTE_BUILDDIR/prepare_cache" "$GGUF" --n-workers "$N_WORKERS" "${EXTRA_ARGS[@]}" &
   fi
 done
 wait
@@ -163,7 +243,7 @@ echo "=== Preparing engine cache ==="
 remote_run "$ENGINE" "$REMOTE_BUILDDIR/prepare_engine" "$GGUF"
 echo "  engine ready."
 
-echo "=== Launching inference (9 PEs) ==="
+echo "=== Launching inference ($N_PES PEs) ==="
 remote_script=(
   "cd $(printf '%q' "$remote_root")"
 )
@@ -184,7 +264,7 @@ remote_script+=(
   "export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}"
   "export OMP_PLACES=${OMP_PLACES:-cores}"
   "export OMP_PROC_BIND=${OMP_PROC_BIND:-false}"
-  "$(shell_join "$OSHRUN" -np 9 \
+  "$(shell_join "$OSHRUN" -np "$N_PES" \
       --host "$CLUSTER_HOSTS" \
       --wdir "$remote_root" \
       --bind-to socket --map-by :OVERSUBSCRIBE \
