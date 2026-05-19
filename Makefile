@@ -55,7 +55,8 @@ CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.1
         smoke-core smoke-core-local smoke-core-build smoke-core-run
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
-     $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
+     $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
+     $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
      $(BUILDDIR)/test_engine_cache \
      $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
@@ -121,6 +122,10 @@ $(BUILDDIR)/bench_dot: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 
 $(BUILDDIR)/test_gguf: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                        $(TESTDIR)/test_gguf.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/test_gguf_invalid: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                               $(TESTDIR)/test_gguf_invalid.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_quant: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
@@ -318,10 +323,12 @@ $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/m
                             tools/prepare_engine.f90 | dirs
 	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
 
-test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
+test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
+      $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
       $(BUILDDIR)/test_engine_cache
 	$(BUILDDIR)/test_fmmap
 	$(BUILDDIR)/test_engine_cache
+	$(BUILDDIR)/test_gguf_invalid
 	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
