@@ -8,8 +8,8 @@ We're running a state-of-the-art 1T-parameter MoE language model on
 ## What
 
 A dedicated inference engine for **Kimi K2.6** — a Mixture-of-Experts
-model with 256 routed experts, Multi-head Latent Attention, and 61
-transformer layers.
+model with 384 routed experts, top-k 8 routing, Multi-head Latent
+Attention, and 61 transformer layers.
 
 The runtime is written entirely in **modern Fortran** (2008/2018) with
 CUDA Fortran for GPU kernels. No C. No C++.
@@ -35,7 +35,8 @@ This runs on a 5-node cluster that cost less than a single H100:
 | Model loading | Fortran — GGUF parser with mmap |
 | Config | json-fortran |
 
-No ggml. No libllama. No Python. No C. No C++.
+No ggml or libllama runtime dependency. No C or C++ runtime code.
+Python is limited to tests and tooling.
 
 ## Build
 

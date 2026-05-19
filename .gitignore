@@ -13,6 +13,11 @@ __pycache__/
 *.pyc
 .env
 work/
-docs/
+# Most local planning notes stay scratch-only. Durable docs are
+# explicitly unignored below.
+docs/*
+!docs/README.md
+!docs/14-hardware-guide.md
+!docs/15-simd-fortran.md
 *.mod
 models/
