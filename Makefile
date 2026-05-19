@@ -49,6 +49,7 @@ KIMI_K26_GGUF_DIR ?= $(HOME)/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-
 GGUF     ?= $(KIMI_K26_GGUF_DIR)/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
 CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2
 SMOKE_DEBUG_DUMPS ?= 0
+IEEE_RUN ?= scripts/run_with_ieee_policy.sh
 
 ifeq ($(SMOKE_DEBUG_DUMPS),1)
 SMOKE_TEST_ENV := env KIMI_DEBUG_DUMPS=1
@@ -58,7 +59,8 @@ endif
 
 # --- Targets ---
 
-.PHONY: all clean test test-dispatch test-decode-cli bench bench-q4_0 bench-moe dirs \
+.PHONY: all clean test test-dispatch test-decode-cli test-ieee-policy \
+        bench bench-q4_0 bench-moe dirs \
         smoke-core smoke-core-local smoke-core-build smoke-core-run
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
@@ -341,18 +343,22 @@ $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/m
 test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
       $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
       $(BUILDDIR)/test_engine_cache
-	$(BUILDDIR)/test_fmmap
-	$(BUILDDIR)/test_engine_cache
-	$(BUILDDIR)/test_gguf_invalid
-	$(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
-	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
-	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+	$(MAKE) test-ieee-policy
+	$(IEEE_RUN) $(BUILDDIR)/test_fmmap
+	$(IEEE_RUN) $(BUILDDIR)/test_engine_cache
+	$(IEEE_RUN) $(BUILDDIR)/test_gguf_invalid
+	$(IEEE_RUN) $(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
+	$(IEEE_RUN) $(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+	$(IEEE_RUN) $(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
+
+test-ieee-policy:
+	IEEE_RUN="$(IEEE_RUN)" python3 $(TESTDIR)/test_ieee_policy.py
 
 test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
                $(BUILDDIR)/test_dispatch_zero_worker
-	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
-	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_timeout
-	$(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_zero_worker
+	$(IEEE_RUN) $(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
+	$(IEEE_RUN) $(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_timeout
+	$(IEEE_RUN) $(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_zero_worker
 	@set +e; \
 	  $(OSHRUN) -np 1 $(BUILDDIR)/test_dispatch_init too_many_workers > $(BUILDDIR)/test_dispatch_init.invalid.log 2>&1; \
 	  rc=$$?; \
@@ -536,13 +542,13 @@ smoke-core-build:
 
 smoke-core-run:
 	@test -f "$(GGUF)" || { echo "GGUF not found: $(GGUF)"; exit 1; }
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_oracle_sanity
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_logits
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_rope
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn "$(GGUF)"
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn_kv "$(GGUF)"
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_gemv "$(GGUF)"
-	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_dense_ffn "$(GGUF)"
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_oracle_sanity
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_logits
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_rope
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn "$(GGUF)"
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn_kv "$(GGUF)"
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_gemv "$(GGUF)"
+	$(IEEE_RUN) $(SMOKE_TEST_ENV) $(BUILDDIR)/test_dense_ffn "$(GGUF)"
 
 clean:
 	rm -rf $(BUILDDIR)
