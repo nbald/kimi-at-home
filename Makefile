@@ -234,6 +234,10 @@ $(BUILDDIR)/gpu_launch.o: $(SRCDIR)/gpu_launch.cuf $(BUILDDIR)/cuda_checks.o $(B
 $(BUILDDIR)/debug.o: $(SRCDIR)/debug.cuf $(BUILDDIR)/cuda_checks.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
+$(BUILDDIR)/test_debug: $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/debug.o \
+                        $(TESTDIR)/test_debug.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 

@@ -3,9 +3,26 @@ module debug
   use cuda_checks, only: cuda_check
   implicit none
   private
-  public :: dump_d
+  public :: debug_dumps_enabled, dump_d
+
+  logical, save :: dump_config_loaded = .false.
+  logical, save :: dump_enabled_cached = .false.
 
 contains
+
+  logical function debug_dumps_enabled()
+    character(len=32) :: value
+    integer :: value_len, status
+
+    if (.not. dump_config_loaded) then
+      value = ''
+      call get_environment_variable('KIMI_DEBUG_DUMPS', value, &
+           length=value_len, status=status)
+      dump_enabled_cached = (status == 0 .and. value_len > 0 .and. value(1:1) /= '0')
+      dump_config_loaded = .true.
+    end if
+    debug_dumps_enabled = dump_enabled_cached
+  end function
 
   subroutine dump_d(label, d_arr, n, stream)
     character(*), intent(in) :: label
@@ -16,6 +33,14 @@ contains
     real(4), allocatable :: all(:)
     real(4) :: l2
     integer :: i, nn
+
+    if (.not. debug_dumps_enabled()) return
+
+    if (n <= 0) then
+      write(*,'(a,a,a)') '  DBG ', label, ' empty'
+      return
+    end if
+
     call cuda_check(cudaStreamSynchronize(stream), 'dump_d stream sync')
     nn = min(n, 8)
     h = 0.0

@@ -1,0 +1,47 @@
+program test_debug
+  use cudafor
+  use cuda_checks, only: cuda_check
+  use debug, only: debug_dumps_enabled, dump_d
+  implicit none
+
+  real(4), allocatable :: h(:)
+  real(4), device, allocatable :: d(:)
+  integer(cuda_stream_kind) :: stream = 0
+  logical :: expect_enabled
+
+  expect_enabled = .false.
+  if (command_argument_count() >= 1) then
+    expect_enabled = (trim_arg(1) == '--enabled')
+    if (.not. expect_enabled) then
+      write(*,'(a)') 'FAIL: expected optional --enabled argument'
+      error stop 1
+    end if
+  end if
+
+  if (debug_dumps_enabled() .neqv. expect_enabled) then
+    write(*,'(a,l1,a,l1)') 'FAIL: debug_dumps_enabled=', &
+         debug_dumps_enabled(), ' expected=', expect_enabled
+    error stop 1
+  end if
+
+  allocate(h(4), d(4))
+  h = [1.0, -2.0, 3.0, -4.0]
+  d = h
+
+  call cuda_check(cudaStreamCreate(stream), 'test_debug cudaStreamCreate')
+  call dump_d('test', d, size(h), stream)
+  call cuda_check(cudaStreamDestroy(stream), 'test_debug cudaStreamDestroy')
+
+  deallocate(h, d)
+  write(*,'(a)') 'PASS test_debug'
+
+contains
+
+  function trim_arg(index) result(value)
+    integer, intent(in) :: index
+    character(len=32) :: value
+    call get_command_argument(index, value)
+    value = trim(value)
+  end function
+
+end program test_debug
