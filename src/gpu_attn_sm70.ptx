@@ -77,7 +77,8 @@
 // V_out:      [kv_lora_rank * n_head] F32 = [512 * 64] = 32768 floats
 // n_ctx:      number of valid KV positions (1..max_ctx)
 // kv_stride:  stride between KV columns in floats (= kv_dim = 576)
-// scale:      1/sqrt(192)
+// scale:      caller-provided kq_scale, already including the expected
+//             YaRN/rope magnitude adjustment for the active model
 .entry mla_attn_vec_f32(
     .param .u64 param_q_abs,
     .param .u64 param_q_pe,
