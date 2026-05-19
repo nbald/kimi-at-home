@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Generate long and very long oracle vectors."""
+"""Generate long and very long oracle vectors.
 
+The script expects an already-running OpenAI-compatible llama-server. Paths
+default to this repository but can be overridden for relocated checkouts.
+"""
+
+import argparse
 import json
 import os
+import sys
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 
-VECTORS = "/home/nicolas/kimi-engine/tests/vectors"
-LLAMA = os.path.join(VECTORS, "llama")
-URL = "http://127.0.0.1:8090/v1/chat/completions"
+SOURCE_LABEL = "llama.cpp upstream, Kimi-K2.6-UD-Q4_K_XL"
 
-os.makedirs(LLAMA, exist_ok=True)
 
 PROMPTS = [
     # Infomaniak prompt that crashed earlier
@@ -56,35 +60,83 @@ Summarize the above passage in exactly 3 bullet points, then explain who you thi
 ]
 
 
-def send(name, prompt, max_tokens):
-    out_file = os.path.join(LLAMA, f"{name}.json")
-    raw_file = os.path.join(LLAMA, f"{name}_raw.json")
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Send long oracle-vector prompts to an already-running llama-server.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Environment overrides:
+  KIMI_ENGINE_ROOT       repository root
+  VECTORS                vector directory
+  LLAMA                  output llama.cpp vector directory
+  HOST                   llama-server host
+  PORT                   llama-server port
+  CHAT_PATH              chat-completions path
+  LLAMA_URL              full chat-completions URL
+  LLAMA_MODEL            request model name sent to llama-server
+  MODEL_LABEL            model label written into output vectors
+  REQUEST_TIMEOUT        per-request timeout in seconds
+  KIMI_DRY_RUN=1         print resolved settings without sending requests
+""",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="print resolved settings and exit")
+    parser.add_argument("--force", action="store_true", help="regenerate vectors even if output files exist")
+    return parser.parse_args()
 
-    if os.path.exists(out_file):
-        print(f"SKIP {name}")
-        return
 
-    print(f"\n--- {name} ---")
-    print(f"  max_tokens={max_tokens}")
-    print(f"  Started: {datetime.now()}")
+def env_flag(name):
+    return os.environ.get(name, "").lower() in ("1", "true", "yes", "on")
 
-    data = json.dumps({
-        "model": "kimi-k2.6",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "logprobs": True,
-        "top_logprobs": 5,
-        "stream": False,
-    }).encode()
 
-    req = urllib.request.Request(URL, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=86400) as resp:
-        raw = json.loads(resp.read())
+def repo_root_from_env():
+    if os.environ.get("KIMI_ENGINE_ROOT"):
+        return Path(os.environ["KIMI_ENGINE_ROOT"]).expanduser().resolve()
+    return Path(__file__).resolve().parents[2]
 
-    with open(raw_file, "w") as f:
-        json.dump(raw, f, indent=2, ensure_ascii=False)
 
+def path_from_root(root, value):
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    return root / path
+
+
+def request_url():
+    if os.environ.get("LLAMA_URL"):
+        return os.environ["LLAMA_URL"]
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = os.environ.get("PORT", "8090")
+    chat_path = os.environ.get("CHAT_PATH", "/v1/chat/completions")
+    return f"http://{host}:{port}/{chat_path.lstrip('/')}"
+
+
+def build_config():
+    root = repo_root_from_env()
+    vectors = path_from_root(root, os.environ.get("VECTORS", "tests/vectors"))
+    llama = path_from_root(root, os.environ.get("LLAMA", str(vectors / "llama")))
+    return {
+        "repo_root": root,
+        "vectors": vectors,
+        "llama": llama,
+        "url": request_url(),
+        "request_model": os.environ.get("LLAMA_MODEL", "kimi-k2.6"),
+        "model_label": os.environ.get("MODEL_LABEL", "Kimi-K2.6-UD-Q4_K_XL"),
+        "timeout": float(os.environ.get("REQUEST_TIMEOUT", "86400")),
+    }
+
+
+def print_config(config):
+    print("=== Generating long oracle vectors ===")
+    print(f"Started: {datetime.now()}")
+    print(f"Repo: {config['repo_root']}")
+    print(f"Vectors: {config['vectors']}")
+    print(f"Llama output: {config['llama']}")
+    print(f"URL: {config['url']}")
+    print(f"Request model: {config['request_model']}")
+    print(f"Output model label: {config['model_label']}")
+    print(f"Request timeout: {config['timeout']}")
+
+
+def normalize_response(raw, name, prompt, model_label):
     choice = raw["choices"][0]
     lp = choice["logprobs"]["content"]
     tokens = [
@@ -95,22 +147,84 @@ def send(name, prompt, max_tokens):
         }
         for e in lp
     ]
-    result = {
+    return {
         "name": name,
         "prompt": prompt,
         "temperature": 0,
-        "source": "llama.cpp upstream, Kimi-K2.6-UD-Q4_K_XL",
+        "source": SOURCE_LABEL,
+        "model": model_label,
         "generated_text": choice["message"]["content"],
         "tokens": tokens,
     }
-    with open(out_file, "w") as f:
+
+
+def send(config, name, prompt, max_tokens, force=False):
+    out_file = config["llama"] / f"{name}.json"
+    raw_file = config["llama"] / f"{name}_raw.json"
+
+    if out_file.exists() and not force:
+        print(f"SKIP {name}")
+        return
+
+    print(f"\n--- {name} ---")
+    print(f"  max_tokens={max_tokens}")
+    print(f"  Started: {datetime.now()}")
+
+    data = json.dumps({
+        "model": config["request_model"],
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "logprobs": True,
+        "top_logprobs": 5,
+        "stream": False,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(config["url"], data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=config["timeout"]) as resp:
+        raw = json.loads(resp.read())
+
+    with open(raw_file, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=2, ensure_ascii=False)
+
+    result = normalize_response(raw, name, prompt, config["model_label"])
+    with open(out_file, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
 
-    print(f"  -> {out_file} ({len(tokens)} tokens)")
+    print(f"  -> {out_file} ({len(result['tokens'])} tokens)")
     print(f"  Finished: {datetime.now()}")
 
 
-for p in PROMPTS:
-    send(p["name"], p["prompt"], p["max_tokens"])
+def main():
+    args = parse_args()
+    config = build_config()
+    dry_run = args.dry_run or env_flag("KIMI_DRY_RUN")
 
-print("\n=== All long prompts done ===")
+    print_config(config)
+    if dry_run:
+        print("Dry run: no output directories will be created and no requests will be sent.")
+        print(f"Would create: {config['llama']}")
+        print(f"Would send {len(PROMPTS)} prompt(s).")
+        return 0
+
+    config["llama"].mkdir(parents=True, exist_ok=True)
+
+    try:
+        for prompt_info in PROMPTS:
+            send(
+                config,
+                prompt_info["name"],
+                prompt_info["prompt"],
+                prompt_info["max_tokens"],
+                force=args.force,
+            )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    print("\n=== All long prompts done ===")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
