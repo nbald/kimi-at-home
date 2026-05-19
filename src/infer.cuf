@@ -235,6 +235,51 @@ contains
     end if
   end subroutine
 
+  subroutine validate_decode_position(eng, pos, where)
+    type(engine_t), intent(in) :: eng
+    integer, intent(in) :: pos
+    character(len=*), intent(in) :: where
+    character(len=192) :: reason
+    integer :: expected_kv_dim
+
+    if (.not. allocated(eng%layers) .or. eng%n_layers <= 0) then
+      write(error_unit,'(a,a,a)') 'ERROR: ', trim(where), &
+           ': attention layers are not loaded'
+      error stop 1
+    end if
+    if (.not. allocated(eng%kv_caches)) then
+      write(error_unit,'(a,a,a)') 'ERROR: ', trim(where), &
+           ': KV caches are not allocated'
+      error stop 1
+    end if
+    if (size(eng%kv_caches) < eng%n_layers) then
+      write(error_unit,'(a,a,a,i0,a,i0)') 'ERROR: ', trim(where), &
+           ': only ', size(eng%kv_caches), ' KV caches for ', eng%n_layers
+      error stop 1
+    end if
+    if (pos < 0) then
+      write(error_unit,'(a,a,a,i0)') 'ERROR: ', trim(where), &
+           ': negative decode position ', pos
+      error stop 1
+    end if
+    if (eng%max_ctx <= 0) then
+      write(error_unit,'(a,a,a,i0)') 'ERROR: ', trim(where), &
+           ': invalid max_ctx=', eng%max_ctx
+      error stop 1
+    end if
+    if (pos >= eng%max_ctx) then
+      write(error_unit,'(a,a,a,i0,a,i0)') 'ERROR: ', trim(where), &
+           ': decode position ', pos, ' exceeds max_ctx=', eng%max_ctx
+      error stop 1
+    end if
+
+    expected_kv_dim = eng%layers(1)%kv_lora_rank + eng%layers(1)%qk_rope
+    if (.not. kv_cache_check_decode(eng%kv_caches(1), pos, expected_kv_dim, reason)) then
+      write(error_unit,'(a,a,a,a)') 'ERROR: ', trim(where), ': ', trim(reason)
+      error stop 1
+    end if
+  end subroutine
+
   subroutine embed_token(mdl, token_id, d_hidden, n_embd)
     use model
     type(model_t), intent(in) :: mdl
@@ -660,6 +705,7 @@ contains
 
     integer :: il
 
+    call validate_decode_position(eng, pos, 'engine_decode_token')
     call embed_token(mdl, token_id, eng%d_ping, eng%n_embd)
     if (pos <= 1) then
       call dump_d('embd', eng%d_ping, eng%n_embd, eng%stream)

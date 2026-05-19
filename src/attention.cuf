@@ -2,7 +2,7 @@ module attention
   use cudafor
   use cuda_checks, only: cuda_check, cuda_check_last
   use iso_c_binding
-  use iso_fortran_env, only: int8, int64, real32
+  use iso_fortran_env, only: error_unit, int8, int64, real32
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
                           QK, BB0, BB1, NWARPS, WS
   implicit none
@@ -81,7 +81,7 @@ module attention
 
   public :: attn_load_layer, attn_free_layer
   public :: attn_scratch_alloc, attn_scratch_free
-  public :: kv_cache_alloc, kv_cache_free
+  public :: kv_cache_alloc, kv_cache_free, kv_cache_check_decode
   public :: rms_norm_gpu, rms_norm_k, rope_normal_k
   public :: attn_q_proj, attn_forward
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
@@ -447,6 +447,75 @@ contains
     kv%pos = 0
   end subroutine
 
+  logical function kv_cache_check_decode(kv, pos, expected_kv_dim, reason) result(ok)
+    type(kv_cache_t), intent(in) :: kv
+    integer, intent(in) :: pos, expected_kv_dim
+    character(len=*), intent(out), optional :: reason
+    character(len=192) :: msg
+
+    ok = .false.
+    if (pos < 0) then
+      write(msg,'(a,i0)') 'negative KV decode position: ', pos
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+    if (kv%max_ctx <= 0) then
+      write(msg,'(a,i0)') 'KV cache max_ctx must be positive, got ', kv%max_ctx
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+    if (kv%kv_dim <= 0) then
+      write(msg,'(a,i0)') 'KV cache kv_dim must be positive, got ', kv%kv_dim
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+    if (.not. allocated(kv%k)) then
+      call kv_cache_set_reason(reason, 'KV cache storage is not allocated')
+      return
+    end if
+    if (size(kv%k, 1) /= kv%kv_dim .or. size(kv%k, 2) /= kv%max_ctx) then
+      write(msg,'(a,i0,a,i0,a,i0,a,i0,a)') 'KV cache shape mismatch: storage=(', &
+           size(kv%k, 1), ',', size(kv%k, 2), ') metadata=(', &
+           kv%kv_dim, ',', kv%max_ctx, ')'
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+    if (expected_kv_dim > 0 .and. kv%kv_dim /= expected_kv_dim) then
+      write(msg,'(a,i0,a,i0)') 'KV cache kv_dim mismatch: got ', kv%kv_dim, &
+           ', expected ', expected_kv_dim
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+    if (pos >= kv%max_ctx) then
+      write(msg,'(a,i0,a,i0)') 'KV decode position out of range: pos=', pos, &
+           ' max_ctx=', kv%max_ctx
+      call kv_cache_set_reason(reason, msg)
+      return
+    end if
+
+    ok = .true.
+    call kv_cache_set_reason(reason, '')
+  end function
+
+  subroutine kv_cache_require_decode(kv, pos, expected_kv_dim, where)
+    type(kv_cache_t), intent(in) :: kv
+    integer, intent(in) :: pos, expected_kv_dim
+    character(len=*), intent(in) :: where
+    character(len=192) :: reason
+
+    if (.not. kv_cache_check_decode(kv, pos, expected_kv_dim, reason)) then
+      write(error_unit,'(a,a,a,a)') 'ERROR: ', trim(where), ': ', trim(reason)
+      error stop 1
+    end if
+  end subroutine
+
+  subroutine kv_cache_set_reason(reason, msg)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: msg
+
+    if (present(reason)) reason = msg
+  end subroutine
+
   ! --- Layer loading ---
 
   subroutine attn_load_layer(layer, mdl, il)
@@ -655,6 +724,7 @@ contains
     head_k = layer%qk_nope + qk_r  ! 192
     ! YaRN-adjusted kq_scale, finalized from GGUF model metadata.
     scale = layer%rope_kq_mscale * layer%rope_kq_mscale / sqrt(real(head_k))
+    call kv_cache_require_decode(kv, pos, kv_dim, 'attn_with_kv_cache')
     n_ctx = pos + 1
     nb_kv = kv_lr / QK
 

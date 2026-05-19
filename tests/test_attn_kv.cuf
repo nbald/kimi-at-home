@@ -37,6 +37,7 @@ program test_attn_kv
 
   real(4) :: l2_diff, l2_ref, rel_err, scale
   type(c_ptr) :: wq_a_ptr, wq_b_ptr, wkv_a_ptr, wk_b_ptr, wv_b_ptr, wo_ptr
+  character(len=192) :: reason
 
   pass = 0; fail = 0
   call oracle_cpu_init()
@@ -70,6 +71,42 @@ program test_attn_kv
   call attn_scratch_alloc(sc, n_embd, layer%q_lora_rank, layer%q_full, &
        kv_dim, kv_lr, n_head, out_dim, 32)
   call kv_cache_alloc(kv, kv_dim, 32)
+
+  if (kv_cache_check_decode(kv, 0, kv_dim, reason) .and. &
+      kv_cache_check_decode(kv, 31, kv_dim, reason)) then
+    write(*,'(a)') '  PASS  KV bounds accept first/last positions'
+    pass = pass + 1
+  else
+    write(*,'(a,a)') '  FAIL  KV bounds accept: ', trim(reason)
+    fail = fail + 1
+  end if
+
+  if ((.not. kv_cache_check_decode(kv, 32, kv_dim, reason)) .and. &
+      index(reason, 'out of range') > 0) then
+    write(*,'(a)') '  PASS  KV bounds reject pos=max_ctx'
+    pass = pass + 1
+  else
+    write(*,'(a,a)') '  FAIL  KV bounds reject pos=max_ctx: ', trim(reason)
+    fail = fail + 1
+  end if
+
+  if ((.not. kv_cache_check_decode(kv, -1, kv_dim, reason)) .and. &
+      index(reason, 'negative') > 0) then
+    write(*,'(a)') '  PASS  KV bounds reject negative pos'
+    pass = pass + 1
+  else
+    write(*,'(a,a)') '  FAIL  KV bounds reject negative pos: ', trim(reason)
+    fail = fail + 1
+  end if
+
+  if ((.not. kv_cache_check_decode(kv, 0, kv_dim + 1, reason)) .and. &
+      index(reason, 'kv_dim mismatch') > 0) then
+    write(*,'(a)') '  PASS  KV bounds reject dim mismatch'
+    pass = pass + 1
+  else
+    write(*,'(a,a)') '  FAIL  KV bounds reject dim mismatch: ', trim(reason)
+    fail = fail + 1
+  end if
 
   ! Generate three distinct input vectors
   allocate(h_x0(n_embd), h_x1(n_embd), h_x2(n_embd))
