@@ -395,15 +395,15 @@ contains
     ws%n_ff = n_ff
     ws%n_moe_layers = n_moe_layers
     ws%n_total = moe_cfg%n_total
-    ws%gate_exp_bytes = int(q4_0_row_bytes(N_EMBD), int64) * int(N_FF, int64)
+    ws%gate_exp_bytes = int(q4_0_row_bytes(ws%n_embd), int64) * int(ws%n_ff, int64)
     ws%up_exp_bytes = ws%gate_exp_bytes
-    ws%down_exp_bytes = int(q4_0_row_bytes(N_FF), int64) * int(N_EMBD, int64)
+    ws%down_exp_bytes = int(q4_0_row_bytes(ws%n_ff), int64) * int(ws%n_embd, int64)
     ws%layer_gate_bytes = int(ws%n_total, int64) * ws%gate_exp_bytes
     ws%layer_up_bytes = int(ws%n_total, int64) * ws%up_exp_bytes
     ws%layer_down_bytes = int(ws%n_total, int64) * ws%down_exp_bytes
-    total_gate = ws%layer_gate_bytes * int(N_MOE_LAYERS, int64)
-    total_up = ws%layer_up_bytes * int(N_MOE_LAYERS, int64)
-    total_down = ws%layer_down_bytes * int(N_MOE_LAYERS, int64)
+    total_gate = ws%layer_gate_bytes * int(ws%n_moe_layers, int64)
+    total_up = ws%layer_up_bytes * int(ws%n_moe_layers, int64)
+    total_down = ws%layer_down_bytes * int(ws%n_moe_layers, int64)
 
     total_bytes = int(total_gate + total_up + total_down + CACHE_HEADER_SIZE, c_size_t)
     my_hash = moe_config_hash(moe_cfg, n_workers, me)
