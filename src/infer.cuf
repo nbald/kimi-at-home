@@ -80,7 +80,7 @@ module infer
   public :: embed_token, engine_decode_attn, engine_lm_head
   public :: engine_dense_ffn0, engine_route_moe_layer, engine_launch_shared_expert
   public :: engine_dispatch_moe_layer, engine_merge_moe_layer
-  public :: engine_decode_token, engine_generate
+  public :: engine_decode_token, engine_prefill_chunk, engine_generate
 
 contains
 
@@ -694,6 +694,92 @@ contains
     call cuda_check_last('engine_merge_moe_layer launch')
   end subroutine
 
+  ! Batch prefill: process C tokens through all 61 layers.
+  ! Attention uses HGEMM projections + cuBLAS chunked attention.
+  ! MoE uses per-token fallback (loop C × single-token dispatch).
+  ! After return, KV caches contain pos..pos+n_tokens-1 entries.
+  subroutine engine_prefill_chunk(eng, disp, mdl, token_ids, n_tokens, pos, moe_cfg)
+    use model, only: model_t
+    use dispatch, only: dispatch_t
+    use moe, only: moe_config_t
+    use attn_batch, only: attn_batch_scratch_t, attn_batch_scratch_alloc, &
+         attn_batch_scratch_free, attn_forward_batch
+    use hgemm_proj, only: hgemm_proj_init
+    use cublas_v2
+    type(engine_t), intent(inout) :: eng
+    type(dispatch_t), intent(inout) :: disp
+    type(model_t), intent(in) :: mdl
+    integer, intent(in) :: token_ids(:), n_tokens, pos
+    type(moe_config_t), intent(in) :: moe_cfg
+
+    type(attn_batch_scratch_t), save :: bsc
+    type(cublasHandle), save :: cublas_h
+    logical, save :: cublas_init = .false.
+    real(4), device, allocatable, save :: d_hidden(:), d_output(:)
+    integer, save :: alloc_size = 0
+    integer :: il, t, rc
+    real(4), device, pointer :: d_cur(:), d_nxt(:)
+
+    if (.not. cublas_init) then
+      rc = cublasCreate(cublas_h)
+      rc = cublasSetStream(cublas_h, eng%stream)
+      cublas_init = .true.
+    end if
+    call hgemm_proj_init(eng%stream)
+    call attn_batch_scratch_alloc(bsc, eng%layers(1), n_tokens)
+
+    if (n_tokens * eng%n_embd > alloc_size) then
+      if (allocated(d_hidden)) deallocate(d_hidden)
+      if (allocated(d_output)) deallocate(d_output)
+      allocate(d_hidden(eng%n_embd * n_tokens))
+      allocate(d_output(eng%n_embd * n_tokens))
+      alloc_size = n_tokens * eng%n_embd
+    end if
+
+    ! Embed batch: C tokens into d_hidden columns
+    do t = 1, n_tokens
+      call embed_token(mdl, token_ids(t), d_hidden((t-1)*eng%n_embd + 1:), eng%n_embd)
+    end do
+    rc = cudaDeviceSynchronize()
+
+    ! Layer 0: batch attention + per-token dense FFN0
+    call attn_forward_batch(eng%layers(1), d_hidden, d_output, pos, n_tokens, &
+         bsc, cublas_h, eng%stream, eng%kv_caches(1))
+    ! Dense FFN0: per-token fallback (copy slice to d_ping, FFN, copy back)
+    do t = 0, n_tokens - 1
+      rc = cudaMemcpy(eng%d_ping, d_output(t*eng%n_embd+1), &
+           eng%n_embd, cudaMemcpyDeviceToDevice)
+      call engine_dense_ffn0(eng, eng%d_ping)
+      rc = cudaMemcpy(d_hidden(t*eng%n_embd+1), eng%d_ping, &
+           eng%n_embd, cudaMemcpyDeviceToDevice)
+    end do
+    rc = cudaDeviceSynchronize()
+
+    ! Layers 1-60: batch attention + per-token MoE
+    do il = 1, eng%n_moe_layers
+      call attn_forward_batch(eng%layers(il+1), d_hidden, d_output, pos, n_tokens, &
+           bsc, cublas_h, eng%stream, eng%kv_caches(il+1))
+      rc = cudaDeviceSynchronize()
+
+      ! Per-token MoE (fallback — phase 4 will batch this)
+      do t = 0, n_tokens - 1
+        rc = cudaMemcpy(eng%d_ping, d_output(t*eng%n_embd+1), &
+             eng%n_embd, cudaMemcpyDeviceToDevice)
+        call engine_route_moe_layer(eng, eng%d_ping, il)
+        call engine_launch_shared_expert(eng, il)
+        call engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
+        call engine_merge_moe_layer(eng, disp, eng%d_ping, il)
+        rc = cudaMemcpy(d_hidden(t*eng%n_embd+1), eng%d_ping, &
+             eng%n_embd, cudaMemcpyDeviceToDevice)
+      end do
+    end do
+
+    ! Copy last token's hidden state to eng%d_ping for lm_head
+    rc = cudaMemcpy(eng%d_ping, d_hidden((n_tokens-1)*eng%n_embd+1), &
+         eng%n_embd, cudaMemcpyDeviceToDevice)
+    eng%cur_buf = 1
+  end subroutine
+
   ! Decode one token through all 61 layers (attention + dense FFN + 60× MoE).
   ! Result is in eng%d_ping (cur_buf=1) or eng%d_pong (cur_buf=2),
   ! tracked by eng%cur_buf.
@@ -819,7 +905,37 @@ contains
     if (forced_limit > 0) &
       write(*,'(a,i0,a)') '  teacher forcing: ', forced_limit, ' generated input tokens'
 
-    do it = 1, n_total
+    ! --- Batch prefill: process all prompt tokens at once ---
+    if (n_prompt > 1) then
+      call system_clock(t0)
+      call engine_prefill_chunk(eng, disp, mdl, prompt_ids, n_prompt, 0, moe_cfg)
+      pos = n_prompt
+      call system_clock(t1)
+      write(*,'(a,f8.1,a,i0,a)') '  batch prefill: ', &
+           real(t1-t0)/real(trate)*1e3, ' ms (', n_prompt, ' tokens)'
+
+      ! lm_head on last token (already in eng%d_ping via engine_prefill_chunk)
+      call engine_lm_head(eng, eng%d_ping, d_logits)
+      call logits_sample_gpu(eng%sample_scratch, d_logits, eng%n_vocab, 20, eng%stream, &
+           argmax, max_val, lse, top_ids, top_vals)
+      if (use_sampling) then
+        sampled = sample_token(samp, top_ids, top_vals, min(20, LOGITS_TOPK_MAX))
+      else
+        sampled = argmax
+      end if
+      write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
+      call print_topk_summary(top_ids, top_vals, 20, lse)
+      if (emit_jsonl) call print_logprob_jsonl(0, 'prefill', prompt_ids(n_prompt), &
+           argmax - 1, .false., -1, top_ids, top_vals, 20, lse)
+
+      it = n_prompt + 1
+      if (it == n_prompt + 1) call system_clock(t_gen_start)
+    else
+      it = 1
+    end if
+
+    ! --- Token-by-token decode (generation + single-token prefill fallback) ---
+    do while (it <= n_total)
       if (pos >= eng%max_ctx) then
         write(*,'(a,i0)') '  KV cache full at pos=', pos; exit
       end if
@@ -888,6 +1004,7 @@ contains
         if (emit_jsonl) call print_logprob_jsonl(it - n_prompt, 'generate', cur_token, &
              argmax - 1, use_forced, cur_token, top_ids, top_vals, 20, lse)
       end if
+      it = it + 1
     end do
 
     if (n_generate > 0) then

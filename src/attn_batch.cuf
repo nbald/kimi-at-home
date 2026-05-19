@@ -4,7 +4,7 @@ module attn_batch
   use cuda_checks, only: cuda_check, cuda_check_last
   use attention, only: attn_layer_t, kv_cache_t, &
        rms_norm_batch_k, rope_normal_batch_k, kv_store_batch_k, &
-       extract_q_pe_batch_k, vec_iadd_batch_k
+       extract_q_pe_batch_k, vec_add_batch_k, vec_iadd_batch_k
   use gpu_gemv_q8, only: q8_1_quant_k, QK, BB1
   use hgemm_proj, only: hgemm_proj_gemm_s, f32_to_f16_k
   use attn_prefill, only: prefill_attn_chunked
@@ -178,14 +178,9 @@ contains
          layer%out_dim, layer%n_embd, C, stream)
 
     ! --- 12. Residual: d_output = d_hidden + wo_out ---
-    ! vec_iadd_batch_k does a(i) += b(i), so copy hidden to output first, then iadd
-    block
-      integer :: rc
-      rc = cudaMemcpyAsync(d_output, d_hidden, int(layer%n_embd * C, 8) * 4, &
-           cudaMemcpyDeviceToDevice, stream)
-    end block
-    call vec_iadd_batch_k<<<dim3((layer%n_embd + 255) / 256, C, 1), 256, 0, stream>>>( &
-         d_output, sc%wo_out, layer%n_embd, layer%n_embd)
+    ! vec_add_batch_k: d_output(i) = d_hidden(i) + wo_out(i) for C tokens
+    call vec_add_batch_k<<<dim3((layer%n_embd + 255) / 256, C, 1), 256, 0, stream>>>( &
+         d_hidden, sc%wo_out, d_output, layer%n_embd, layer%n_embd)
     call cuda_check_last('attn_batch residual')
   end subroutine
 

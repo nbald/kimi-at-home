@@ -105,7 +105,7 @@ module attention
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: kv_store_k
   public :: rms_norm_batch_k, rope_normal_batch_k
-  public :: kv_store_batch_k, vec_iadd_batch_k, silu_mul_batch_k
+  public :: kv_store_batch_k, vec_add_batch_k, vec_iadd_batch_k, silu_mul_batch_k
   public :: extract_q_pe_batch_k
   public :: vec_add_k, vec_iadd_k
   public :: topk_select_k
@@ -341,6 +341,18 @@ contains
     if (i <= n_cmpr) dst(dst_off + i) = kv_cmpr(src_off + i)
     src_off = t * n_pe
     if (i <= n_pe) dst(dst_off + n_cmpr + i) = k_pe(src_off + i)
+  end subroutine
+
+  ! --- Batch vector add: grid ((n+255)/256, C), block 256 ---
+  ! y(n, C) = a(n, C) + b(n, C)
+  attributes(global) subroutine vec_add_batch_k(a, b, y, n, stride)
+    real(4), intent(in)  :: a(*), b(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n, stride
+    integer :: i, base
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    base = (blockIdx%y - 1) * stride
+    if (i <= n) y(base + i) = a(base + i) + b(base + i)
   end subroutine
 
   ! --- Batch in-place vector add: grid ((n+255)/256, C), block 256 ---
