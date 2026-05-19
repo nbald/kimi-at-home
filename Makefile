@@ -380,6 +380,9 @@ $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/m
 $(BUILDDIR)/test_sampling: $(BUILDDIR)/sampling.o $(TESTDIR)/test_sampling.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
+$(BUILDDIR)/test_sampling_dist: $(BUILDDIR)/sampling.o $(TESTDIR)/test_sampling_dist.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
 test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
       $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
       $(BUILDDIR)/test_engine_cache $(BUILDDIR)/test_cache_bytes \
