@@ -755,7 +755,7 @@ contains
 
   ! Prefill + auto-regressive generation loop
   subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-       forced_ids, n_forced)
+       forced_ids, n_forced, jsonl)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_shutdown
     use moe, only: moe_config_t
@@ -765,6 +765,7 @@ contains
     integer, intent(in) :: prompt_ids(:), n_prompt, n_generate
     type(moe_config_t), intent(in) :: moe_cfg
     integer, intent(in), optional :: forced_ids(:), n_forced
+    logical, intent(in), optional :: jsonl
 
     real(4), device, allocatable :: d_logits(:)
     integer :: it, n_total, pos, cur_token, argmax, k, forced_limit, gen_pos
@@ -772,7 +773,7 @@ contains
     real(4) :: max_val, lse
     real(4) :: top_vals(LOGITS_TOPK_MAX)
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
-    logical :: is_last_prefill, use_forced
+    logical :: is_last_prefill, use_forced, emit_jsonl
 
     if (n_prompt <= 0) error stop 'engine_generate: prompt must not be empty'
     if (n_prompt > size(prompt_ids)) error stop 'engine_generate: n_prompt exceeds prompt_ids size'
@@ -795,6 +796,8 @@ contains
 
     n_total = n_prompt + n_generate
     pos = 0; argmax = 0
+    emit_jsonl = .false.
+    if (present(jsonl)) emit_jsonl = jsonl
     call system_clock(count_rate=trate)
 
     write(*,'(a,i0,a,i0,a)') '  prefill: ', n_prompt, ', generate: ', n_generate, ' tokens'
@@ -839,6 +842,8 @@ contains
              real(t1-t0)/real(trate)*1e3, ' ms'
         write(*,'(a,i0,a,f8.2)') '  prefill argmax = ', argmax-1, '  val = ', max_val
         call print_topk_summary(top_ids, top_vals, 20, lse)
+        if (emit_jsonl) call print_logprob_jsonl(0, 'prefill', cur_token, argmax - 1, &
+             .false., -1, top_ids, top_vals, 20, lse)
       else
         if (use_forced) then
           write(*,'(a,i0,a,i0,a,i0,a,f6.2)') '  [', it-n_prompt, '] token=', &
@@ -848,6 +853,8 @@ contains
                argmax-1, '  val=', max_val
         end if
         call print_topk_summary(top_ids, top_vals, 20, lse)
+        if (emit_jsonl) call print_logprob_jsonl(it - n_prompt, 'generate', cur_token, &
+             argmax - 1, use_forced, cur_token, top_ids, top_vals, 20, lse)
       end if
     end do
 
@@ -870,6 +877,38 @@ contains
     call dispatch_shutdown(disp)
   end subroutine
 
+  subroutine print_logprob_jsonl(position, phase, input_token, argmax_id, &
+       has_forced, forced_token, top_ids, top_vals, k, lse)
+    integer, intent(in) :: position, input_token, argmax_id, forced_token
+    character(len=*), intent(in) :: phase
+    logical, intent(in) :: has_forced
+    integer, intent(in) :: top_ids(:), k
+    real(4), intent(in) :: top_vals(:), lse
+    integer :: i, kk
+
+    kk = min(k, size(top_ids))
+    kk = min(kk, size(top_vals))
+
+    write(*,'(a)', advance='no') 'JSONL {"type":"logprobs","position":'
+    write(*,'(i0)', advance='no') position
+    write(*,'(a,a,a)', advance='no') ',"phase":"', trim(phase), '"'
+    write(*,'(a,i0)', advance='no') ',"input_token":', input_token
+    write(*,'(a,i0)', advance='no') ',"argmax":', argmax_id
+    write(*,'(a)', advance='no') ',"forced":'
+    if (has_forced) then
+      write(*,'(i0)', advance='no') forced_token
+    else
+      write(*,'(a)', advance='no') 'null'
+    end if
+    write(*,'(a)', advance='no') ',"top":['
+    do i = 1, kk
+      if (i > 1) write(*,'(a)', advance='no') ','
+      write(*,'(a,i0,a,f12.6,a)', advance='no') '{"id":', top_ids(i)-1, &
+           ',"logprob":', top_vals(i) - lse, '}'
+    end do
+    write(*,'(a)') ']}'
+  end subroutine
+
   subroutine print_topk_summary(top_ids, top_vals, k, lse)
     integer, intent(in) :: top_ids(:), k
     real(4), intent(in) :: top_vals(:)
@@ -884,7 +923,7 @@ contains
       write(*,'(a,i0,a,f8.3,a)', advance='no') ' ', top_ids(i)-1, '(', top_vals(i), ')'
     end do
     write(*,*)
-    ! Machine-parseable: TOP id:logprob,id:logprob,... (true log-probabilities)
+    ! Legacy machine-parseable: TOP id:logprob,id:logprob,... (true log-probabilities)
     write(*,'(a)', advance='no') '    TOP '
     do i = 1, kk
       if (i > 1) write(*,'(a)', advance='no') ','

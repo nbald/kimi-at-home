@@ -2,11 +2,12 @@
 """End-to-end logprob validation against llama.cpp CPU reference vectors.
 
 Runs kimi-engine on the cluster for each reference prompt, teacher-forces
-the reference continuation after the first generated position, parses the
-TOP output lines, and computes comparison metrics on the reference prefix.
+the reference continuation after the first generated position, parses JSONL
+logprob records, and computes comparison metrics on the reference prefix.
 
 Usage:
   python3 tests/test_logprobs.py [--quick] [--all] [--max-tok N]
+  python3 tests/test_logprobs.py --self-test
 """
 import json, subprocess, re, sys, os, time, math, shlex
 from pathlib import Path
@@ -90,7 +91,7 @@ export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_B
 {shlex.quote(OSHRUN)} -np 9 \\
   --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate {n_steps}{forced_clause}
+  {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate {n_steps}{forced_clause} --jsonl
 """
     try:
         r = subprocess.run(["ssh", GPU_HOST, "bash"],
@@ -99,9 +100,31 @@ export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_B
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
 
+def parse_jsonl_lines(output):
+    """Parse JSONL logprob records from engine output."""
+    positions = []
+    for line in output.split("\n"):
+        line = line.strip()
+        if not line.startswith("JSONL "):
+            continue
+        try:
+            record = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if record.get("type") != "logprobs":
+            continue
+        logprobs = {}
+        for item in record.get("top", []):
+            try:
+                logprobs[int(item["id"])] = float(item["logprob"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        if logprobs:
+            positions.append(logprobs)
+    return positions
+
 def parse_top_lines(output):
-    """Parse TOP lines from engine output. Returns list of dicts {token_id: logprob}.
-    Engine emits true log-probabilities (logit - logsumexp over full vocab)."""
+    """Parse legacy TOP lines from engine output."""
     positions = []
     for line in output.split("\n"):
         line = line.strip()
@@ -119,6 +142,34 @@ def parse_top_lines(output):
         if logprobs:
             positions.append(logprobs)
     return positions
+
+def parse_logprob_positions(output):
+    """Return logprob distributions by scored position.
+
+    JSONL is preferred because it is explicitly machine-readable and carries
+    teacher-forcing context. TOP remains as a compatibility fallback for older
+    logs.
+    """
+    positions = parse_jsonl_lines(output)
+    return positions if positions else parse_top_lines(output)
+
+def self_test():
+    sample = """
+DBG unrelated line
+    TOP 99:-3.0000
+JSONL {"type":"logprobs","position":0,"phase":"prefill","input_token":7,"argmax":42,"forced":null,"top":[{"id":42,"logprob":-0.125},{"id":7,"logprob":-2.5}]}
+JSONL {"type":"logprobs","position":1,"phase":"generate","input_token":42,"argmax":8,"forced":42,"top":[{"id":8,"logprob":-0.25}]}
+"""
+    positions = parse_logprob_positions(sample)
+    assert len(positions) == 2, positions
+    assert positions[0] == {42: -0.125, 7: -2.5}, positions[0]
+    assert positions[1] == {8: -0.25}, positions[1]
+
+    legacy = "noise\n    TOP 5:-1.0000,9:-2.5000\n"
+    positions = parse_logprob_positions(legacy)
+    assert positions == [{5: -1.0, 9: -2.5}], positions
+    print("PASS: test_logprobs parser self-test")
+    return 0
 
 def compute_metrics(ref_tokens, our_positions):
     """Compare reference tokens against our logprob distributions."""
@@ -174,6 +225,9 @@ def kill_stale():
     time.sleep(3)
 
 def main():
+    if "--self-test" in sys.argv:
+        return self_test()
+
     max_tok = 50  # default: quick
     if "--all" in sys.argv:
         max_tok = 9999
@@ -200,7 +254,7 @@ def main():
         kill_stale()
         output = run_engine(prompt_ids, len(ref_tokens), forced_ids)
 
-        our_positions = parse_top_lines(output)
+        our_positions = parse_logprob_positions(output)
         if not our_positions:
             print("CRASH/TIMEOUT")
             time.sleep(5)

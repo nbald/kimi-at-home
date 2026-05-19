@@ -33,6 +33,7 @@ program test_decode
   character(len=4096) :: forced_str
   logical :: prompt_seen = .false.
   logical :: forced_seen = .false.
+  logical :: jsonl_seen = .false.
   logical :: cfg_ok
   character(len=160) :: cfg_reason
 
@@ -130,6 +131,9 @@ contains
         forced_seen = .true.
         call parse_token_list(forced_str, forced_ids, n_forced, '--teacher-forcing')
         i = i + 2
+      else if (arg == '--jsonl') then
+        jsonl_seen = .true.
+        i = i + 1
       else
         read(arg, *, iostat=k) token_id
         if (k /= 0) call fatal('unknown argument or invalid token_id: '//trim(arg))
@@ -155,9 +159,10 @@ contains
 
     if (forced_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           forced_ids, n_forced)
+           forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen)
     else
-      call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
+      call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
+           jsonl=jsonl_seen)
     end if
     call engine_free(eng)
   end subroutine
@@ -280,7 +285,7 @@ contains
 
   subroutine usage()
     if (me == 0) write(*,'(a)') &
-      'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [--teacher-forcing id,id,...] [token_id]'
+      'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [--teacher-forcing id,id,...] [--jsonl] [token_id]'
   end subroutine
 
   subroutine fatal(msg)
