@@ -1,0 +1,196 @@
+module logits
+  use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
+  implicit none
+  private
+
+  integer, parameter, public :: LOGITS_TOPK_MAX = 20
+  integer, parameter :: LOGITS_THREADS = 256
+
+  type, public :: logits_sample_scratch_t
+    integer, device, allocatable :: d_ids(:)
+    real(4), device, allocatable :: d_vals(:)
+    real(4), device, allocatable :: d_stats(:)
+  end type
+
+  public :: logits_sample_alloc, logits_sample_free, logits_sample_gpu
+
+contains
+
+  attributes(global) subroutine logits_topk_lse_k(logits_in, n_vocab, top_k, &
+       out_ids, out_vals, out_stats)
+    real(4), intent(in) :: logits_in(*)
+    integer, value :: n_vocab, top_k
+    integer, intent(out) :: out_ids(*)
+    real(4), intent(out) :: out_vals(*), out_stats(*)
+
+    real(4), shared :: s_max(LOGITS_THREADS)
+    real(4), shared :: s_sum(LOGITS_THREADS)
+    real(4), shared :: s_vals(LOGITS_TOPK_MAX, LOGITS_THREADS)
+    integer, shared :: s_ids(LOGITS_TOPK_MAX, LOGITS_THREADS)
+
+    real(4) :: local_vals(LOGITS_TOPK_MAX)
+    real(4) :: final_vals(LOGITS_TOPK_MAX)
+    integer :: local_ids(LOGITS_TOPK_MAX)
+    integer :: final_ids(LOGITS_TOPK_MAX)
+    integer :: tid, i, j, p, kk, half, cid, pos
+    real(4) :: v, local_max, block_max, local_sum
+    logical :: better
+
+    tid = threadIdx%x
+    kk = min(top_k, LOGITS_TOPK_MAX)
+    if (n_vocab <= 0 .or. kk <= 0) return
+
+    local_max = -1.0e30
+    do j = tid, n_vocab, LOGITS_THREADS
+      v = logits_in(j)
+      if (v > local_max) local_max = v
+    end do
+    s_max(tid) = local_max
+    call syncthreads()
+
+    half = LOGITS_THREADS / 2
+    do while (half >= 1)
+      if (tid <= half) then
+        if (s_max(tid + half) > s_max(tid)) s_max(tid) = s_max(tid + half)
+      end if
+      call syncthreads()
+      half = half / 2
+    end do
+    block_max = s_max(1)
+
+    do i = 1, LOGITS_TOPK_MAX
+      local_vals(i) = -1.0e30
+      local_ids(i) = n_vocab + 1
+    end do
+
+    local_sum = 0.0
+    do j = tid, n_vocab, LOGITS_THREADS
+      v = logits_in(j)
+      local_sum = local_sum + exp(v - block_max)
+
+      better = v > local_vals(kk) .or. &
+           (v == local_vals(kk) .and. j < local_ids(kk))
+      if (better) then
+        pos = kk
+        do while (pos > 1)
+          better = v > local_vals(pos - 1) .or. &
+               (v == local_vals(pos - 1) .and. j < local_ids(pos - 1))
+          if (.not. better) exit
+          local_vals(pos) = local_vals(pos - 1)
+          local_ids(pos) = local_ids(pos - 1)
+          pos = pos - 1
+        end do
+        local_vals(pos) = v
+        local_ids(pos) = j
+      end if
+    end do
+
+    s_sum(tid) = local_sum
+    do i = 1, LOGITS_TOPK_MAX
+      s_vals(i, tid) = local_vals(i)
+      s_ids(i, tid) = local_ids(i)
+    end do
+    call syncthreads()
+
+    half = LOGITS_THREADS / 2
+    do while (half >= 1)
+      if (tid <= half) s_sum(tid) = s_sum(tid) + s_sum(tid + half)
+      call syncthreads()
+      half = half / 2
+    end do
+
+    if (tid == 1) then
+      do i = 1, LOGITS_TOPK_MAX
+        final_vals(i) = -1.0e30
+        final_ids(i) = n_vocab + 1
+      end do
+
+      do p = 1, LOGITS_THREADS
+        do i = 1, kk
+          v = s_vals(i, p)
+          cid = s_ids(i, p)
+          if (cid > n_vocab) cycle
+
+          better = v > final_vals(kk) .or. &
+               (v == final_vals(kk) .and. cid < final_ids(kk))
+          if (better) then
+            pos = kk
+            do while (pos > 1)
+              better = v > final_vals(pos - 1) .or. &
+                   (v == final_vals(pos - 1) .and. cid < final_ids(pos - 1))
+              if (.not. better) exit
+              final_vals(pos) = final_vals(pos - 1)
+              final_ids(pos) = final_ids(pos - 1)
+              pos = pos - 1
+            end do
+            final_vals(pos) = v
+            final_ids(pos) = cid
+          end if
+        end do
+      end do
+
+      do i = 1, kk
+        out_ids(i) = final_ids(i)
+        out_vals(i) = final_vals(i)
+      end do
+      out_stats(1) = final_vals(1)
+      out_stats(2) = block_max + log(s_sum(1))
+    end if
+  end subroutine
+
+  subroutine logits_sample_alloc(sc)
+    type(logits_sample_scratch_t), intent(inout) :: sc
+
+    if (.not. allocated(sc%d_ids)) allocate(sc%d_ids(LOGITS_TOPK_MAX))
+    if (.not. allocated(sc%d_vals)) allocate(sc%d_vals(LOGITS_TOPK_MAX))
+    if (.not. allocated(sc%d_stats)) allocate(sc%d_stats(2))
+  end subroutine
+
+  subroutine logits_sample_free(sc)
+    type(logits_sample_scratch_t), intent(inout) :: sc
+
+    if (allocated(sc%d_ids)) deallocate(sc%d_ids)
+    if (allocated(sc%d_vals)) deallocate(sc%d_vals)
+    if (allocated(sc%d_stats)) deallocate(sc%d_stats)
+  end subroutine
+
+  subroutine logits_sample_gpu(sc, d_logits, n_vocab, top_k, stream, &
+       argmax, max_val, lse, top_ids, top_vals)
+    type(logits_sample_scratch_t), intent(inout) :: sc
+    real(4), device, intent(in) :: d_logits(*)
+    integer, intent(in) :: n_vocab, top_k
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer, intent(out) :: argmax
+    real(4), intent(out) :: max_val, lse
+    integer, intent(out) :: top_ids(:)
+    real(4), intent(out) :: top_vals(:)
+
+    integer :: kk
+    integer :: h_ids(LOGITS_TOPK_MAX)
+    real(4) :: h_vals(LOGITS_TOPK_MAX), h_stats(2)
+
+    if (n_vocab <= 0) error stop 'logits_sample_gpu: n_vocab must be positive'
+    kk = min(top_k, LOGITS_TOPK_MAX)
+    kk = min(kk, size(top_ids))
+    kk = min(kk, size(top_vals))
+    if (kk <= 0) error stop 'logits_sample_gpu: top_k/output size must be positive'
+
+    call logits_sample_alloc(sc)
+    call logits_topk_lse_k<<<1, LOGITS_THREADS, 0, stream>>>(d_logits, n_vocab, kk, &
+         sc%d_ids, sc%d_vals, sc%d_stats)
+    call cuda_check_last('logits_sample_gpu kernel launch')
+    call cuda_check(cudaStreamSynchronize(stream), 'logits_sample_gpu sync')
+
+    h_ids = sc%d_ids
+    h_vals = sc%d_vals
+    h_stats = sc%d_stats
+
+    top_ids(1:kk) = h_ids(1:kk)
+    top_vals(1:kk) = h_vals(1:kk)
+    argmax = top_ids(1)
+    max_val = h_stats(1)
+    lse = h_stats(2)
+  end subroutine
+
+end module logits

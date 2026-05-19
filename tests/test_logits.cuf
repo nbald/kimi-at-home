@@ -1,0 +1,112 @@
+program test_logits
+  use cudafor
+  use cuda_checks, only: cuda_check
+  use logits, only: LOGITS_TOPK_MAX, logits_sample_scratch_t, &
+                    logits_sample_free, logits_sample_gpu
+  implicit none
+
+  integer, parameter :: N = 163840
+  integer, parameter :: K = LOGITS_TOPK_MAX
+  real(4), allocatable :: h_logits(:), gpu_vals(:), cpu_vals(:)
+  real(4), device, allocatable :: d_logits(:)
+  integer :: gpu_ids(K), cpu_ids(K), argmax
+  real(4) :: max_val, lse_gpu, lse_cpu, max_err
+  integer(cuda_stream_kind) :: stream = 0
+  type(logits_sample_scratch_t) :: scratch
+  integer :: i
+
+  allocate(h_logits(N), d_logits(N), gpu_vals(K), cpu_vals(K))
+  do i = 1, N
+    h_logits(i) = 3.0 * sin(real(i, 4) * 0.013) + &
+         1.5 * cos(real(i, 4) * 0.007) - real(i, 4) * 1.0e-6
+  end do
+
+  h_logits(777) = 42.0
+  h_logits(12345) = 41.5
+  h_logits(99) = 40.0
+  h_logits(100) = 40.0
+
+  d_logits = h_logits
+  call cuda_check(cudaStreamCreate(stream), 'test_logits cudaStreamCreate')
+
+  call cpu_topk_lse(h_logits, N, K, cpu_ids, cpu_vals, lse_cpu)
+  call logits_sample_gpu(scratch, d_logits, N, K, stream, &
+       argmax, max_val, lse_gpu, gpu_ids, gpu_vals)
+
+  if (argmax /= cpu_ids(1)) then
+    write(*,'(a,i0,a,i0)') 'FAIL: argmax mismatch gpu=', argmax, ' cpu=', cpu_ids(1)
+    error stop 1
+  end if
+  if (abs(max_val - cpu_vals(1)) > 1.0e-6) then
+    write(*,'(a,f12.6,a,f12.6)') 'FAIL: max mismatch gpu=', max_val, ' cpu=', cpu_vals(1)
+    error stop 1
+  end if
+  do i = 1, K
+    if (gpu_ids(i) /= cpu_ids(i)) then
+      write(*,'(a,i0,a,i0,a,i0)') 'FAIL: top id mismatch rank=', i, &
+           ' gpu=', gpu_ids(i), ' cpu=', cpu_ids(i)
+      error stop 1
+    end if
+    if (abs(gpu_vals(i) - cpu_vals(i)) > 1.0e-6) then
+      write(*,'(a,i0,a,f12.6,a,f12.6)') 'FAIL: top value mismatch rank=', i, &
+           ' gpu=', gpu_vals(i), ' cpu=', cpu_vals(i)
+      error stop 1
+    end if
+  end do
+
+  max_err = abs(lse_gpu - lse_cpu)
+  write(*,'(a,i0,a,f10.6,a,es10.3)') '  argmax=', argmax - 1, &
+       ' logsumexp=', lse_gpu, ' err=', max_err
+  if (max_err > 2.0e-4) then
+    write(*,'(a,f12.6,a,f12.6)') 'FAIL: logsumexp mismatch gpu=', lse_gpu, &
+         ' cpu=', lse_cpu
+    error stop 1
+  end if
+
+  call logits_sample_free(scratch)
+  call cuda_check(cudaStreamDestroy(stream), 'test_logits cudaStreamDestroy')
+  deallocate(h_logits, d_logits, gpu_vals, cpu_vals)
+  write(*,'(a)') 'PASS test_logits'
+
+contains
+
+  subroutine cpu_topk_lse(x, n, k, ids, vals, lse)
+    real(4), intent(in) :: x(:)
+    integer, intent(in) :: n, k
+    integer, intent(out) :: ids(k)
+    real(4), intent(out) :: vals(k), lse
+
+    integer :: i, j, pos
+    real(4) :: v, maxv, s
+    logical :: better
+
+    vals = -1.0e30
+    ids = n + 1
+    maxv = x(1)
+    do i = 2, n
+      if (x(i) > maxv) maxv = x(i)
+    end do
+
+    s = 0.0
+    do i = 1, n
+      v = x(i)
+      s = s + exp(v - maxv)
+      better = v > vals(k) .or. (v == vals(k) .and. i < ids(k))
+      if (better) then
+        pos = k
+        do while (pos > 1)
+          better = v > vals(pos - 1) .or. &
+               (v == vals(pos - 1) .and. i < ids(pos - 1))
+          if (.not. better) exit
+          vals(pos) = vals(pos - 1)
+          ids(pos) = ids(pos - 1)
+          pos = pos - 1
+        end do
+        vals(pos) = v
+        ids(pos) = i
+      end if
+    end do
+    lse = maxv + log(s)
+  end subroutine
+
+end program test_logits
