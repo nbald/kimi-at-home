@@ -1,0 +1,223 @@
+! test_batch_stride.cuf — Tests batch kernels with non-contiguous strides.
+!
+! Catches the class of bugs fixed in commits 444fc78 and 8a3b6c8:
+! stride parameters passed as C (batch size) instead of actual buffer
+! strides, and output stride assumed equal to input stride.
+!
+! Each test uses a buffer with stride > dim (padding between tokens)
+! and compares against per-token scalar calls on the same data.
+
+program test_batch_stride
+  use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
+  use attention, only: rms_norm_batch_k, kv_store_batch_k
+  implicit none
+
+  integer :: istat
+
+  istat = cudaSetDevice(0)
+  call cuda_check(istat, 'test_batch_stride cudaSetDevice')
+
+  call test_rmsnorm_stride()
+  call test_rmsnorm_mixed_stride()
+  call test_kv_store_stride()
+
+  print *, 'ALL STRIDE TESTS PASSED'
+
+contains
+
+  ! Test 1: rms_norm_batch_k with in_stride = out_stride = n (contiguous).
+  ! Then with in_stride = n + padding > n (padded input).
+  ! Compares C=4 batch output against 4 individual calls.
+  subroutine test_rmsnorm_stride()
+    integer, parameter :: N = 512, C = 4, PAD = 64
+    integer, parameter :: STRIDE = N + PAD   ! 576, like kv_a_dim
+    real(4), allocatable :: h_x(:), h_w(:), h_y_batch(:), h_y_ref(:)
+    real(4), device, allocatable :: d_x(:), d_w(:), d_y(:), d_x1(:), d_y1(:)
+    integer :: t, i, rc
+    real(4) :: max_err, diff
+
+    allocate(h_x(STRIDE * C), h_w(N))
+    allocate(h_y_batch(N * C), h_y_ref(N * C))
+    allocate(d_x(STRIDE * C), d_w(N), d_y(N * C))
+    allocate(d_x1(N), d_y1(N))
+
+    ! Fill: padded input with deterministic data, padding = -999
+    h_x = -999.0
+    do t = 1, C
+      do i = 1, N
+        h_x((t-1)*STRIDE + i) = sin(real(i + t * 100)) * 0.1
+      end do
+    end do
+    do i = 1, N
+      h_w(i) = 1.0 + 0.01 * i
+    end do
+
+    d_x = h_x; d_w = h_w; d_y = 0.0
+
+    ! Batch call: in_stride=STRIDE, out_stride=N
+    call rms_norm_batch_k<<<C, 256>>>(d_x, d_w, d_y, N, STRIDE, N)
+    rc = cudaDeviceSynchronize()
+    call cuda_check(rc, 'rmsnorm batch sync')
+    h_y_batch = d_y
+
+    ! Reference: per-token calls (copy each token's N elements to contiguous buffer)
+    do t = 1, C
+      d_x1(1:N) = d_x((t-1)*STRIDE + 1 : (t-1)*STRIDE + N)
+      call rms_norm_batch_k<<<1, 256>>>(d_x1, d_w, d_y1, N, N, N)
+      rc = cudaDeviceSynchronize()
+      h_y_ref((t-1)*N + 1 : t*N) = d_y1(1:N)
+    end do
+
+    ! Compare
+    max_err = 0.0
+    do i = 1, N * C
+      diff = abs(h_y_batch(i) - h_y_ref(i))
+      if (diff > max_err) max_err = diff
+    end do
+
+    if (max_err > 1.0e-6) then
+      write(*, '(a,es10.3)') 'FAIL test_rmsnorm_stride: max_err=', max_err
+      error stop 'test_rmsnorm_stride FAIL'
+    else
+      write(*, '(a,es10.3)') 'PASS test_rmsnorm_stride: max_err=', max_err
+    end if
+
+    deallocate(h_x, h_w, h_y_batch, h_y_ref, d_x, d_w, d_y, d_x1, d_y1)
+  end subroutine
+
+  ! Test 2: rms_norm_batch_k with in_stride != out_stride.
+  ! Input stride = 576 (kv_a_dim), output stride = 512 (kv_lora_rank).
+  ! This is the exact pattern that was buggy.
+  subroutine test_rmsnorm_mixed_stride()
+    integer, parameter :: N = 512, C = 4
+    integer, parameter :: IN_STRIDE = 576, OUT_STRIDE = 512
+    real(4), allocatable :: h_x(:), h_w(:), h_y_batch(:), h_y_ref(:)
+    real(4), device, allocatable :: d_x(:), d_w(:), d_y(:), d_x1(:), d_y1(:)
+    integer :: t, i, rc
+    real(4) :: max_err, diff
+
+    allocate(h_x(IN_STRIDE * C), h_w(N))
+    allocate(h_y_batch(OUT_STRIDE * C), h_y_ref(N * C))
+    allocate(d_x(IN_STRIDE * C), d_w(N), d_y(OUT_STRIDE * C))
+    allocate(d_x1(N), d_y1(N))
+
+    h_x = -999.0
+    do t = 1, C
+      do i = 1, N
+        h_x((t-1)*IN_STRIDE + i) = cos(real(i + t * 77)) * 0.05
+      end do
+    end do
+    do i = 1, N
+      h_w(i) = 1.0 + 0.005 * i
+    end do
+
+    d_x = h_x; d_w = h_w; d_y = 0.0
+
+    ! Batch: in_stride=576, out_stride=512
+    call rms_norm_batch_k<<<C, 256>>>(d_x, d_w, d_y, N, IN_STRIDE, OUT_STRIDE)
+    rc = cudaDeviceSynchronize()
+    call cuda_check(rc, 'rmsnorm mixed sync')
+    h_y_batch = d_y
+
+    ! Reference: per-token
+    do t = 1, C
+      d_x1(1:N) = d_x((t-1)*IN_STRIDE + 1 : (t-1)*IN_STRIDE + N)
+      call rms_norm_batch_k<<<1, 256>>>(d_x1, d_w, d_y1, N, N, N)
+      rc = cudaDeviceSynchronize()
+      h_y_ref((t-1)*N + 1 : t*N) = d_y1(1:N)
+    end do
+
+    ! Compare: batch output at stride OUT_STRIDE vs ref at stride N
+    max_err = 0.0
+    do t = 1, C
+      do i = 1, N
+        diff = abs(h_y_batch((t-1)*OUT_STRIDE + i) - h_y_ref((t-1)*N + i))
+        if (diff > max_err) max_err = diff
+      end do
+    end do
+
+    if (max_err > 1.0e-6) then
+      write(*, '(a,es10.3)') 'FAIL test_rmsnorm_mixed_stride: max_err=', max_err
+      error stop 'test_rmsnorm_mixed_stride FAIL'
+    else
+      write(*, '(a,es10.3)') 'PASS test_rmsnorm_mixed_stride: max_err=', max_err
+    end if
+
+    deallocate(h_x, h_w, h_y_batch, h_y_ref, d_x, d_w, d_y, d_x1, d_y1)
+  end subroutine
+
+  ! Test 3: kv_store_batch_k with k_pe stride != n_pe.
+  ! k_pe lives inside a kv buffer with stride kv_a_dim=576, not n_pe=64.
+  subroutine test_kv_store_stride()
+    integer, parameter :: N_CMPR = 512, N_PE = 64, KV_DIM = 576, C = 4
+    integer, parameter :: MAX_CTX = 16, POS = 2
+    integer, parameter :: KV_A_DIM = 576
+    real(4), allocatable :: h_cmpr(:), h_kv_buf(:), h_cache(:,:)
+    real(4), allocatable :: h_cache_ref(:,:)
+    real(4), device, allocatable :: d_cmpr(:), d_kv_buf(:), d_cache(:,:)
+    integer :: t, i, rc
+    real(4) :: max_err, diff
+
+    allocate(h_cmpr(N_CMPR * C))
+    allocate(h_kv_buf(KV_A_DIM * C))  ! k_pe at offset N_CMPR, stride KV_A_DIM
+    allocate(h_cache(KV_DIM, MAX_CTX), h_cache_ref(KV_DIM, MAX_CTX))
+    allocate(d_cmpr(N_CMPR * C), d_kv_buf(KV_A_DIM * C), d_cache(KV_DIM, MAX_CTX))
+
+    ! Fill kv_cmpr (contiguous, stride N_CMPR)
+    do t = 1, C
+      do i = 1, N_CMPR
+        h_cmpr((t-1)*N_CMPR + i) = real(t * 1000 + i) * 0.001
+      end do
+    end do
+
+    ! Fill kv buffer with k_pe at offset N_CMPR, stride KV_A_DIM
+    h_kv_buf = -999.0
+    do t = 1, C
+      do i = 1, N_PE
+        h_kv_buf((t-1)*KV_A_DIM + i) = real(t * 100 + i) * 0.01
+      end do
+    end do
+
+    h_cache = 0.0
+    d_cmpr = h_cmpr; d_kv_buf = h_kv_buf; d_cache = h_cache
+
+    ! Batch KV store: cmpr_stride=N_CMPR, pe_stride=KV_A_DIM
+    call kv_store_batch_k<<<dim3((KV_DIM+255)/256, C, 1), 256>>>( &
+         d_cmpr, d_kv_buf, d_cache, N_CMPR, N_PE, POS, KV_DIM, &
+         N_CMPR, KV_A_DIM)
+    rc = cudaDeviceSynchronize()
+    call cuda_check(rc, 'kv_store batch sync')
+    h_cache = d_cache
+
+    ! Build reference manually
+    h_cache_ref = 0.0
+    do t = 1, C
+      do i = 1, N_CMPR
+        h_cache_ref(i, POS + t) = h_cmpr((t-1)*N_CMPR + i)
+      end do
+      do i = 1, N_PE
+        h_cache_ref(N_CMPR + i, POS + t) = h_kv_buf((t-1)*KV_A_DIM + i)
+      end do
+    end do
+
+    ! Compare
+    max_err = 0.0
+    do t = 1, C
+      do i = 1, KV_DIM
+        diff = abs(h_cache(i, POS + t) - h_cache_ref(i, POS + t))
+        if (diff > max_err) max_err = diff
+      end do
+    end do
+
+    if (max_err > 1.0e-6) then
+      write(*, '(a,es10.3)') 'FAIL test_kv_store_stride: max_err=', max_err
+      error stop 'test_kv_store_stride FAIL'
+    else
+      write(*, '(a,es10.3)') 'PASS test_kv_store_stride: max_err=', max_err
+    end if
+
+    deallocate(h_cmpr, h_kv_buf, h_cache, h_cache_ref, d_cmpr, d_kv_buf, d_cache)
+  end subroutine
+
+end program

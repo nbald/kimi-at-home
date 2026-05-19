@@ -1,0 +1,211 @@
+! test_batch_vs_serial.cuf — Compare attn_forward_batch(C=1) vs attn_forward.
+!
+! The definitive regression test for batch prefill correctness: run one
+! token through the batch attention pipeline (HGEMM F16 + cuBLAS attention)
+! and through the serial pipeline (Q8_0 GEMV + PTX attention) on the same
+! real K2.6 weights. If the output diverges beyond F16 precision (~0.5%),
+! there is a stride or wiring bug in attn_forward_batch.
+!
+! This test would have caught all 4 bugs in commits 444fc78 and 8a3b6c8.
+!
+! Requires: GGUF shard 1 path as command-line argument, GPU (gpu-5).
+
+program test_batch_vs_serial
+  use cudafor
+  use cublas_v2
+  use cuda_checks, only: cuda_check, cuda_check_last
+  use iso_fortran_env, only: error_unit
+  use gguf, only: gguf_file_t, gguf_load
+  use model, only: model_t, model_load, model_load_params, model_unload
+  use attention, only: attn_layer_t, attn_scratch_t, kv_cache_t, &
+       attn_load_layer, attn_forward, attn_scratch_alloc, attn_scratch_free, &
+       kv_cache_alloc, kv_cache_free, attn_free_layer
+  use attn_batch, only: attn_batch_scratch_t, attn_batch_scratch_alloc, &
+       attn_batch_scratch_free, attn_forward_batch
+  use hgemm_proj, only: hgemm_proj_init
+  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init, gpu_launch_cleanup
+  use utils, only: get_bindir
+  implicit none
+
+  character(len=256) :: gguf_path
+  type(model_t) :: mdl
+  type(attn_layer_t) :: layer
+  type(attn_scratch_t) :: sc
+  type(attn_batch_scratch_t) :: bsc
+  type(kv_cache_t) :: kv_serial, kv_batch
+  type(cublasHandle) :: cublas_h
+  integer(cuda_stream_kind) :: stream
+  integer :: istat, rc, n_embd, il_test
+  real(4), device, allocatable :: d_hidden(:), d_out_serial(:), d_out_batch(:)
+  real(4), allocatable :: h_out_serial(:), h_out_batch(:)
+  real(4) :: ref_norm, diff_norm, rel_err, max_abs_err
+  integer :: i
+
+  if (command_argument_count() < 1) then
+    write(error_unit, '(a)') 'Usage: test_batch_vs_serial <gguf-shard-1>'
+    error stop 'missing GGUF path'
+  end if
+  call get_command_argument(1, gguf_path)
+
+  istat = cudaSetDevice(0)
+  call cuda_check(istat, 'cudaSetDevice')
+  istat = cudaStreamCreate(stream)
+  call cuda_check(istat, 'cudaStreamCreate')
+  rc = cublasCreate(cublas_h)
+  rc = cublasSetStream(cublas_h, stream)
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
+  call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
+  call hgemm_proj_init(stream)
+
+  ! Load model (all 14 shards, attention weights to GPU)
+  mdl = model_load(trim(gguf_path))
+  n_embd = mdl%params%n_embd
+  write(*, '(a,i0)') 'n_embd = ', n_embd
+
+  ! Test layer 1 (first MoE layer, index 2 in 0-based)
+  il_test = 2
+  block
+    logical :: load_ok
+    call attn_load_layer(layer, mdl, il_test, load_ok)
+    if (.not. load_ok) error stop 'attn_load_layer failed'
+  end block
+  call attn_scratch_alloc(sc, layer%n_embd, layer%q_lora_rank, layer%q_full, &
+       layer%kv_a_dim, layer%kv_lora_rank, layer%n_head, layer%out_dim, 16)
+  call attn_batch_scratch_alloc(bsc, layer, 1)
+
+  allocate(d_hidden(n_embd), d_out_serial(n_embd), d_out_batch(n_embd))
+  allocate(h_out_serial(n_embd), h_out_batch(n_embd))
+
+  ! Deterministic input (same for both paths)
+  block
+    real(4), allocatable :: h_in(:)
+    allocate(h_in(n_embd))
+    do i = 1, n_embd
+      h_in(i) = sin(real(i)) * 0.01
+    end do
+    d_hidden = h_in
+    deallocate(h_in)
+  end block
+
+  ! --- Serial path: attn_forward (Q8_0 GEMV + PTX attention) ---
+  call kv_cache_alloc(kv_serial, layer%kv_lora_rank + layer%qk_rope, 16)
+  d_out_serial = 0.0
+  call attn_forward(layer, d_hidden, d_out_serial, 0, sc, stream, kv_serial)
+  istat = cudaStreamSynchronize(stream)
+  call cuda_check(istat, 'serial sync')
+  h_out_serial = d_out_serial
+
+  ! --- Batch path: attn_forward_batch C=1 (HGEMM F16 + cuBLAS attention) ---
+  call kv_cache_alloc(kv_batch, layer%kv_lora_rank + layer%qk_rope, 16)
+  d_out_batch = 0.0
+  call attn_forward_batch(layer, d_hidden, d_out_batch, 0, 1, bsc, cublas_h, stream, kv_batch)
+  istat = cudaStreamSynchronize(stream)
+  call cuda_check(istat, 'batch sync')
+  h_out_batch = d_out_batch
+
+  ! --- Compare ---
+  ref_norm = 0.0
+  diff_norm = 0.0
+  max_abs_err = 0.0
+  do i = 1, n_embd
+    ref_norm = ref_norm + h_out_serial(i)**2
+    diff_norm = diff_norm + (h_out_batch(i) - h_out_serial(i))**2
+    max_abs_err = max(max_abs_err, abs(h_out_batch(i) - h_out_serial(i)))
+  end do
+  ref_norm = sqrt(ref_norm)
+  diff_norm = sqrt(diff_norm)
+  if (ref_norm > 0.0) then
+    rel_err = diff_norm / ref_norm
+  else
+    rel_err = diff_norm
+  end if
+
+  write(*, '(a,es12.5)') '  serial L2 norm:   ', ref_norm
+  write(*, '(a,es12.5)') '  batch  L2 norm:   ', sqrt(sum(h_out_batch**2))
+  write(*, '(a,es12.5)') '  diff   L2 norm:   ', diff_norm
+  write(*, '(a,es12.5)') '  relative error:   ', rel_err
+  write(*, '(a,es12.5)') '  max absolute err: ', max_abs_err
+
+  ! F16 HGEMM vs Q8_0 GEMV: expect ~0.2-1% relative error.
+  ! If > 5%, there is a structural bug (stride, scale, layout).
+  if (rel_err > 0.05) then
+    write(*, '(a)') 'FAIL: batch vs serial relative error > 5%'
+    write(*, '(a)') 'This likely indicates a stride or wiring bug in attn_forward_batch.'
+    error stop 'test_batch_vs_serial FAIL'
+  else if (rel_err > 0.01) then
+    write(*, '(a)') 'WARN: batch vs serial relative error > 1% (marginal)'
+  end if
+
+  write(*, '(a,es10.3)') 'PASS: batch vs serial rel_err = ', rel_err
+
+  ! Also test C=4 — run 4 tokens, compare last token output
+  block
+    real(4), device, allocatable :: d_h4(:), d_o4(:)
+    type(kv_cache_t) :: kv4_s, kv4_b
+    real(4), allocatable :: h_s(:), h_b(:)
+    integer :: t
+
+    allocate(d_h4(n_embd * 4), d_o4(n_embd * 4))
+    allocate(h_s(n_embd), h_b(n_embd))
+
+    ! Fill 4 tokens with different data
+    block
+      real(4), allocatable :: h_tmp(:)
+      allocate(h_tmp(n_embd * 4))
+      do t = 1, 4
+        do i = 1, n_embd
+          h_tmp((t-1)*n_embd + i) = sin(real(i + t * 1000)) * 0.01
+        end do
+      end do
+      d_h4 = h_tmp
+      deallocate(h_tmp)
+    end block
+
+    ! Serial: 4 sequential calls
+    call kv_cache_alloc(kv4_s, layer%kv_lora_rank + layer%qk_rope, 16)
+    do t = 1, 4
+      block
+        real(4), device, allocatable :: d_in1(:), d_out1(:)
+        allocate(d_in1(n_embd), d_out1(n_embd))
+        d_in1 = d_h4((t-1)*n_embd + 1 : t*n_embd)
+        call attn_forward(layer, d_in1, d_out1, t-1, sc, stream, kv4_s)
+        istat = cudaStreamSynchronize(stream)
+        if (t == 4) h_s = d_out1
+        deallocate(d_in1, d_out1)
+      end block
+    end do
+
+    ! Batch: one call with C=4
+    call kv_cache_alloc(kv4_b, layer%kv_lora_rank + layer%qk_rope, 16)
+    call attn_batch_scratch_alloc(bsc, layer, 4)
+    d_o4 = 0.0
+    call attn_forward_batch(layer, d_h4, d_o4, 0, 4, bsc, cublas_h, stream, kv4_b)
+    istat = cudaStreamSynchronize(stream)
+    h_b(1:n_embd) = d_o4(3*n_embd + 1 : 4*n_embd)
+
+    ref_norm = sqrt(sum(h_s**2))
+    diff_norm = sqrt(sum((h_b - h_s)**2))
+    if (ref_norm > 0.0) then
+      rel_err = diff_norm / ref_norm
+    else
+      rel_err = diff_norm
+    end if
+
+    write(*, '(a,es10.3)') 'PASS C=4 last token: batch vs serial rel_err = ', rel_err
+    if (rel_err > 0.05) then
+      write(*, '(a)') 'FAIL: C=4 batch vs serial relative error > 5%'
+      error stop 'test_batch_vs_serial C=4 FAIL'
+    end if
+
+    deallocate(d_h4, d_o4, h_s, h_b)
+  end block
+
+  ! Cleanup
+  call attn_free_layer(layer)
+  call attn_scratch_free(sc)
+  call attn_batch_scratch_free(bsc)
+  deallocate(d_hidden, d_out_serial, d_out_batch, h_out_serial, h_out_batch)
+  call model_unload(mdl)
+
+  write(*, '(a)') 'ALL BATCH VS SERIAL TESTS PASSED'
+end program

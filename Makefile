@@ -346,6 +346,30 @@ $(BUILDDIR)/test_hgemm: $(BUILDDIR)/cuda_checks.o \
                         $(TESTDIR)/test_hgemm.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda -cudalib=cublas
 
+$(BUILDDIR)/test_batch_stride: $(BUILDDIR)/utils.o \
+                               $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                               $(BUILDDIR)/model.o \
+                               $(BUILDDIR)/cuda_checks.o \
+                               $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                               $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
+                               $(BUILDDIR)/attention.o \
+                               $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                               $(TESTDIR)/test_batch_stride.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_batch_vs_serial: $(BUILDDIR)/utils.o \
+                                   $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                                   $(BUILDDIR)/model.o \
+                                   $(BUILDDIR)/cuda_checks.o \
+                                   $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                                   $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o \
+                                   $(BUILDDIR)/attention.o \
+                                   $(BUILDDIR)/hgemm_proj.o $(BUILDDIR)/attn_prefill.o \
+                                   $(BUILDDIR)/attn_batch.o \
+                                   $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                                   $(TESTDIR)/test_batch_vs_serial.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -cudalib=cublas $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/utils.o \
                            $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
