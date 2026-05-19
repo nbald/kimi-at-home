@@ -7,6 +7,7 @@ module dispatch
   private
 
   integer, parameter :: MAX_WORKERS = 16
+  integer, public, parameter :: SHMEM_CMP_GT = 2
   integer, public, parameter :: SHMEM_CMP_GE = 5
   integer, public, parameter :: CACHE_HEADER_SIZE = 64
   integer, public, parameter :: CACHE_MAGIC = int(Z'454D494B')
@@ -27,6 +28,8 @@ module dispatch
     integer :: n_embd = 0
     integer :: n_used = 0
     integer :: global_layer = 0
+    integer :: n_active = 0
+    integer :: active_workers(MAX_WORKERS) = 0
     logical :: ready = .false.
   end type
 
@@ -49,6 +52,8 @@ contains
     d%n_embd = n_embd
     d%n_used = n_used
     d%global_layer = 0
+    d%n_active = 0
+    d%active_workers = 0
     act_n = int(n_embd, c_size_t)
     out_n = int(n_embd, c_size_t)
     heap_bytes = dispatch_heap_bytes(n_embd, n_used)
@@ -95,6 +100,8 @@ contains
     nullify(d%req_flag, d%req_nsel, d%req_ids, d%req_layer)
     nullify(d%req_act, d%req_wts, d%resp_flags, d%resp_out)
     d%rflag_w_cps = c_null_ptr
+    d%n_active = 0
+    d%active_workers = 0
     d%ready = .false.
   end subroutine
 
@@ -186,8 +193,12 @@ contains
     integer :: ww
 
     d%global_layer = d%global_layer + 1
+    d%n_active = 0
+    d%active_workers = 0
     do ww = 1, d%n_workers
       if (w_nsel(ww) > 0) then
+        d%n_active = d%n_active + 1
+        d%active_workers(d%n_active) = ww
         call shmem_float_put_nbi(d%req_act, h_norm, &
              int(d%n_embd, c_size_t), int(ww, c_int))
         nsel_buf(1) = w_nsel(ww)
@@ -196,26 +207,36 @@ contains
              int(d%n_used, c_size_t), int(ww, c_int))
         call shmem_float_put_nbi(d%req_wts, w_wts(1:d%n_used, ww), &
              int(d%n_used, c_size_t), int(ww, c_int))
-      else
-        nsel_buf(1) = 0
-        call shmem_int_put(d%req_nsel, nsel_buf, 1_c_size_t, int(ww, c_int))
+        layer_buf(1) = layer_id
+        call shmem_int_put(d%req_layer, layer_buf, 1_c_size_t, int(ww, c_int))
+      else if (shmem_my_pe() == 0) then
+        call clear_inactive_response_slot(d, ww)
       end if
-      layer_buf(1) = layer_id
-      call shmem_int_put(d%req_layer, layer_buf, 1_c_size_t, int(ww, c_int))
     end do
     call shmem_quiet()
     fbuf(1) = d%global_layer
-    do ww = 1, d%n_workers
-      call shmem_int_put_nbi(d%req_flag, fbuf, 1_c_size_t, int(ww, c_int))
+    do ww = 1, d%n_active
+      call shmem_int_put_nbi(d%req_flag, fbuf, 1_c_size_t, &
+           int(d%active_workers(ww), c_int))
     end do
     call shmem_quiet()
+  end subroutine
+
+  subroutine clear_inactive_response_slot(d, worker_id)
+    type(dispatch_t), intent(inout) :: d
+    integer, intent(in) :: worker_id
+    integer :: first, last
+
+    first = (worker_id - 1) * d%n_embd + 1
+    last = first + d%n_embd - 1
+    d%resp_out(first:last) = 0.0_c_float
   end subroutine
 
   subroutine dispatch_wait(d, timeout_ms, ok)
     type(dispatch_t), intent(in) :: d
     integer, intent(in), optional :: timeout_ms
     logical, intent(out), optional :: ok
-    integer :: ww, limit_ms
+    integer :: ii, ww, limit_ms
     integer(int64) :: spin_count
     integer(c_int32_t), pointer :: rflag_w(:)
     integer(c_int32_t) :: target
@@ -237,7 +258,8 @@ contains
 
     call system_clock(start_count, count_rate)
     target = int(d%global_layer, c_int32_t)
-    do ww = 1, d%n_workers
+    do ii = 1, d%n_active
+      ww = d%active_workers(ii)
       call c_f_pointer(d%rflag_w_cps(ww), rflag_w, [1])
       spin_count = 0
       do
@@ -254,6 +276,24 @@ contains
           error stop 'dispatch_wait timeout'
         end if
       end do
+    end do
+    call shmem_quiet()
+  end subroutine
+
+  subroutine dispatch_shutdown(d)
+    type(dispatch_t), intent(inout) :: d
+    integer(c_int) :: fbuf(1)
+    integer :: ww
+
+    d%global_layer = d%global_layer + 1
+    fbuf(1) = -1
+    do ww = 1, d%n_workers
+      call shmem_int_put_nbi(d%req_layer, fbuf, 1_c_size_t, int(ww, c_int))
+    end do
+    call shmem_quiet()
+    fbuf(1) = d%global_layer
+    do ww = 1, d%n_workers
+      call shmem_int_put_nbi(d%req_flag, fbuf, 1_c_size_t, int(ww, c_int))
     end do
     call shmem_quiet()
   end subroutine
@@ -305,24 +345,6 @@ contains
     write(error_unit, *)
     write(error_unit, '(a)') &
          'dispatch_wait: worker may have crashed or stopped before publishing its response flag.'
-  end subroutine
-
-  subroutine dispatch_shutdown(d)
-    type(dispatch_t), intent(inout) :: d
-    integer(c_int) :: fbuf(1)
-    integer :: ww
-
-    d%global_layer = d%global_layer + 1
-    fbuf(1) = -1
-    do ww = 1, d%n_workers
-      call shmem_int_put_nbi(d%req_layer, fbuf, 1_c_size_t, int(ww, c_int))
-    end do
-    call shmem_quiet()
-    fbuf(1) = d%global_layer
-    do ww = 1, d%n_workers
-      call shmem_int_put_nbi(d%req_flag, fbuf, 1_c_size_t, int(ww, c_int))
-    end do
-    call shmem_quiet()
   end subroutine
 
   function c_ptr_add(base, offset_bytes) result(p)

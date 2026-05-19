@@ -579,13 +579,13 @@ contains
 
   subroutine worker_loop(ws, disp)
     use iso_c_binding, only: c_size_t, c_int32_t, c_intptr_t, c_f_pointer
-    use dispatch, only: dispatch_t, c_ptr_add, SHMEM_CMP_GE
+    use dispatch, only: dispatch_t, c_ptr_add, SHMEM_CMP_GT
     use shmem, only: shmem_int32_wait_until, shmem_float_put_nbi, &
          shmem_putmem_nbi, shmem_quiet
     type(worker_state_t), intent(in) :: ws
     type(dispatch_t), intent(in) :: disp
 
-    integer :: global_layer, moe_layer, ns, k, il, lid, resp_off
+    integer :: request_id, last_request_id, moe_layer, ns, k, il, lid, resp_off
     real(real32), allocatable :: partial(:), local_out(:)
     integer(int8), pointer :: g_slice(:), u_slice(:), d_slice(:)
     integer(c_int) :: fbuf(1)
@@ -597,11 +597,13 @@ contains
     my_rflag_cp = c_ptr_add(disp%rflag_cp, int(ws%w_id - 1, c_size_t) * 4_c_size_t)
     call c_f_pointer(my_rflag_cp, my_rflag, [1])
 
-    global_layer = 0
+    last_request_id = 0
     do
-      global_layer = global_layer + 1
-      call shmem_int32_wait_until(disp%req_flag(1), SHMEM_CMP_GE, &
-           int(global_layer, c_int32_t))
+      call shmem_int32_wait_until(disp%req_flag(1), SHMEM_CMP_GT, &
+           int(last_request_id, c_int32_t))
+      request_id = disp%req_flag(1)
+      if (request_id <= last_request_id) cycle
+      last_request_id = request_id
 
       moe_layer = disp%req_layer(1)
       if (moe_layer < 0) exit
@@ -633,7 +635,7 @@ contains
       resp_off = (ws%w_id - 1) * ws%n_embd + 1
       call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
            partial, int(ws%n_embd, c_size_t), 0_c_int)
-      fbuf(1) = global_layer
+      fbuf(1) = request_id
       call shmem_putmem_nbi(my_rflag, fbuf, 4_c_size_t, 0_c_int)
       call shmem_quiet()
     end do

@@ -45,7 +45,7 @@ program test_dispatch_zero_worker
 
   if (me == 0) then
     if (ok) then
-      write(*, '(a)') 'PASS dispatch zero-worker responses clear stale slots'
+      write(*, '(a)') 'PASS dispatch zero-worker requests clear stale slots'
     else
       call shmem_finalize()
       error stop 1

@@ -69,7 +69,7 @@ all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
      $(BUILDDIR)/test_engine_cache $(BUILDDIR)/test_cache_bytes \
      $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
-     $(BUILDDIR)/test_dispatch_zero_worker \
+     $(BUILDDIR)/test_dispatch_zero_worker $(BUILDDIR)/test_dispatch_skip_inactive \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
 dirs:
@@ -207,6 +207,11 @@ $(BUILDDIR)/test_dispatch_zero_worker: $(BUILDDIR)/fmmap.o \
                                        $(BUILDDIR)/worker.o \
                                        $(TESTDIR)/test_dispatch_zero_worker.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) $^ -o $@ $(OSHLIBS)
+
+$(BUILDDIR)/test_dispatch_skip_inactive: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                                         $(BUILDDIR)/dispatch.o \
+                                         $(TESTDIR)/test_dispatch_skip_inactive.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/bench_moe: $(BUILDDIR)/shmem.o $(BUILDDIR)/quant.o \
                        $(BUILDDIR)/quant_avx2.o \
@@ -363,10 +368,11 @@ test-ieee-policy:
 	IEEE_RUN="$(IEEE_RUN)" python3 $(TESTDIR)/test_ieee_policy.py
 
 test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
-               $(BUILDDIR)/test_dispatch_zero_worker
+               $(BUILDDIR)/test_dispatch_zero_worker $(BUILDDIR)/test_dispatch_skip_inactive
 	$(IEEE_RUN) $(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
 	$(IEEE_RUN) $(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_timeout
 	$(IEEE_RUN) $(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_zero_worker
+	$(IEEE_RUN) $(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_skip_inactive
 	@set +e; \
 	  $(OSHRUN) -np 1 $(BUILDDIR)/test_dispatch_init too_many_workers > $(BUILDDIR)/test_dispatch_init.invalid.log 2>&1; \
 	  rc=$$?; \

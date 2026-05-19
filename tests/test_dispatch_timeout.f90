@@ -56,9 +56,9 @@ contains
     do i = 1, TEST_EMBD
       h_norm(i) = real(i, real32)
     end do
-    w_nsel = 0
-    w_lids = -1
-    w_wts = 0.0_real32
+    w_nsel = 1
+    w_lids = 0
+    w_wts = 1.0_real32
 
     call dispatch_send(d, h_norm, w_nsel, w_lids, w_wts, 1)
     call dispatch_wait(d, timeout_ms=TEST_TIMEOUT_MS, ok=wait_ok)
