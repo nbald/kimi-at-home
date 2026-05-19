@@ -1,0 +1,265 @@
+module attn_batch
+  use cudafor
+  use cublas_v2
+  use cuda_checks, only: cuda_check, cuda_check_last
+  use attention, only: attn_layer_t, kv_cache_t, &
+       rms_norm_batch_k, rope_normal_batch_k, kv_store_batch_k, &
+       extract_q_pe_batch_k, vec_iadd_batch_k
+  use gpu_gemv_q8, only: q8_1_quant_k, QK, BB1
+  use hgemm_proj, only: hgemm_proj_gemm_s, f32_to_f16_k
+  use attn_prefill, only: prefill_attn_chunked
+  implicit none
+  private
+
+  public :: attn_batch_scratch_t
+  public :: attn_batch_scratch_alloc, attn_batch_scratch_free
+  public :: attn_forward_batch
+
+  type :: attn_batch_scratch_t
+    real(4), device, allocatable :: normed(:)     ! (n_embd, C_max)
+    real(4), device, allocatable :: qa(:)         ! (q_lora_rank, C_max)
+    real(4), device, allocatable :: qa_n(:)       ! (q_lora_rank, C_max)
+    real(4), device, allocatable :: q(:)          ! (q_full, C_max)
+    real(4), device, allocatable :: kv(:)         ! (kv_a_dim, C_max)
+    real(4), device, allocatable :: kv_cmpr(:)    ! (kv_lora_rank, C_max)
+    real(4), device, allocatable :: v_out(:)      ! (out_dim, C_max)
+    real(4), device, allocatable :: wo_out(:)     ! (n_embd, C_max)
+    integer(2), device, allocatable :: x_f16(:)   ! (max_dim, C_max) F16 activation
+    real(4), device, allocatable :: q_pe(:)       ! (qk_rope * n_head, C_max)
+    real(4), device, allocatable :: absorbed(:)   ! (kv_lora_rank * n_head, C_max)
+    real(4), device, allocatable :: attn_v(:)     ! (kv_lora_rank * n_head, C_max)
+    integer :: c_max = 0
+    logical :: ready = .false.
+  end type
+
+contains
+
+  subroutine attn_batch_scratch_alloc(sc, layer, c_max)
+    type(attn_batch_scratch_t), intent(inout) :: sc
+    type(attn_layer_t), intent(in) :: layer
+    integer, intent(in) :: c_max
+    integer :: max_dim
+
+    if (sc%ready .and. sc%c_max >= c_max) return
+
+    call attn_batch_scratch_free(sc)
+
+    max_dim = max(layer%n_embd, layer%q_full, layer%out_dim, &
+                  layer%kv_lora_rank * layer%n_head)
+
+    allocate(sc%normed(layer%n_embd * c_max))
+    allocate(sc%qa(layer%q_lora_rank * c_max))
+    allocate(sc%qa_n(layer%q_lora_rank * c_max))
+    allocate(sc%q(layer%q_full * c_max))
+    allocate(sc%kv(layer%kv_a_dim * c_max))
+    allocate(sc%kv_cmpr(layer%kv_lora_rank * c_max))
+    allocate(sc%v_out(layer%out_dim * c_max))
+    allocate(sc%wo_out(layer%n_embd * c_max))
+    allocate(sc%x_f16(max_dim * c_max))
+    allocate(sc%q_pe(layer%qk_rope * layer%n_head * c_max))
+    allocate(sc%absorbed(layer%kv_lora_rank * layer%n_head * c_max))
+    allocate(sc%attn_v(layer%kv_lora_rank * layer%n_head * c_max))
+
+    sc%c_max = c_max
+    sc%ready = .true.
+  end subroutine
+
+  subroutine attn_batch_scratch_free(sc)
+    type(attn_batch_scratch_t), intent(inout) :: sc
+    if (allocated(sc%normed))   deallocate(sc%normed)
+    if (allocated(sc%qa))       deallocate(sc%qa)
+    if (allocated(sc%qa_n))     deallocate(sc%qa_n)
+    if (allocated(sc%q))        deallocate(sc%q)
+    if (allocated(sc%kv))       deallocate(sc%kv)
+    if (allocated(sc%kv_cmpr))  deallocate(sc%kv_cmpr)
+    if (allocated(sc%v_out))    deallocate(sc%v_out)
+    if (allocated(sc%wo_out))   deallocate(sc%wo_out)
+    if (allocated(sc%x_f16))    deallocate(sc%x_f16)
+    if (allocated(sc%q_pe))     deallocate(sc%q_pe)
+    if (allocated(sc%absorbed)) deallocate(sc%absorbed)
+    if (allocated(sc%attn_v))   deallocate(sc%attn_v)
+    sc%c_max = 0
+    sc%ready = .false.
+  end subroutine
+
+  ! Batch attention forward: C tokens through one attention layer.
+  ! Uses HGEMM for projections (wq_a, wq_b, wkv_a, wo) and
+  ! cuBLAS chunked attention for Q@K^T + P@V.
+  ! wk_b and wv_b still use per-head cublasGemmEx (batched over heads).
+  subroutine attn_forward_batch(layer, d_hidden, d_output, pos, n_tokens, &
+       sc, cublas_h, stream, kv)
+    type(attn_layer_t), intent(in) :: layer
+    real(4), device, intent(in)    :: d_hidden(*)  ! (n_embd, C)
+    real(4), device, intent(out)   :: d_output(*)  ! (n_embd, C)
+    integer, intent(in) :: pos, n_tokens
+    type(attn_batch_scratch_t), intent(inout) :: sc
+    type(cublasHandle), intent(in) :: cublas_h
+    integer(cuda_stream_kind), intent(in) :: stream
+    type(kv_cache_t), intent(inout) :: kv
+
+    integer :: C, nb_embd, nb_qlr, nb_q, nb_out, n_el
+    integer :: head_k, d_nope, d_rope, n_head
+
+    C = n_tokens
+    nb_embd = layer%n_embd / QK
+    nb_qlr = layer%q_lora_rank / QK
+    d_nope = layer%kv_lora_rank
+    d_rope = layer%qk_rope
+    n_head = layer%n_head
+    head_k = layer%qk_nope + d_rope
+
+    ! --- 1. RMSNorm batch ---
+    call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
+         d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd, C)
+    call cuda_check_last('attn_batch rms_norm 1')
+
+    ! --- 2. F32→F16 activation + HGEMM wq_a ---
+    n_el = layer%n_embd * C
+    call f32_to_f16_k<<<(n_el + 255) / 256, 256, 0, stream>>>(sc%normed, sc%x_f16, n_el)
+    call hgemm_proj_gemm_s(layer%d_wq_a_f16, sc%x_f16, sc%qa, &
+         layer%n_embd, layer%q_lora_rank, C, stream)
+
+    ! --- 3. RMSNorm + F32→F16 + HGEMM wq_b ---
+    call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
+         sc%qa, layer%d_q_a_norm, sc%qa_n, layer%q_lora_rank, C)
+    n_el = layer%q_lora_rank * C
+    call f32_to_f16_k<<<(n_el + 255) / 256, 256, 0, stream>>>(sc%qa_n, sc%x_f16, n_el)
+    call hgemm_proj_gemm_s(layer%d_wq_b_f16, sc%x_f16, sc%q, &
+         layer%q_lora_rank, layer%q_full, C, stream)
+
+    ! --- 4. HGEMM wkv_a (reuses normed F16 from step 2) ---
+    n_el = layer%n_embd * C
+    call f32_to_f16_k<<<(n_el + 255) / 256, 256, 0, stream>>>(sc%normed, sc%x_f16, n_el)
+    call hgemm_proj_gemm_s(layer%d_wkv_a_f16, sc%x_f16, sc%kv, &
+         layer%n_embd, layer%kv_a_dim, C, stream)
+
+    ! --- 5. KV norm ---
+    call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
+         sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank, C)
+
+    ! --- 6. Batch RoPE ---
+    ! Grid: (n_heads, C). Token t gets position base_pos + t.
+    ! tok_stride = distance between tokens in x (q_full for Q, kv_a_dim for KV).
+    call rope_normal_batch_k<<<dim3(n_head, C, 1), 32, 0, stream>>>( &
+         sc%q(layer%qk_nope + 1), d_rope, n_head, head_k, pos, &
+         layer%rope_freq_base, layer%rope_freq_scale, layer%rope_ext_factor, &
+         layer%rope_mscale, layer%rope_corr_dim_low, layer%rope_corr_dim_high, &
+         layer%q_full)
+    call rope_normal_batch_k<<<dim3(1, C, 1), 32, 0, stream>>>( &
+         sc%kv(layer%kv_lora_rank + 1), d_rope, 1, d_rope, pos, &
+         layer%rope_freq_base, layer%rope_freq_scale, layer%rope_ext_factor, &
+         layer%rope_mscale, layer%rope_corr_dim_low, layer%rope_corr_dim_high, &
+         layer%kv_a_dim)
+
+    ! --- 7. wk_b absorption (per-head HGEMM via cublasGemmStridedBatchedEx) ---
+    call batch_wkb_hgemm(layer, sc, C, stream, cublas_h)
+
+    ! --- 8. KV cache batch write ---
+    call kv_store_batch_k<<<dim3((kv%kv_dim + 255) / 256, C, 1), 256, 0, stream>>>( &
+         sc%kv_cmpr, sc%kv(layer%kv_lora_rank + 1), &
+         kv%k, layer%kv_lora_rank, d_rope, pos, kv%kv_dim)
+    call cuda_check_last('attn_batch kv_store')
+
+    ! --- 9. cuBLAS chunked attention ---
+    call extract_q_pe_batch_k<<<dim3((d_rope * n_head + 255) / 256, C, 1), 256, 0, stream>>>( &
+         sc%q, sc%q_pe, layer%qk_nope + d_rope, layer%qk_nope, &
+         d_rope, n_head, layer%q_full, d_rope * n_head)
+    call prefill_attn_chunked(cublas_h, stream, &
+         sc%absorbed, sc%q_pe, kv%k, sc%attn_v, &
+         pos, C, kv%kv_dim, n_head, layer%rope_kq_mscale, d_nope, d_rope)
+
+    ! --- 10. wv_b decompression (per-head HGEMM) ---
+    call batch_wvb_hgemm(layer, sc, C, stream, cublas_h)
+
+    ! --- 11. F32→F16 + HGEMM wo ---
+    n_el = layer%out_dim * C
+    call f32_to_f16_k<<<(n_el + 255) / 256, 256, 0, stream>>>(sc%v_out, sc%x_f16, n_el)
+    call hgemm_proj_gemm_s(layer%d_wo_f16, sc%x_f16, sc%wo_out, &
+         layer%out_dim, layer%n_embd, C, stream)
+
+    ! --- 12. Residual: d_output = d_hidden + wo_out ---
+    ! vec_iadd_batch_k does a(i) += b(i), so copy hidden to output first, then iadd
+    block
+      integer :: rc
+      rc = cudaMemcpyAsync(d_output, d_hidden, int(layer%n_embd * C, 8) * 4, &
+           cudaMemcpyDeviceToDevice, stream)
+    end block
+    call vec_iadd_batch_k<<<dim3((layer%n_embd + 255) / 256, C, 1), 256, 0, stream>>>( &
+         d_output, sc%wo_out, layer%n_embd, layer%n_embd)
+    call cuda_check_last('attn_batch residual')
+  end subroutine
+
+  ! wk_b: Q(q_full, C) × wk_b(qk_nope, kv_lora_rank, n_head) → absorbed(kv_lora_rank, n_head, C)
+  ! Per-head loop with cublasGemmEx. Q input is F32 (q scratch), weights are Q8_0.
+  ! For now: convert Q to F16, dequant wk_b row-slice to F16, HGEMM per head.
+  ! TODO: fuse into strided batched HGEMM with startup dequant of wk_b.
+  subroutine batch_wkb_hgemm(layer, sc, C, stream, cublas_h)
+    use gpu_launch, only: gpu_launch_gemv_batched_s
+    type(attn_layer_t), intent(in) :: layer
+    type(attn_batch_scratch_t), intent(inout) :: sc
+    integer, intent(in) :: C
+    integer(cuda_stream_kind), intent(in) :: stream
+    type(cublasHandle), intent(in) :: cublas_h
+
+    integer :: t, nb_q, q8_off, abs_off
+    integer(1), device, allocatable, save :: d_q8_tmp(:)
+    integer, save :: q8_tmp_size = 0
+
+    nb_q = layer%q_full / QK
+
+    if (nb_q * BB1 * C > q8_tmp_size) then
+      if (allocated(d_q8_tmp)) deallocate(d_q8_tmp)
+      allocate(d_q8_tmp(nb_q * BB1 * C))
+      q8_tmp_size = nb_q * BB1 * C
+    end if
+
+    call q8_1_quant_k<<<nb_q * C, 32, 0, stream>>>(sc%q, d_q8_tmp, nb_q * C)
+
+    do t = 0, C - 1
+      q8_off = t * nb_q * BB1
+      abs_off = t * layer%kv_lora_rank * layer%n_head
+      call gpu_launch_gemv_batched_s(layer%d_wk_b, d_q8_tmp(q8_off + 1:), &
+           sc%absorbed(abs_off + 1:), &
+           layer%wk_b_nb, layer%kv_lora_rank, layer%n_head, &
+           layer%wk_b_stride_w_bytes, layer%wk_b_stride_q_bytes, &
+           layer%wk_b_stride_y, stream)
+    end do
+  end subroutine
+
+  ! wv_b: attn_v(kv_lora_rank, n_head, C) × wv_b → v_out(out_dim, C)
+  ! Same pattern as wk_b: fall back to per-token batched GEMV for now.
+  subroutine batch_wvb_hgemm(layer, sc, C, stream, cublas_h)
+    use gpu_launch, only: gpu_launch_gemv_batched_s
+    type(attn_layer_t), intent(in) :: layer
+    type(attn_batch_scratch_t), intent(inout) :: sc
+    integer, intent(in) :: C
+    integer(cuda_stream_kind), intent(in) :: stream
+    type(cublasHandle), intent(in) :: cublas_h
+
+    integer :: t, nb_kv, q8_off, v_off
+    integer(1), device, allocatable, save :: d_q8_attn(:)
+    integer, save :: q8_attn_size = 0
+
+    nb_kv = layer%kv_lora_rank / QK
+
+    if (nb_kv * BB1 * layer%n_head * C > q8_attn_size) then
+      if (allocated(d_q8_attn)) deallocate(d_q8_attn)
+      allocate(d_q8_attn(nb_kv * BB1 * layer%n_head * C))
+      q8_attn_size = nb_kv * BB1 * layer%n_head * C
+    end if
+
+    call q8_1_quant_k<<<nb_kv * layer%n_head * C, 32, 0, stream>>>( &
+         sc%attn_v, d_q8_attn, nb_kv * layer%n_head * C)
+
+    do t = 0, C - 1
+      q8_off = t * nb_kv * BB1 * layer%n_head
+      v_off = t * layer%out_dim
+      call gpu_launch_gemv_batched_s(layer%d_wv_b, d_q8_attn(q8_off + 1:), &
+           sc%v_out(v_off + 1:), &
+           layer%wv_b_nb, layer%v_head, layer%n_head, &
+           layer%wv_b_stride_w_bytes, layer%wv_b_stride_q_bytes, &
+           layer%wv_b_stride_y, stream)
+    end do
+  end subroutine
+
+end module
