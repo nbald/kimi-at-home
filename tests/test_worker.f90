@@ -9,6 +9,7 @@ program test_worker
   type(gguf_file_t) :: gf
   character(len=512) :: path
 
+  call test_expert_offset_guards()
   call test_synthetic_backends()
 
   if (command_argument_count() >= 1) then
@@ -72,6 +73,37 @@ contains
     end if
 
     write(*, '(a)') '  synthetic 3-backend check OK'
+  end subroutine
+
+  subroutine test_expert_offset_guards()
+    integer(int64) :: offset
+    character(len=160) :: reason
+    integer(int64), parameter :: expert_bytes = 8000000_int64
+    integer(int64), parameter :: over_int32 = int(huge(0), int64) + 1_int64
+
+    if (.not. worker_expert_byte_offset(300, 384, expert_bytes, offset, reason)) then
+      write(*,'(a,a)') 'FAIL: valid >2GB expert offset rejected: ', trim(reason)
+      error stop
+    end if
+    if (offset /= 2400000000_int64) then
+      write(*,'(a,i0)') 'FAIL: wrong >2GB expert offset: ', offset
+      error stop
+    end if
+
+    if (worker_expert_byte_offset(384, 384, expert_bytes, offset, reason)) then
+      write(*,'(a)') 'FAIL: out-of-range local expert id accepted'
+      error stop
+    end if
+    if (worker_expert_byte_offset(0, 1, over_int32, offset, reason)) then
+      write(*,'(a)') 'FAIL: oversized expert slice accepted'
+      error stop
+    end if
+    if (worker_expert_byte_offset(0, 1, 0_int64, offset, reason)) then
+      write(*,'(a)') 'FAIL: zero-byte expert slice accepted'
+      error stop
+    end if
+
+    write(*,'(a)') '  expert offset overflow guards OK'
   end subroutine
 
   subroutine test_k2_backends(path)

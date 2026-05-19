@@ -24,6 +24,7 @@ module worker
   end type
 
   public :: worker_q4_0_selected_matvec
+  public :: worker_expert_byte_offset
   public :: worker_swiglu_expert
   public :: worker_swiglu_q8_0
   public :: worker_init, worker_loop
@@ -77,8 +78,12 @@ contains
     integer, intent(in) :: selected_local_ids(:)
     real(real32), intent(out) :: outputs(:, :)
     integer, intent(in), optional :: backend
-    integer :: row_bytes, expert_bytes, slot, expert_id, first, last, be
-    integer(int64) :: expert_bytes_64, local_bytes_64, first_64
+    integer :: row_bytes, expert_bytes, slot, expert_id, be
+    integer(int64) :: expert_bytes_64, slice_offset
+    integer(c_intptr_t) :: base_addr, slice_addr
+    type(c_ptr) :: slice_cp
+    integer(int8), pointer :: expert_slice(:)
+    character(len=160) :: offset_reason
 
     be = WORKER_BACKEND_ASM
     if (present(backend)) be = backend
@@ -90,27 +95,104 @@ contains
 
     row_bytes = q4_0_row_bytes(n_cols)
     expert_bytes_64 = int(row_bytes, int64) * int(n_rows, int64)
-    local_bytes_64 = expert_bytes_64 * int(n_local_experts, int64)
+    if (expert_bytes_64 > int(huge(0), int64)) &
+      error stop 'worker_q4_0_selected_matvec: expert slice exceeds Fortran shape limit'
     expert_bytes = int(expert_bytes_64)
+    if (size(selected_local_ids) > 0) then
+      if (size(expert_blocks, kind=int64) <= 0_int64) &
+        error stop 'worker_q4_0_selected_matvec: expert_blocks is empty'
+      base_addr = transfer(c_loc(expert_blocks(1)), base_addr)
+    end if
 
     do slot = 1, size(selected_local_ids)
       expert_id = selected_local_ids(slot)
-      first_64 = int(expert_id, int64) * expert_bytes_64 + 1_int64
-      first = int(first_64)
-      last = first + expert_bytes - 1
+      if (.not. worker_expert_byte_offset(expert_id, n_local_experts, &
+           expert_bytes_64, slice_offset, offset_reason)) then
+        write(error_unit,'(a,a)') 'worker_q4_0_selected_matvec: ', trim(offset_reason)
+        error stop 'worker expert offset invalid'
+      end if
+      if (slice_offset > size(expert_blocks, kind=int64) - expert_bytes_64) then
+        write(error_unit,'(a,i0,a,i0,a,i0)') &
+             'worker_q4_0_selected_matvec: expert slice exceeds buffer: offset=', &
+             slice_offset, ' bytes=', expert_bytes_64, ' buffer=', &
+             size(expert_blocks, kind=int64)
+        error stop 'worker expert slice exceeds buffer'
+      end if
+      slice_addr = base_addr + int(slice_offset, c_intptr_t)
+      slice_cp = transfer(slice_addr, slice_cp)
+      call c_f_pointer(slice_cp, expert_slice, [expert_bytes])
 
       select case (be)
       case (WORKER_BACKEND_ASM)
-        call q4_0_matvec_q8_0_asm(expert_blocks(first:last), activation, &
+        call q4_0_matvec_q8_0_asm(expert_slice, activation, &
                                    n_cols, n_rows, outputs(1:n_rows, slot))
       case (WORKER_BACKEND_INT)
-        call q4_0_matvec_q8_0_int(expert_blocks(first:last), activation, &
+        call q4_0_matvec_q8_0_int(expert_slice, activation, &
                                    n_cols, n_rows, outputs(1:n_rows, slot))
       case default
-        call q4_0_matvec_f32(expert_blocks(first:last), activation, &
+        call q4_0_matvec_f32(expert_slice, activation, &
                               n_cols, n_rows, outputs(1:n_rows, slot))
       end select
     end do
+  end subroutine
+
+  logical function worker_expert_byte_offset(local_id, n_local_experts, &
+       expert_bytes, offset, reason) result(ok)
+    integer, intent(in) :: local_id, n_local_experts
+    integer(int64), intent(in) :: expert_bytes
+    integer(int64), intent(out) :: offset
+    character(len=*), intent(out), optional :: reason
+    integer(int64) :: max_i64, max_shape, max_ptr, local_id_64
+
+    ok = .false.
+    offset = 0_int64
+    max_i64 = huge(0_int64)
+    max_shape = int(huge(0), int64)
+    max_ptr = int(huge(0_c_intptr_t), int64)
+
+    if (n_local_experts <= 0) then
+      call set_offset_reason(reason, 'n_local_experts must be positive')
+      return
+    end if
+    if (local_id < 0 .or. local_id >= n_local_experts) then
+      call set_offset_reason(reason, 'local expert id is outside cache placement')
+      return
+    end if
+    if (expert_bytes <= 0_int64) then
+      call set_offset_reason(reason, 'expert byte size must be positive')
+      return
+    end if
+    if (expert_bytes > max_shape) then
+      call set_offset_reason(reason, 'single expert slice exceeds Fortran shape limit')
+      return
+    end if
+
+    local_id_64 = int(local_id, int64)
+    if (local_id_64 > max_i64 / expert_bytes) then
+      call set_offset_reason(reason, 'local expert byte offset overflows int64')
+      return
+    end if
+    offset = local_id_64 * expert_bytes
+    if (offset > max_i64 - expert_bytes) then
+      call set_offset_reason(reason, 'local expert byte range overflows int64')
+      offset = 0_int64
+      return
+    end if
+    if (offset > max_ptr - expert_bytes) then
+      call set_offset_reason(reason, 'local expert byte range overflows c_intptr_t')
+      offset = 0_int64
+      return
+    end if
+
+    call set_offset_reason(reason, '')
+    ok = .true.
+  end function
+
+  subroutine set_offset_reason(reason, msg)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: msg
+
+    if (present(reason)) reason = msg
   end subroutine
 
   ! --- Q4_0 SwiGLU: single parallel region (gate+up+SiLU+quantize+down) ---
@@ -531,11 +613,14 @@ contains
         do k = 1, ns
           lid = disp%req_ids(k)
           offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
-          call get_slice_cp(ws%gate_cp, offset, lid, ws%gate_exp_bytes, g_slice)
+          call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
+               ws%gate_exp_bytes, g_slice)
           offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
-          call get_slice_cp(ws%up_cp, offset, lid, ws%up_exp_bytes, u_slice)
+          call get_slice_cp(ws%up_cp, offset, lid, ws%n_total, &
+               ws%up_exp_bytes, u_slice)
           offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
-          call get_slice_cp(ws%down_cp, offset, lid, ws%down_exp_bytes, d_slice)
+          call get_slice_cp(ws%down_cp, offset, lid, ws%n_total, &
+               ws%down_exp_bytes, d_slice)
 
           call worker_swiglu_expert(g_slice, u_slice, d_slice, &
                disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM)
@@ -556,17 +641,29 @@ contains
     deallocate(partial, local_out)
   end subroutine
 
-  subroutine get_slice_cp(base, layer_offset, local_id, expert_bytes, slice)
+  subroutine get_slice_cp(base, layer_offset, local_id, n_total, expert_bytes, slice)
     type(c_ptr), intent(in) :: base
     integer(int64), intent(in) :: layer_offset, expert_bytes
-    integer, intent(in) :: local_id
+    integer, intent(in) :: local_id, n_total
     integer(int8), pointer, intent(out) :: slice(:)
     integer(c_intptr_t) :: addr
+    integer(int64) :: within_layer
     type(c_ptr) :: p
-    addr = transfer(base, addr) + &
-         int(layer_offset + int(local_id, int64) * expert_bytes, c_intptr_t)
+    character(len=160) :: offset_reason
+
+    if (layer_offset < 0_int64) error stop 'get_slice_cp: negative layer offset'
+    if (.not. worker_expert_byte_offset(local_id, n_total, expert_bytes, &
+         within_layer, offset_reason)) then
+      write(error_unit,'(a,a)') 'get_slice_cp: ', trim(offset_reason)
+      error stop 'worker cache slice offset invalid'
+    end if
+    if (layer_offset > int(huge(0_c_intptr_t), int64) - within_layer) then
+      error stop 'get_slice_cp: layer byte offset overflows c_intptr_t'
+    end if
+
+    addr = transfer(base, addr) + int(layer_offset + within_layer, c_intptr_t)
     p = transfer(addr, p)
-    call c_f_pointer(p, slice, [expert_bytes])
+    call c_f_pointer(p, slice, [int(expert_bytes)])
   end subroutine
 
 end module worker
