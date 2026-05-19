@@ -3,19 +3,19 @@
 # Hidden: x(i) = mod(i*17, 257) - 128) / 128.0, i=1..7168
 # Gate: blk.1.ffn_gate_inp.weight, dims=[7168, 384]
 # Bias: blk.1.exp_probs_b.bias, dims=[384]
-# routed_scaling_factor = 2.827
+# routed_scaling_factor = 2.8269999027252197
 # n_expert=384, n_expert_used=8
 #
 n_expert_used 8
-expert 263 0.3518096746
-expert 53 0.3523774232
-expert 27 0.3579780503
-expert 171 0.3430408052
-expert 173 0.3568867662
-expert 146 0.3510148417
-expert 220 0.3617267803
-expert 267 0.3521656585
-weight_sum 2.8270000000
+expert 263 0.3518096625
+expert 53 0.3523774110
+expert 27 0.3579780380
+expert 171 0.3430407934
+expert 173 0.3568867539
+expert 146 0.3510148296
+expert 220 0.3617267678
+expert 267 0.3521656464
+weight_sum 2.8269999027
 #
 # Selected logits and scores for debugging:
 # expert 263: logit=3.5536093190 score=0.9721752269 bias=0.0566174686 biased=1.0287926955
