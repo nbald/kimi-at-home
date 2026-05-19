@@ -419,7 +419,7 @@ contains
          ENGINE_CACHE_HEADER_WORDS, engine_cache_layout_from_params, &
          engine_cache_validate_header
     use model, only: model_params_t
-    use fmmap, only: mmap_t, mmap_open_populate
+    use fmmap, only: mmap_t, mmap_open_populate, mmap_close
     type(engine_t), intent(inout) :: eng
     integer, intent(in) :: n_workers, max_ctx
     type(model_params_t), intent(in) :: params
@@ -550,11 +550,15 @@ contains
     allocate(eng%d_q8_inter(eng%nb_ff * BB1))
     allocate(eng%d_shexp_g_out(n_ff), eng%d_shexp_u_out(n_ff))
     allocate(eng%d_shexp_inter(n_ff), eng%d_shexp_out(eng%n_embd))
-    call cuda_check(cudaStreamCreate(eng%shexp_stream), 'engine_load_moe shexp cudaStreamCreate')
 
     allocate(eng%d_dense_gate(dense_gu_bytes)); eng%d_dense_gate = ldg
     allocate(eng%d_dense_up(dense_gu_bytes)); eng%d_dense_up = ldu
     allocate(eng%d_dense_down(dense_d_bytes)); eng%d_dense_down = ldd
+    call cuda_check(cudaDeviceSynchronize(), 'engine_load_moe GPU upload sync')
+    call mmap_close(shm)
+    nullify(hdr_i64, lsg, lsu, lsd, ldg, ldu, ldd, lfn, lgi, lep)
+    call cuda_check(cudaStreamCreate(eng%shexp_stream), 'engine_load_moe shexp cudaStreamCreate')
+
     allocate(eng%d_q8_dense_inter(eng%nb_ff_dense * BB1))
     allocate(eng%d_dense_g_out(n_ff_dense), eng%d_dense_u_out(n_ff_dense))
     allocate(eng%d_dense_inter(n_ff_dense), eng%d_dense_out(eng%n_embd))
