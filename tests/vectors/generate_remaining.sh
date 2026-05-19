@@ -1,30 +1,166 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODEL="/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"
-SERVER="/home/nicolas/llama.cpp/build/bin/llama-server"
-VECTORS="/home/nicolas/kimi-engine/tests/vectors"
-HOST="127.0.0.1"
-PORT=8090
-LOGFILE="$VECTORS/server.log"
+usage() {
+    cat >&2 <<'USAGE'
+usage: tests/vectors/generate_remaining.sh
+
+Environment overrides:
+  KIMI_ENGINE_ROOT    repository root
+  GGUF                Kimi K2.6 GGUF shard path
+  KIMI_K26_GGUF_DIR   directory containing the K2.6 GGUF shards
+  LLAMA_DIR           llama.cpp checkout containing llama-server
+  LLAMA_BUILD_DIR     llama.cpp build directory, relative to LLAMA_DIR or absolute
+  SERVER              llama-server binary path
+  VECTORS             vector directory
+  TRANSFORM_RAW       transform_raw.py helper path
+  HOST                llama-server bind host
+  PORT                llama-server bind port
+  LOGFILE             llama-server log path
+  N_CTX               llama-server context size
+  N_THREADS           llama-server CPU thread count
+  CURL                curl executable
+  PYTHON              python executable
+  SS                  ss executable
+  KIMI_DRY_RUN=1      print resolved commands without launching the server
+USAGE
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+if [[ $# -gt 0 ]]; then
+    usage
+    exit 2
+fi
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/../.." && pwd)}"
+
+path_from_root() {
+    local root="$1"
+    local path="$2"
+    if [[ "$path" = /* ]]; then
+        printf '%s\n' "$path"
+    else
+        printf '%s/%s\n' "$root" "$path"
+    fi
+}
+
+shell_join() {
+    printf '%q ' "$@"
+}
+
+require_file() {
+    local path="$1"
+    local label="$2"
+    if [[ ! -f "$path" ]]; then
+        echo "ERROR: $label not found: $path" >&2
+        exit 1
+    fi
+}
+
+require_executable() {
+    local path="$1"
+    local label="$2"
+    if [[ ! -x "$path" ]]; then
+        echo "ERROR: $label not executable: $path" >&2
+        exit 1
+    fi
+}
+
+require_command() {
+    local cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command not found: $cmd" >&2
+        exit 1
+    fi
+}
+
+json_escape() {
+    PROMPT_TEXT="$1" "$PYTHON" -c 'import json, os; print(json.dumps(os.environ["PROMPT_TEXT"]))'
+}
+
+json_field() {
+    "$PYTHON" - "$1" "$2" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+
+value = data[sys.argv[2]]
+print(value)
+PY
+}
+
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
+LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
+LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-build}"
+llama_build_path="$(path_from_root "$LLAMA_DIR" "$LLAMA_BUILD_DIR")"
+SERVER="${SERVER:-$llama_build_path/bin/llama-server}"
+SERVER="$(path_from_root "$repo_root" "$SERVER")"
+VECTORS="${VECTORS:-$repo_root/tests/vectors}"
+VECTORS="$(path_from_root "$repo_root" "$VECTORS")"
+TRANSFORM_RAW="${TRANSFORM_RAW:-$VECTORS/transform_raw.py}"
+TRANSFORM_RAW="$(path_from_root "$repo_root" "$TRANSFORM_RAW")"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8090}"
+LOGFILE="${LOGFILE:-$VECTORS/server.log}"
+LOGFILE="$(path_from_root "$repo_root" "$LOGFILE")"
+N_CTX="${N_CTX:-2048}"
+N_THREADS="${N_THREADS:-24}"
+CURL="${CURL:-curl}"
+PYTHON="${PYTHON:-python3}"
+SS="${SS:-ss}"
+
+server_cmd=(
+    "$SERVER"
+    -m "$GGUF"
+    --host "$HOST" --port "$PORT"
+    -c "$N_CTX" -t "$N_THREADS" --temp 0
+    -ngl 0 --no-repack -fit off --no-warmup
+    --reasoning-budget 0
+)
 
 echo "=== Remaining oracle vector generation ==="
 echo "Started: $(date)"
+echo "Repo: $repo_root"
+echo "Vectors: $VECTORS"
+echo "Server: $SERVER"
+echo "Model: $GGUF"
+echo "Endpoint: http://${HOST}:${PORT}"
+echo
 
-if ss -tlnp | grep -q ":${PORT} "; then
+if [[ "${KIMI_DRY_RUN:-0}" == "1" ]]; then
+    echo "Dry run: no server will be launched and no requests will be sent."
+    printf 'mkdir -p %q %q\n' "$VECTORS" "$VECTORS/llama"
+    printf ': > %q\n' "$LOGFILE"
+    shell_join "${server_cmd[@]}"
+    printf ' > %q 2>&1 &\n' "$LOGFILE"
+    echo "Requests would use transform helper: $TRANSFORM_RAW"
+    exit 0
+fi
+
+require_command "$CURL"
+require_command "$PYTHON"
+require_command "$SS"
+require_file "$GGUF" "GGUF"
+require_executable "$SERVER" "llama-server"
+require_file "$TRANSFORM_RAW" "transform_raw.py"
+
+mkdir -p "$VECTORS" "$VECTORS/llama"
+
+if "$SS" -tlnp | grep -q ":${PORT} "; then
     echo "Port $PORT already in use, aborting."
     exit 1
 fi
 
 echo "[1] Launching llama-server..."
 : > "$LOGFILE"
-$SERVER \
-    -m "$MODEL" \
-    --host "$HOST" --port "$PORT" \
-    -c 2048 -t 24 --temp 0 \
-    -ngl 0 --no-repack -fit off --no-warmup \
-    --reasoning-budget 0 \
-    > "$LOGFILE" 2>&1 &
+"${server_cmd[@]}" > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 echo "  PID: $SERVER_PID"
 
@@ -70,9 +206,9 @@ send_request() {
     echo "  Started: $(date)"
 
     local msg_content
-    msg_content=$(python3 -c "import json; print(json.dumps('$prompt'))" 2>/dev/null || echo "\"$prompt\"")
+    msg_content=$(json_escape "$prompt")
 
-    curl -s "http://${HOST}:${PORT}/v1/chat/completions" \
+    "$CURL" -s "http://${HOST}:${PORT}/v1/chat/completions" \
         -H "Content-Type: application/json" \
         --max-time 86400 \
         -d "{
@@ -90,7 +226,7 @@ send_request() {
         return 1
     fi
 
-    python3 "$VECTORS/transform_raw.py" "$raw_file" "$out_file" "$prompt"
+    "$PYTHON" "$TRANSFORM_RAW" "$raw_file" "$out_file" "$prompt"
     echo "  Finished: $(date)"
 }
 
@@ -106,10 +242,17 @@ echo ""
 echo "[4] Infomaniak prompts..."
 mkdir -p "$VECTORS/llama"
 
-for infojson in "$VECTORS/infomaniak/"*.json; do
+shopt -s nullglob
+infojsons=("$VECTORS/infomaniak/"*.json)
+if (( ${#infojsons[@]} == 0 )); then
+    echo "ERROR: no Infomaniak vectors found in $VECTORS/infomaniak" >&2
+    exit 1
+fi
+
+for infojson in "${infojsons[@]}"; do
     iname=$(basename "$infojson" .json)
-    iprompt=$(python3 -c "import json; print(json.load(open('$infojson'))['prompt'])")
-    imax=$(python3 -c "import json; print(json.load(open('$infojson'))['max_tokens'])")
+    iprompt=$(json_field "$infojson" prompt)
+    imax=$(json_field "$infojson" max_tokens)
     send_request "$iname" "$iprompt" "$imax" "$VECTORS/llama"
 done
 
