@@ -297,6 +297,23 @@ $(BUILDDIR)/test_cuda_device: $(BUILDDIR)/cuda_checks.o \
                               $(TESTDIR)/test_cuda_device.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -lcuda
 
+$(BUILDDIR)/test_batch_kernels: $(BUILDDIR)/cuda_checks.o \
+                                $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                                $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/fmmap.o \
+                                $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
+                                $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
+                                $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                                $(TESTDIR)/test_batch_kernels.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
+$(BUILDDIR)/test_gemm: $(BUILDDIR)/utils.o \
+                       $(BUILDDIR)/cuda_checks.o \
+                       $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                       $(BUILDDIR)/gpu_launch.o \
+                       $(BUILDDIR)/q8_gemv.cubin \
+                       $(TESTDIR)/test_gemm.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/utils.o \
                            $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \

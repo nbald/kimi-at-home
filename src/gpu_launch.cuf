@@ -57,6 +57,7 @@ module gpu_launch
   type(c_ptr) :: cu_mod = c_null_ptr
   type(c_ptr) :: cu_gemv_k = c_null_ptr
   type(c_ptr) :: cu_gemv_batched_k = c_null_ptr
+  type(c_ptr) :: cu_gemm_k = c_null_ptr
   logical :: loaded = .false.
   character(len=1024) :: gemv_cubin_path = ''
 
@@ -67,6 +68,7 @@ module gpu_launch
 
   public :: gpu_launch_init, gpu_launch_gemv, gpu_launch_gemv_s
   public :: gpu_launch_gemv_batched_s
+  public :: gpu_launch_gemm_s
   public :: gpu_launch_cleanup, gpu_launch_gemv_bench
   public :: gpu_launch_attn_init, gpu_launch_attn_vec
 
@@ -144,6 +146,8 @@ contains
     call check_cu(rc, 'cuModuleGetFunction', 'q8_gemv_k', gemv_cubin_path)
     rc = cuModuleGetFunction(cu_gemv_batched_k, cu_mod, 'q8_gemv_batched_k'//c_null_char)
     call check_cu(rc, 'cuModuleGetFunction', 'q8_gemv_batched_k', gemv_cubin_path)
+    rc = cuModuleGetFunction(cu_gemm_k, cu_mod, 'q8_gemm_k'//c_null_char)
+    call check_cu(rc, 'cuModuleGetFunction', 'q8_gemm_k', gemv_cubin_path)
     loaded = .true.
   end subroutine
 
@@ -210,6 +214,39 @@ contains
     c_stream = transfer(stream, c_stream)
     rc = cuLaunchKernel(cu_gemv_k, n_rows, 1, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
     call check_cu(rc, 'cuLaunchKernel', 'q8_gemv_k', gemv_cubin_path)
+  end subroutine
+
+  ! GEMM: grid (n_rows). Batch prefill: 1 weight row x ntok activation columns.
+  ! Output y(n_rows, ntok) column-major. stride_q = nb * 36 bytes between columns.
+  subroutine gpu_launch_gemm_s(d_w, d_q, d_y, nb, n_rows, ntok, stride_q, stream)
+    integer(1), device, target, intent(in)    :: d_w(*)
+    integer(1), device, target, intent(in)    :: d_q(*)
+    real(4),    device, target, intent(inout) :: d_y(*)
+    integer, intent(in) :: nb, n_rows, ntok, stride_q
+    integer(cuda_stream_kind), intent(in) :: stream
+
+    type(c_devptr) :: p_w, p_q, p_y
+    integer(c_int), target :: c_nb, c_nr, c_nt, c_sq
+    type(c_ptr), target :: cp_w, cp_q, cp_y
+    type(c_ptr) :: args(7), c_stream
+    integer(c_int) :: rc
+
+    p_w = c_devloc(d_w(1)); cp_w = transfer(p_w, cp_w)
+    p_q = c_devloc(d_q(1)); cp_q = transfer(p_q, cp_q)
+    p_y = c_devloc(d_y(1)); cp_y = transfer(p_y, cp_y)
+    c_nb = nb; c_nr = n_rows; c_nt = ntok; c_sq = stride_q
+
+    args(1) = c_loc(cp_w)
+    args(2) = c_loc(cp_q)
+    args(3) = c_loc(cp_y)
+    args(4) = c_loc(c_nb)
+    args(5) = c_loc(c_nr)
+    args(6) = c_loc(c_nt)
+    args(7) = c_loc(c_sq)
+
+    c_stream = transfer(stream, c_stream)
+    rc = cuLaunchKernel(cu_gemm_k, n_rows, 1, 1, 32, 4, 1, 0, c_stream, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'q8_gemm_k', gemv_cubin_path)
   end subroutine
 
   ! Batched GEMV: grid (ceil(n_rows/4), n_heads). ggml mmvq pattern.

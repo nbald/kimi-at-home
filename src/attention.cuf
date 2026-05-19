@@ -97,6 +97,10 @@ module attention
   public :: rms_norm_gpu, rms_norm_k, rope_normal_k
   public :: attn_q_proj, attn_forward
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
+  public :: kv_store_k
+  public :: rms_norm_batch_k, rope_normal_batch_k
+  public :: kv_store_batch_k, vec_iadd_batch_k, silu_mul_batch_k
+  public :: extract_q_pe_batch_k
   public :: vec_add_k, vec_iadd_k
   public :: topk_select_k
   public :: topk_select_check_capacity
@@ -169,6 +173,42 @@ contains
     call cuda_check(cudaDeviceSynchronize(), 'rms_norm_gpu sync')
   end subroutine
 
+  ! --- Batch RMSNorm: grid (C, 1, 1), block 256 ---
+  ! x(n, C) column-major, w(n) shared, y(n, C) column-major.
+  attributes(global) subroutine rms_norm_batch_k(x, w, y, n, stride)
+    real(4), intent(in)  :: x(*), w(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n, stride
+    real(4), shared :: ss(256)
+    integer :: tid, i, half, base
+    real(4) :: acc, sc
+
+    base = (blockIdx%x - 1) * stride
+    tid = threadIdx%x
+    acc = 0.0
+    do i = tid, n, 256
+      acc = acc + x(base + i) * x(base + i)
+    end do
+    ss(tid) = acc
+    call syncthreads()
+
+    half = 128
+    do while (half > 0)
+      if (tid <= half .and. tid + half <= 256) then
+        ss(tid) = ss(tid) + ss(tid + half)
+      end if
+      call syncthreads()
+      half = half / 2
+    end do
+
+    sc = rsqrt(ss(1) / real(n) + RMS_EPS)
+    call syncthreads()
+
+    do i = tid, n, 256
+      y(base + i) = x(base + i) * sc * w(i)
+    end do
+  end subroutine
+
   ! --- RoPE kernel ---
   ! YaRN RoPE in GGML_ROPE_TYPE_NORMAL layout: pairs are consecutive
   ! values (0,1), (2,3), ... . DeepSeek2/Kimi reports rope type 0 in
@@ -217,6 +257,48 @@ contains
     x(base + j + 2) = a * sn + b * cs
   end subroutine
 
+  ! --- Batch RoPE: grid (n_heads, C, 1), block n_dim/2 ---
+  ! x(stride * n_heads, C) column-major. base_pos is position of token 0.
+  attributes(global) subroutine rope_normal_batch_k(x, n_dim, n_heads, stride, base_pos, &
+       freq_base, freq_scale, ext_factor, mscale, corr_dim_low, corr_dim_high, tok_stride)
+    real(4), intent(inout) :: x(*)
+    integer, value :: n_dim, n_heads, stride, base_pos, tok_stride
+    real(4), value :: freq_base, freq_scale, ext_factor, mscale
+    real(4), value :: corr_dim_low, corr_dim_high
+    integer :: h, t, i, i0, half, base, j, pos
+    real(4) :: theta_ext, theta_int, theta_final, ramp_mix, y
+    real(4) :: angle, cs, sn, a, b
+
+    h = blockIdx%x - 1
+    if (h >= n_heads) return
+    t = blockIdx%y - 1
+    pos = base_pos + t
+    half = n_dim / 2
+    i = threadIdx%x - 1
+    if (i >= half) return
+
+    base = t * tok_stride + h * stride
+    i0 = 2 * i
+
+    theta_ext = 1.0 / (freq_base ** (real(i0) / real(n_dim)))
+    theta_int = freq_scale * theta_ext
+    theta_final = theta_int
+    if (ext_factor /= 0.0) then
+      y = (real(i0) / 2.0 - corr_dim_low) / max(0.001, corr_dim_high - corr_dim_low)
+      ramp_mix = (1.0 - min(1.0, max(0.0, y))) * ext_factor
+      theta_final = theta_int * (1.0 - ramp_mix) + theta_ext * ramp_mix
+    end if
+
+    angle = real(pos) * theta_final
+    cs = cos(angle) * mscale
+    sn = sin(angle) * mscale
+    j = 2 * i
+    a = x(base + j + 1)
+    b = x(base + j + 2)
+    x(base + j + 1) = a * cs - b * sn
+    x(base + j + 2) = a * sn + b * cs
+  end subroutine
+
   ! --- Vector add kernel ---
   attributes(global) subroutine vec_add_k(a, b, y, n)
     real(4), intent(in)  :: a(*), b(*)
@@ -236,6 +318,68 @@ contains
     i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
     if (i <= n_cmpr) dst(i) = kv_cmpr(i)
     if (i <= n_pe) dst(n_cmpr + i) = k_pe(i)
+  end subroutine
+
+  ! --- Batch KV store: grid ((kv_dim+255)/256, C), block 256 ---
+  ! Stores C tokens at positions pos..pos+C-1 in column-major KV cache.
+  ! kv_cmpr(n_cmpr, C), k_pe(n_pe, C) -> dst(n_cmpr+n_pe, max_ctx)
+  attributes(global) subroutine kv_store_batch_k(kv_cmpr, k_pe, dst, n_cmpr, n_pe, pos, kv_stride)
+    real(4), intent(in)  :: kv_cmpr(*), k_pe(*)
+    real(4), intent(out) :: dst(*)
+    integer, value :: n_cmpr, n_pe, pos, kv_stride
+    integer :: i, t, src_off, dst_off
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    t = blockIdx%y - 1
+    dst_off = (pos + t) * kv_stride
+    src_off = t * n_cmpr
+    if (i <= n_cmpr) dst(dst_off + i) = kv_cmpr(src_off + i)
+    src_off = t * n_pe
+    if (i <= n_pe) dst(dst_off + n_cmpr + i) = k_pe(src_off + i)
+  end subroutine
+
+  ! --- Batch in-place vector add: grid ((n+255)/256, C), block 256 ---
+  ! a(n, C) += b(n, C)
+  attributes(global) subroutine vec_iadd_batch_k(a, b, n, stride)
+    real(4), intent(inout) :: a(*)
+    real(4), intent(in)    :: b(*)
+    integer, value :: n, stride
+    integer :: i, base
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    base = (blockIdx%y - 1) * stride
+    if (i <= n) a(base + i) = a(base + i) + b(base + i)
+  end subroutine
+
+  ! --- Batch SiLU-mul: grid ((n+255)/256, C), block 256 ---
+  ! y(n, C) = silu(gate(n, C)) * up(n, C)
+  attributes(global) subroutine silu_mul_batch_k(gate, up, y, n, stride)
+    real(4), intent(in)  :: gate(*), up(*)
+    real(4), intent(out) :: y(*)
+    integer, value :: n, stride
+    integer :: i, base
+    real(4) :: g
+    i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    base = (blockIdx%y - 1) * stride
+    if (i <= n) then
+      g = gate(base + i)
+      y(base + i) = (g / (1.0 + exp(-g))) * up(base + i)
+    end if
+  end subroutine
+
+  ! --- Batch extract Q_pe: grid ((qk_rope*n_head+255)/256, C), block 256 ---
+  attributes(global) subroutine extract_q_pe_batch_k(q_full, q_pe, head_k, qk_nope, &
+       qk_rope, n_head, q_stride, pe_stride)
+    real(4), intent(in)  :: q_full(*)
+    real(4), intent(out) :: q_pe(*)
+    integer, value :: head_k, qk_nope, qk_rope, n_head, q_stride, pe_stride
+    integer :: idx, t, h, i, src_off, dst_off
+    idx = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (idx > qk_rope * n_head) return
+    t = blockIdx%y - 1
+    h = (idx - 1) / qk_rope
+    i = idx - h * qk_rope
+    src_off = t * q_stride + h * head_k + qk_nope + i
+    dst_off = t * pe_stride + idx
+    q_pe(dst_off) = q_full(src_off)
   end subroutine
 
   ! --- In-place vector add kernel ---

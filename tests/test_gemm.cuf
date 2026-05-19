@@ -1,0 +1,250 @@
+program test_gemm
+  use cudafor
+  use cuda_checks, only: cuda_check
+  use iso_fortran_env, only: int8, int32, int64, real32
+  use gpu_gemv_q8, only: q8_1_quant_k
+  use gpu_launch, only: gpu_launch_init, gpu_launch_gemv_s, gpu_launch_gemm_s, &
+                        gpu_launch_cleanup
+  use utils, only: get_bindir
+  implicit none
+
+  integer :: istat
+
+  istat = cudaSetDevice(0)
+  call cuda_check(istat, 'test_gemm cudaSetDevice')
+  call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
+
+  call test_c1()
+  call test_c4()
+  call test_c32()
+
+  call bench_gemm()
+
+  call gpu_launch_cleanup()
+  write(*, '(a)') 'test_gemm: ALL PASS'
+
+contains
+
+  subroutine test_gemm_case(n_cols, n_rows, ntok)
+    integer, intent(in) :: n_cols, n_rows, ntok
+
+    integer, parameter :: BB1 = 36
+    integer :: nb, t
+    integer(int64) :: w_bytes, q_bytes
+    integer(int8), allocatable :: h_w(:)
+    real(real32), allocatable :: h_x(:,:), h_y_ref(:,:), h_y_gemm(:,:)
+
+    integer(1), device, allocatable :: d_w(:), d_q(:)
+    real(4), device, allocatable :: d_x(:), d_y_ref(:), d_y_gemm(:,:)
+    integer(cuda_stream_kind) :: stream
+    real(real32) :: max_err, max_sig, ne
+    integer :: row, ib, j, off
+
+    nb = n_cols / 32
+    w_bytes = int(n_rows, int64) * int(nb * 34, int64)
+    q_bytes = int(nb, int64) * int(BB1, int64)
+
+    allocate(h_w(w_bytes))
+    allocate(h_x(n_cols, ntok))
+    allocate(h_y_ref(n_rows, ntok))
+    allocate(h_y_gemm(n_rows, ntok))
+
+    call random_number(h_x)
+    h_x = h_x * 2.0 - 1.0
+
+    do row = 1, n_rows
+      do ib = 0, nb - 1
+        off = (row - 1) * nb * 34 + ib * 34
+        h_w(off + 1) = int(z'00', int8)
+        h_w(off + 2) = int(z'3C', int8)
+        do j = 1, 32
+          h_w(off + 2 + j) = int(mod(row * 7 + ib * 3 + j, 127) - 63, int8)
+        end do
+      end do
+    end do
+
+    allocate(d_w(w_bytes))
+    allocate(d_q(q_bytes * ntok))
+    allocate(d_x(n_cols))
+    allocate(d_y_ref(n_rows))
+    allocate(d_y_gemm(n_rows, ntok))
+    d_w = h_w
+
+    istat = cudaStreamCreate(stream)
+    call cuda_check(istat, 'test_gemm stream create')
+
+    do t = 1, ntok
+      d_x = h_x(:, t)
+      call q8_1_quant_k<<<nb, 32, 0, stream>>>(d_x, d_q((t-1)*q_bytes+1), nb)
+    end do
+
+    do t = 1, ntok
+      d_y_ref = 0.0
+      call gpu_launch_gemv_s(d_w, d_q((t-1)*q_bytes+1), d_y_ref, nb, n_rows, stream)
+      call cuda_check(cudaStreamSynchronize(stream), 'test_gemm gemv sync')
+      h_y_ref(:, t) = d_y_ref
+    end do
+
+    d_y_gemm = 0.0
+    call gpu_launch_gemm_s(d_w, d_q, d_y_gemm, nb, n_rows, ntok, nb * BB1, stream)
+    call cuda_check(cudaStreamSynchronize(stream), 'test_gemm gemm sync')
+    h_y_gemm = d_y_gemm
+
+    max_sig = maxval(abs(h_y_ref))
+    max_err = maxval(abs(h_y_gemm - h_y_ref))
+    ne = max_err / max(max_sig, 1.0e-6)
+
+    write(*, '(a,i0,a,i0,a,i0,a,es10.3,a,es10.3)') &
+      '  [', n_cols, ',', n_rows, '] C=', ntok, &
+      '  max_err=', max_err, '  norm_err=', ne
+
+    if (ne > 1.0e-5) then
+      write(*, '(a)') 'FAIL: GEMM vs GEMV divergence'
+      do t = 1, min(ntok, 2)
+        do row = 1, min(n_rows, 4)
+          write(*, '(a,i0,a,i0,a,f14.6,a,f14.6)') &
+            '    t=', t, ' row=', row, '  ref=', h_y_ref(row,t), '  gemm=', h_y_gemm(row,t)
+        end do
+      end do
+      error stop
+    end if
+
+    istat = cudaStreamDestroy(stream)
+    deallocate(h_w, h_x, h_y_ref, h_y_gemm, d_w, d_q, d_x, d_y_ref, d_y_gemm)
+  end subroutine
+
+  subroutine test_c1()
+    write(*, '(a)') 'test_gemm C=1:'
+    call test_gemm_case(7168, 1536, 1)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine test_c4()
+    write(*, '(a)') 'test_gemm C=4:'
+    call test_gemm_case(7168, 1536, 4)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine test_c32()
+    write(*, '(a)') 'test_gemm C=32:'
+    call test_gemm_case(7168, 1536, 32)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine bench_gemm()
+    integer, parameter :: BB1 = 36
+    integer :: nb, t, it, n_iters
+    integer(int64) :: w_bytes, q_bytes
+    integer(int8), allocatable :: h_w(:)
+    real(real32), allocatable :: h_x(:)
+
+    integer(1), device, allocatable :: d_w(:), d_q(:)
+    real(4), device, allocatable :: d_x(:), d_y(:)
+    integer(cuda_stream_kind) :: stream
+    type(cudaEvent) :: ev1, ev2
+    real(4) :: ms_gemv, ms_gemm
+
+    type :: bench_case_t
+      integer :: n_cols, n_rows, ntok
+      character(len=16) :: label
+    end type
+    type(bench_case_t) :: cases(6)
+    integer :: ic
+
+    cases(1) = bench_case_t(7168, 1536, 1,   'wq_a C=1  ')
+    cases(2) = bench_case_t(7168, 1536, 4,   'wq_a C=4  ')
+    cases(3) = bench_case_t(7168, 1536, 32,  'wq_a C=32 ')
+    cases(4) = bench_case_t(7168, 1536, 256, 'wq_a C=256')
+    cases(5) = bench_case_t(8192, 7168, 32,  'wo   C=32 ')
+    cases(6) = bench_case_t(8192, 7168, 256, 'wo   C=256')
+
+    istat = cudaStreamCreate(stream)
+    istat = cudaEventCreate(ev1)
+    istat = cudaEventCreate(ev2)
+
+    write(*, '(a)') ''
+    write(*, '(a)') 'bench_gemm: GEMV×C vs GEMM'
+    write(*, '(a)') '  label            GEMV×C(ms)   GEMM(ms)  speedup  tok/s_gemv  tok/s_gemm'
+
+    do ic = 1, 6
+      associate(nc => cases(ic)%n_cols, nr => cases(ic)%n_rows, nt => cases(ic)%ntok)
+        nb = nc / 32
+        w_bytes = int(nr, int64) * int(nb * 34, int64)
+        q_bytes = int(nb, int64) * int(BB1, int64)
+
+        allocate(h_w(w_bytes), h_x(nc))
+        call random_number(h_x)
+        h_x = h_x * 2.0 - 1.0
+
+        block
+          integer :: row, ib, j, off
+          do row = 1, nr
+            do ib = 0, nb - 1
+              off = (row - 1) * nb * 34 + ib * 34
+              h_w(off + 1) = int(z'00', int8)
+              h_w(off + 2) = int(z'3C', int8)
+              do j = 1, 32
+                h_w(off + 2 + j) = int(mod(row * 7 + ib * 3 + j, 127) - 63, int8)
+              end do
+            end do
+          end do
+        end block
+
+        allocate(d_w(w_bytes), d_q(q_bytes * nt), d_x(nc), d_y(nr * nt))
+        d_w = h_w
+        d_x = h_x
+
+        do t = 1, nt
+          call q8_1_quant_k<<<nb, 32, 0, stream>>>(d_x, d_q((t-1)*q_bytes+1), nb)
+        end do
+        istat = cudaStreamSynchronize(stream)
+
+        n_iters = max(200 / nt, 10)
+
+        ! Warmup
+        do t = 1, nt
+          call gpu_launch_gemv_s(d_w, d_q((t-1)*q_bytes+1), d_y, nb, nr, stream)
+        end do
+        istat = cudaStreamSynchronize(stream)
+
+        ! Bench GEMV × C
+        istat = cudaEventRecord(ev1, stream)
+        do it = 1, n_iters
+          do t = 1, nt
+            call gpu_launch_gemv_s(d_w, d_q((t-1)*q_bytes+1), d_y((t-1)*nr+1), nb, nr, stream)
+          end do
+        end do
+        istat = cudaEventRecord(ev2, stream)
+        istat = cudaStreamSynchronize(stream)
+        istat = cudaEventElapsedTime(ms_gemv, ev1, ev2)
+        ms_gemv = ms_gemv / real(n_iters)
+
+        ! Warmup GEMM
+        call gpu_launch_gemm_s(d_w, d_q, d_y, nb, nr, nt, nb * BB1, stream)
+        istat = cudaStreamSynchronize(stream)
+
+        ! Bench GEMM
+        istat = cudaEventRecord(ev1, stream)
+        do it = 1, n_iters
+          call gpu_launch_gemm_s(d_w, d_q, d_y, nb, nr, nt, nb * BB1, stream)
+        end do
+        istat = cudaEventRecord(ev2, stream)
+        istat = cudaStreamSynchronize(stream)
+        istat = cudaEventElapsedTime(ms_gemm, ev1, ev2)
+        ms_gemm = ms_gemm / real(n_iters)
+
+        write(*, '(a,a,f10.3,a,f10.3,a,f6.2,a,f10.0,a,f10.0)') &
+          '  ', cases(ic)%label, &
+          ms_gemv, '  ', ms_gemm, '  ', ms_gemv / ms_gemm, 'x', &
+          real(nt) / ms_gemv * 1000.0, '  ', real(nt) / ms_gemm * 1000.0
+
+        deallocate(h_w, h_x, d_w, d_q, d_x, d_y)
+      end associate
+    end do
+
+    istat = cudaEventDestroy(ev1)
+    istat = cudaEventDestroy(ev2)
+    istat = cudaStreamDestroy(stream)
+  end subroutine
+
+end program test_gemm

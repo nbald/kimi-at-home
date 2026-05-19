@@ -1,0 +1,215 @@
+program test_batch_kernels
+  use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
+  use iso_fortran_env, only: real32
+  use attention, only: rms_norm_batch_k, silu_mul_batch_k, &
+                       vec_iadd_batch_k, kv_store_batch_k, &
+                       rms_norm_k, silu_mul_k, vec_iadd_k, kv_store_k
+  implicit none
+  integer :: istat
+
+  istat = cudaSetDevice(0)
+  call cuda_check(istat, 'cudaSetDevice')
+
+  call test_rms_norm_batch()
+  call test_silu_mul_batch()
+  call test_vec_iadd_batch()
+  call test_kv_store_batch()
+  call bench_rms_norm_batch()
+
+  write(*, '(a)') 'test_batch_kernels: ALL PASS'
+
+contains
+
+  subroutine check_match(label, ref, got, n, ntok, tol)
+    character(*), intent(in) :: label
+    real(real32), intent(in) :: ref(:,:), got(:,:)
+    integer, intent(in) :: n, ntok
+    real(real32), intent(in) :: tol
+    real(real32) :: max_err, max_sig, ne
+    integer :: t
+    max_sig = maxval(abs(ref(1:n, 1:ntok)))
+    max_err = maxval(abs(got(1:n, 1:ntok) - ref(1:n, 1:ntok)))
+    ne = max_err / max(max_sig, 1.0e-6)
+    write(*, '(a,a,a,es10.3,a,es10.3)') '  ', label, ': max_err=', max_err, '  norm_err=', ne
+    if (ne > tol) then
+      write(*, '(a)') '  FAIL'
+      error stop
+    end if
+  end subroutine
+
+  subroutine test_rms_norm_batch()
+    integer, parameter :: N = 7168, C = 8
+    real(4), device :: d_x(N, C), d_w(N), d_y_ref(N, C), d_y_batch(N, C)
+    real(real32) :: h_ref(N, C), h_batch(N, C), h_x(N, C), h_w(N)
+    integer :: t
+
+    write(*, '(a)') 'test_rms_norm_batch:'
+    call random_number(h_x); h_x = h_x * 2.0 - 1.0
+    call random_number(h_w); h_w = h_w * 0.5 + 0.5
+    d_x = h_x; d_w = h_w
+
+    do t = 1, C
+      call rms_norm_k<<<1, 256>>>(d_x(1,t), d_w, d_y_ref(1,t), N)
+    end do
+    istat = cudaDeviceSynchronize()
+
+    call rms_norm_batch_k<<<C, 256>>>(d_x, d_w, d_y_batch, N, N)
+    istat = cudaDeviceSynchronize()
+
+    h_ref = d_y_ref; h_batch = d_y_batch
+    call check_match('rms_norm C=8', h_ref, h_batch, N, C, 1.0e-6)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine test_silu_mul_batch()
+    integer, parameter :: N = 2048, C = 8
+    real(4), device :: d_gate(N, C), d_up(N, C), d_y_ref(N, C), d_y_batch(N, C)
+    real(real32) :: h_ref(N, C), h_batch(N, C), h_g(N, C), h_u(N, C)
+    integer :: t, blks
+
+    write(*, '(a)') 'test_silu_mul_batch:'
+    call random_number(h_g); h_g = h_g * 4.0 - 2.0
+    call random_number(h_u); h_u = h_u * 2.0 - 1.0
+    d_gate = h_g; d_up = h_u
+    blks = (N + 255) / 256
+
+    do t = 1, C
+      call silu_mul_k<<<blks, 256>>>(d_gate(1,t), d_up(1,t), d_y_ref(1,t), N)
+    end do
+    istat = cudaDeviceSynchronize()
+
+    call silu_mul_batch_k<<<dim3(blks, C, 1), 256>>>(d_gate, d_up, d_y_batch, N, N)
+    istat = cudaDeviceSynchronize()
+
+    h_ref = d_y_ref; h_batch = d_y_batch
+    call check_match('silu_mul C=8', h_ref, h_batch, N, C, 1.0e-6)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine test_vec_iadd_batch()
+    integer, parameter :: N = 7168, C = 4
+    real(4), device :: d_a_ref(N, C), d_a_batch(N, C), d_b(N, C)
+    real(real32) :: h_a(N, C), h_b(N, C), h_ref(N, C), h_batch(N, C)
+    integer :: t, blks
+
+    write(*, '(a)') 'test_vec_iadd_batch:'
+    call random_number(h_a); h_a = h_a * 2.0 - 1.0
+    call random_number(h_b); h_b = h_b * 2.0 - 1.0
+    d_b = h_b
+    blks = (N + 255) / 256
+
+    d_a_ref = h_a
+    do t = 1, C
+      call vec_iadd_k<<<blks, 256>>>(d_a_ref(1,t), d_b(1,t), N)
+    end do
+    istat = cudaDeviceSynchronize()
+
+    d_a_batch = h_a
+    call vec_iadd_batch_k<<<dim3(blks, C, 1), 256>>>(d_a_batch, d_b, N, N)
+    istat = cudaDeviceSynchronize()
+
+    h_ref = d_a_ref; h_batch = d_a_batch
+    call check_match('vec_iadd C=4', h_ref, h_batch, N, C, 1.0e-7)
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine test_kv_store_batch()
+    integer, parameter :: N_CMPR = 512, N_PE = 64, KV_DIM = 576
+    integer, parameter :: C = 4, MAX_CTX = 32
+    real(4), device :: d_cmpr(N_CMPR, C), d_pe(N_PE, C)
+    real(4), device :: d_kv_ref(KV_DIM, MAX_CTX), d_kv_batch(KV_DIM, MAX_CTX)
+    real(real32) :: h_ref(KV_DIM, MAX_CTX), h_batch(KV_DIM, MAX_CTX)
+    real(real32) :: h_cmpr(N_CMPR, C), h_pe(N_PE, C)
+    integer :: t, blks, pos
+
+    write(*, '(a)') 'test_kv_store_batch:'
+    call random_number(h_cmpr); call random_number(h_pe)
+    d_cmpr = h_cmpr; d_pe = h_pe
+    d_kv_ref = 0.0; d_kv_batch = 0.0
+    pos = 5
+    blks = (KV_DIM + 255) / 256
+
+    do t = 1, C
+      call kv_store_k<<<blks, 256>>>(d_cmpr(1,t), d_pe(1,t), &
+           d_kv_ref(1, pos + t), N_CMPR, N_PE)
+    end do
+    istat = cudaDeviceSynchronize()
+
+    call kv_store_batch_k<<<dim3(blks, C, 1), 256>>>( &
+         d_cmpr, d_pe, d_kv_batch, N_CMPR, N_PE, pos, KV_DIM)
+    istat = cudaDeviceSynchronize()
+
+    h_ref = d_kv_ref; h_batch = d_kv_batch
+
+    block
+      real(real32) :: max_err
+      max_err = maxval(abs(h_ref(:, pos+1:pos+C) - h_batch(:, pos+1:pos+C)))
+      write(*, '(a,es10.3)') '  kv_store C=4: max_err=', max_err
+      if (max_err > 0.0) then
+        write(*, '(a)') '  FAIL'
+        error stop
+      end if
+    end block
+    write(*, '(a)') '  PASS'
+  end subroutine
+
+  subroutine bench_rms_norm_batch()
+    integer, parameter :: N = 7168, C = 256
+    real(4), device :: d_x(N, C), d_w(N), d_y(N, C)
+    type(cudaEvent) :: ev1, ev2
+    real(4) :: ms_serial, ms_batch
+    integer :: t, it, n_iters
+    integer(cuda_stream_kind) :: stream
+
+    write(*, '(a)') ''
+    write(*, '(a)') 'bench_rms_norm_batch (N=7168, C=256):'
+
+    d_x = 0.01; d_w = 1.0
+    n_iters = 200
+    istat = cudaStreamCreate(stream)
+    istat = cudaEventCreate(ev1)
+    istat = cudaEventCreate(ev2)
+
+    ! Warmup
+    do t = 1, C
+      call rms_norm_k<<<1, 256, 0, stream>>>(d_x(1,t), d_w, d_y(1,t), N)
+    end do
+    istat = cudaStreamSynchronize(stream)
+
+    ! Serial
+    istat = cudaEventRecord(ev1, stream)
+    do it = 1, n_iters
+      do t = 1, C
+        call rms_norm_k<<<1, 256, 0, stream>>>(d_x(1,t), d_w, d_y(1,t), N)
+      end do
+    end do
+    istat = cudaEventRecord(ev2, stream)
+    istat = cudaStreamSynchronize(stream)
+    istat = cudaEventElapsedTime(ms_serial, ev1, ev2)
+    ms_serial = ms_serial / real(n_iters)
+
+    ! Batch warmup
+    call rms_norm_batch_k<<<C, 256, 0, stream>>>(d_x, d_w, d_y, N, N)
+    istat = cudaStreamSynchronize(stream)
+
+    ! Batch
+    istat = cudaEventRecord(ev1, stream)
+    do it = 1, n_iters
+      call rms_norm_batch_k<<<C, 256, 0, stream>>>(d_x, d_w, d_y, N, N)
+    end do
+    istat = cudaEventRecord(ev2, stream)
+    istat = cudaStreamSynchronize(stream)
+    istat = cudaEventElapsedTime(ms_batch, ev1, ev2)
+    ms_batch = ms_batch / real(n_iters)
+
+    write(*, '(a,f8.3,a,f8.3,a,f6.2,a)') &
+      '  serial 256x: ', ms_serial, ' ms  batch: ', ms_batch, &
+      ' ms  speedup: ', ms_serial / ms_batch, 'x'
+
+    istat = cudaEventDestroy(ev1)
+    istat = cudaEventDestroy(ev2)
+    istat = cudaStreamDestroy(stream)
+  end subroutine
+
+end program test_batch_kernels

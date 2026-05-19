@@ -428,3 +428,306 @@ LB_warp0:
     @%p3 st.global.f32 [%t64+12], %a3;
     exit;
 }
+
+// ============================================================
+// Q8_0 x Q8_1 GEMM -- batch prefill kernel, T_TILE=4.
+// Block: (32, 4) = 128 threads. Grid: (n_rows, 1, 1).
+// Each block handles 1 weight row, produces ntok output values.
+// Inner loop loads weight once per kbx, dp4a against 4 activation
+// columns (register reuse). Outer loop advances by 4 tokens.
+// Output: y[row + tok * nrows] column-major.
+// ============================================================
+.visible .entry q8_gemm_k(
+    .param .b64 p_w,
+    .param .b64 p_q,
+    .param .b64 p_y,
+    .param .b32 p_nb,
+    .param .b32 p_nrows,
+    .param .b32 p_ntok,
+    .param .b32 p_sq
+) {
+    // 4 accumulators x 3 warps x 32 lanes = 384 floats (same as batched GEMV)
+    .shared .align 4 .f32 shG[384];
+
+    .reg .b64 %aw, %aq_base, %ay, %tw, %tq, %t64;
+    .reg .b64 %aq0, %aq1, %aq2, %aq3;
+    .reg .b32 %nb, %nrows, %ntok, %sq, %row, %gt, %wid, %lid, %tok;
+    .reg .b32 %kqs, %kqb, %kbx, %kbx0, %wb, %wo, %qo, %off, %tmp;
+    .reg .b16 %hw, %hq, %lo, %hi;
+    .reg .f32 %dw, %dq, %fsi, %shv, %f1;
+    .reg .f32 %a0, %a1, %a2, %a3;
+    .reg .b32 %v0, %v1, %u0, %u1, %si, %r, %sa;
+    .reg .b32 %ntok_tail;
+    .reg .pred %p, %pt1, %pt2, %pt3;
+
+    ld.param.b64 %aw, [p_w];
+    ld.param.b64 %aq_base, [p_q];
+    ld.param.b64 %ay, [p_y];
+    ld.param.b32 %nb, [p_nb];
+    ld.param.b32 %nrows, [p_nrows];
+    ld.param.b32 %ntok, [p_ntok];
+    ld.param.b32 %sq, [p_sq];
+
+    mov.u32 %row, %ctaid.x;
+    setp.ge.u32 %p, %row, %nrows;
+    @%p exit;
+
+    mov.u32 %wid, %tid.y;
+    mov.u32 %lid, %tid.x;
+    shl.b32 %gt, %wid, 5;
+    add.u32 %gt, %gt, %lid;
+
+    and.b32 %kqs, %gt, 3;
+    shl.b32 %kqs, %kqs, 1;
+    shl.b32 %kqb, %kqs, 2;
+
+    // w_base = row * nb * 34
+    mul.lo.u32 %wb, %nb, 34;
+    mul.lo.u32 %wb, %wb, %row;
+
+    shr.u32 %kbx0, %gt, 2;
+
+    // Token tile loop (step 4)
+    mov.u32 %tok, 0;
+LG_tok:
+    setp.ge.u32 %p, %tok, %ntok;
+    @%p exit;
+
+    // Tail predicates: tok+1 < ntok, tok+2 < ntok, tok+3 < ntok
+    add.u32 %tmp, %tok, 1; setp.lt.u32 %pt1, %tmp, %ntok;
+    add.u32 %tmp, %tok, 2; setp.lt.u32 %pt2, %tmp, %ntok;
+    add.u32 %tmp, %tok, 3; setp.lt.u32 %pt3, %tmp, %ntok;
+
+    // Activation base pointers for 4 tokens
+    mul.lo.u32 %tmp, %tok, %sq;
+    cvt.u64.u32 %aq0, %tmp;
+    add.u64 %aq0, %aq_base, %aq0;
+    add.u32 %tmp, %tmp, %sq;
+    cvt.u64.u32 %aq1, %tmp;
+    add.u64 %aq1, %aq_base, %aq1;
+    add.u32 %tmp, %tmp, %sq;
+    cvt.u64.u32 %aq2, %tmp;
+    add.u64 %aq2, %aq_base, %aq2;
+    add.u32 %tmp, %tmp, %sq;
+    cvt.u64.u32 %aq3, %tmp;
+    add.u64 %aq3, %aq_base, %aq3;
+
+    mov.f32 %a0, 0f00000000;
+    mov.f32 %a1, 0f00000000;
+    mov.f32 %a2, 0f00000000;
+    mov.f32 %a3, 0f00000000;
+    mov.u32 %kbx, %kbx0;
+
+LG_kbx:
+    setp.ge.u32 %p, %kbx, %nb;
+    @%p bra LG_reduce;
+
+    mul.lo.u32 %wo, %kbx, 34;
+    add.u32 %wo, %wo, %wb;
+    mul.lo.u32 %qo, %kbx, 36;
+
+    // Load Q8_0 weight ONCE per kbx (register reuse across 4 tokens)
+    cvt.u64.u32 %tw, %wo;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %hw, [%tw];
+    cvt.f32.f16 %dw, %hw;
+
+    add.u32 %off, %wo, 2;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tw, %off;
+    add.u64 %tw, %aw, %tw;
+    ld.global.u16 %lo, [%tw];
+    ld.global.u16 %hi, [%tw+2];
+    cvt.u32.u16 %v0, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v0, %v0, %tmp;
+    ld.global.u16 %lo, [%tw+4];
+    ld.global.u16 %hi, [%tw+6];
+    cvt.u32.u16 %v1, %lo;
+    cvt.u32.u16 %tmp, %hi;
+    shl.b32 %tmp, %tmp, 16;
+    or.b32 %v1, %v1, %tmp;
+
+    // --- Token 0 ---
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq0, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq0, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a0, %fsi, %dq, %a0;
+
+    // --- Token 1 (predicated) ---
+    @!%pt1 bra LG_skip1;
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq1, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq1, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a1, %fsi, %dq, %a1;
+LG_skip1:
+
+    // --- Token 2 (predicated) ---
+    @!%pt2 bra LG_skip2;
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq2, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq2, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a2, %fsi, %dq, %a2;
+LG_skip2:
+
+    // --- Token 3 (predicated) ---
+    @!%pt3 bra LG_skip3;
+    cvt.u64.u32 %tq, %qo;
+    add.u64 %tq, %aq3, %tq;
+    ld.global.u16 %hq, [%tq];
+    cvt.f32.f16 %dq, %hq;
+    add.u32 %off, %qo, 4;
+    add.u32 %off, %off, %kqb;
+    cvt.u64.u32 %tq, %off;
+    add.u64 %tq, %aq3, %tq;
+    ld.global.b32 %u0, [%tq];
+    ld.global.b32 %u1, [%tq+4];
+    mov.b32 %si, 0;
+    dp4a.s32.s32 %si, %v0, %u0, %si;
+    dp4a.s32.s32 %si, %v1, %u1, %si;
+    cvt.rn.f32.s32 %fsi, %si;
+    mul.f32 %fsi, %fsi, %dw;
+    fma.rn.f32 %a3, %fsi, %dq, %a3;
+LG_skip3:
+
+    add.u32 %kbx, %kbx, 32;
+    bra LG_kbx;
+
+LG_reduce:
+    // Warps 1-3: write 4 accumulators to shared (same layout as batched GEMV)
+    setp.eq.u32 %p, %wid, 0;
+    @%p bra LG_warp0;
+    add.u32 %tmp, %wid, -1;
+    shl.b32 %tmp, %tmp, 7;     // (w-1) * 128
+    add.u32 %tmp, %tmp, %lid;
+    shl.b32 %sa, %tmp, 2;
+    mov.u32 %tmp, shG;
+    add.u32 %sa, %tmp, %sa;
+    st.shared.f32 [%sa],      %a0;
+    st.shared.f32 [%sa+128],  %a1;
+    st.shared.f32 [%sa+256],  %a2;
+    st.shared.f32 [%sa+384],  %a3;
+
+LG_warp0:
+    bar.sync 0;
+
+    setp.ne.u32 %p, %wid, 0;
+    @%p bra LG_tok_next;
+
+    // Sum warps 1-3 partials for all 4 accumulators
+    shl.b32 %tmp, %lid, 2;
+    mov.u32 %sa, shG;
+    add.u32 %sa, %sa, %tmp;
+
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+    add.u32 %sa, %sa, 512;
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+    add.u32 %sa, %sa, 512;
+    ld.shared.f32 %shv, [%sa];       add.f32 %a0, %a0, %shv;
+    ld.shared.f32 %shv, [%sa+128];   add.f32 %a1, %a1, %shv;
+    ld.shared.f32 %shv, [%sa+256];   add.f32 %a2, %a2, %shv;
+    ld.shared.f32 %shv, [%sa+384];   add.f32 %a3, %a3, %shv;
+
+    // Butterfly reduce all 4
+    shfl.sync.bfly.b32 %f1, %a0, 16, 31, 0xFFFFFFFF; add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 16, 31, 0xFFFFFFFF; add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 16, 31, 0xFFFFFFFF; add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 16, 31, 0xFFFFFFFF; add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 8, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 8, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 8, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 8, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 4, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 4, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 4, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 4, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 2, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 2, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 2, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 2, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+    shfl.sync.bfly.b32 %f1, %a0, 1, 31, 0xFFFFFFFF;  add.f32 %a0, %a0, %f1;
+    shfl.sync.bfly.b32 %f1, %a1, 1, 31, 0xFFFFFFFF;  add.f32 %a1, %a1, %f1;
+    shfl.sync.bfly.b32 %f1, %a2, 1, 31, 0xFFFFFFFF;  add.f32 %a2, %a2, %f1;
+    shfl.sync.bfly.b32 %f1, %a3, 1, 31, 0xFFFFFFFF;  add.f32 %a3, %a3, %f1;
+
+    // Lane 0: write 4 outputs y[row + (tok+t)*nrows]
+    setp.ne.u32 %p, %lid, 0;
+    @%p bra LG_tok_next;
+
+    mul.lo.u32 %tmp, %tok, %nrows;
+    add.u32 %tmp, %tmp, %row;
+    cvt.u64.u32 %t64, %tmp;
+    shl.b64 %t64, %t64, 2;
+    add.u64 %t64, %ay, %t64;
+    st.global.f32 [%t64], %a0;
+
+    @!%pt1 bra LG_tok_next;
+    cvt.u64.u32 %t64, %nrows;
+    shl.b64 %t64, %t64, 2;     // nrows * 4 bytes
+    add.u64 %tw, %t64, %t64;   // reuse %tw as temp for 2*stride
+    add.u64 %tq, %tw, %t64;    // 3*stride
+
+    mul.lo.u32 %tmp, %tok, %nrows;
+    add.u32 %tmp, %tmp, %row;
+    cvt.u64.u32 %aq0, %tmp;    // reuse %aq0 as base offset
+    shl.b64 %aq0, %aq0, 2;
+    add.u64 %aq0, %ay, %aq0;
+
+    st.global.f32 [%aq0], %a0;
+    add.u64 %aq1, %aq0, %t64;
+    st.global.f32 [%aq1], %a1;
+    @!%pt2 bra LG_tok_next;
+    add.u64 %aq2, %aq0, %tw;
+    st.global.f32 [%aq2], %a2;
+    @!%pt3 bra LG_tok_next;
+    add.u64 %aq3, %aq0, %tq;
+    st.global.f32 [%aq3], %a3;
+
+LG_tok_next:
+    bar.sync 0;
+    add.u32 %tok, %tok, 4;
+    bra LG_tok;
+}
