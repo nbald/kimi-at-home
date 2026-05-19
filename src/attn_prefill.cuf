@@ -1,0 +1,236 @@
+module attn_prefill
+  use cudafor
+  use cublas_v2
+  use cuda_checks, only: cuda_check, cuda_check_last
+  implicit none
+  private
+
+  public :: prefill_attn_chunked
+
+  integer, parameter :: CHUNK_KV = 4096
+
+contains
+
+  ! Online softmax init: O_acc = 0, l_acc = 0, m_acc = -inf
+  ! O_acc layout: (D * n_head, C) interleaved. l/m layout: (n_head, C).
+  ! Grid: (C * n_head). Each block inits one (head, token) pair.
+  attributes(global) subroutine k_softmax_init(O_acc, l_acc, m_acc, n_head, C, D)
+    real(4), intent(out) :: O_acc(*), l_acc(*), m_acc(*)
+    integer, value :: n_head, C, D
+    integer :: idx, h, t, d_i, o_base, lm_idx
+    idx = blockIdx%x
+    if (idx > C * n_head) return
+    h = mod(idx - 1, n_head)       ! 0-indexed head
+    t = (idx - 1) / n_head         ! 0-indexed token
+    lm_idx = t * n_head + h + 1
+    if (threadIdx%x == 1) then
+      l_acc(lm_idx) = 0.0
+      m_acc(lm_idx) = -1.0e30
+    end if
+    o_base = t * D * n_head + h * D
+    d_i = threadIdx%x
+    do while (d_i <= D)
+      O_acc(o_base + d_i) = 0.0
+      d_i = d_i + blockDim%x
+    end do
+  end subroutine
+
+  ! Online softmax update for one head.
+  ! S_chunk: (chunk_len, C) scores for this head (cuBLAS output).
+  ! O_acc: interleaved (D * n_head, C), this kernel updates head h's slice.
+  ! l_acc/m_acc: (n_head, C), index for head h token t = t*n_head+h+1.
+  attributes(global) subroutine k_softmax_update( &
+       S_chunk, O_acc, l_acc, m_acc, &
+       chunk_len, C, D, n_head, head, kv_start, n_ctx_base, scale)
+    real(4), intent(inout) :: S_chunk(*)  ! (chunk_len, C) for this head
+    real(4), intent(inout) :: O_acc(*)    ! (D * n_head, C) interleaved
+    real(4), intent(inout) :: l_acc(*)    ! (n_head, C)
+    real(4), intent(inout) :: m_acc(*)    ! (n_head, C)
+    integer, value :: chunk_len, C, D, n_head, head, kv_start, n_ctx_base
+    real(4), value :: scale
+
+    integer :: t, j, s_off, lm_idx, o_base
+    real(4) :: m_old, m_chunk, m_new, alpha_r, beta_r, val, l_chunk, pval
+
+    t = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (t > C) return
+
+    s_off = (t - 1) * chunk_len
+    lm_idx = (t - 1) * n_head + head + 1   ! head is 0-indexed
+    o_base = (t - 1) * D * n_head + head * D
+
+    m_chunk = -1.0e30
+    do j = 1, chunk_len
+      if (kv_start + j - 1 < n_ctx_base + t) then
+        val = S_chunk(s_off + j) * scale
+        if (val > m_chunk) m_chunk = val
+      end if
+    end do
+
+    m_old = m_acc(lm_idx)
+    m_new = max(m_old, m_chunk)
+    if (m_old > -1.0e29) then
+      alpha_r = exp(m_old - m_new)
+    else
+      alpha_r = 0.0
+    end if
+    beta_r = exp(m_chunk - m_new)
+
+    l_chunk = 0.0
+    do j = 1, chunk_len
+      if (kv_start + j - 1 < n_ctx_base + t) then
+        val = S_chunk(s_off + j) * scale
+        pval = beta_r * exp(val - m_chunk)
+        S_chunk(s_off + j) = pval
+        l_chunk = l_chunk + pval
+      else
+        S_chunk(s_off + j) = 0.0
+      end if
+    end do
+
+    l_acc(lm_idx) = alpha_r * l_acc(lm_idx) + l_chunk
+    m_acc(lm_idx) = m_new
+
+    do j = 1, D
+      O_acc(o_base + j) = O_acc(o_base + j) * alpha_r
+    end do
+  end subroutine
+
+  ! Finalize: V_out = O_acc / l_acc. Both in interleaved (D*n_head, C) layout.
+  ! Grid: (C * n_head). Each block handles one (head, token).
+  attributes(global) subroutine k_softmax_finalize(O_acc, l_acc, V_out, n_head, C, D)
+    real(4), intent(in) :: O_acc(*), l_acc(*)
+    real(4), intent(out) :: V_out(*)
+    integer, value :: n_head, C, D
+    integer :: idx, h, t, o_base, lm_idx, d_i
+    real(4) :: inv_l
+    idx = blockIdx%x
+    if (idx > C * n_head) return
+    h = mod(idx - 1, n_head)
+    t = (idx - 1) / n_head
+    lm_idx = t * n_head + h + 1
+    o_base = t * D * n_head + h * D
+    inv_l = 1.0 / max(l_acc(lm_idx), 1.0e-30)
+    d_i = threadIdx%x
+    do while (d_i <= D)
+      V_out(o_base + d_i) = O_acc(o_base + d_i) * inv_l
+      d_i = d_i + blockDim%x
+    end do
+  end subroutine
+
+  ! Chunked MLA prefill attention using cuBLAS SGEMM.
+  ! Q_abs: (D_NOPE, C, n_head) absorbed Q per head — device
+  ! Q_pe:  (D_ROPE, C, n_head) rope Q per head — device
+  ! KV:    (kv_dim, max_ctx) F32 KV cache — device, column-major
+  ! V_out: (D_NOPE, C, n_head) output — device
+  ! n_ctx_base: number of KV positions from previous chunks (0-indexed)
+  ! n_tokens: C tokens in this chunk
+  ! Processing: for each KV chunk of size B:
+  !   score = Q_abs @ K_nope^T + Q_pe @ K_rope^T  (cuBLAS batched)
+  !   online softmax update (custom kernel, per-head)
+  !   O_acc += P @ V  (cuBLAS batched)
+  subroutine prefill_attn_chunked(handle, stream, &
+       d_q_abs, d_q_pe, d_kv, d_v_out, &
+       n_ctx_base, n_tokens, kv_dim, n_head, scale, &
+       d_nope, d_rope)
+    type(cublasHandle), intent(in) :: handle
+    integer(cuda_stream_kind), intent(in) :: stream
+    real(4), device, intent(in) :: d_q_abs(*)   ! (d_nope * n_head * n_tokens)
+    real(4), device, intent(in) :: d_q_pe(*)    ! (d_rope * n_head * n_tokens)
+    real(4), device, intent(in) :: d_kv(*)      ! (kv_dim, max_ctx)
+    real(4), device, intent(out) :: d_v_out(*)  ! (d_nope * n_head * n_tokens)
+    integer, intent(in) :: n_ctx_base, n_tokens, kv_dim, n_head
+    real(4), intent(in) :: scale
+    integer, intent(in) :: d_nope, d_rope
+
+    integer :: n_ctx_total, kv_start, chunk_len, h, istat
+    integer :: C, S, D
+    real(4) :: alpha, beta
+
+    ! Scratch buffers (persistent across calls via save)
+    real(4), device, allocatable, save :: d_O_acc(:), d_l_acc(:), d_m_acc(:)
+    real(4), device, allocatable, save :: d_S(:)
+    integer, save :: alloc_C = 0, alloc_heads = 0, alloc_chunk = 0, alloc_D = 0
+
+    C = n_tokens
+    D = d_nope
+    n_ctx_total = n_ctx_base + n_tokens
+
+    ! Ensure scratch buffers are large enough
+    if (C > alloc_C .or. n_head > alloc_heads .or. &
+        CHUNK_KV > alloc_chunk .or. D > alloc_D) then
+      if (allocated(d_O_acc)) deallocate(d_O_acc)
+      if (allocated(d_l_acc)) deallocate(d_l_acc)
+      if (allocated(d_m_acc)) deallocate(d_m_acc)
+      if (allocated(d_S))     deallocate(d_S)
+      allocate(d_O_acc(D * C * n_head))
+      allocate(d_l_acc(C * n_head))
+      allocate(d_m_acc(C * n_head))
+      allocate(d_S(CHUNK_KV * C * n_head))
+      alloc_C = C; alloc_heads = n_head; alloc_chunk = CHUNK_KV; alloc_D = D
+    end if
+
+    ! Init accumulators (interleaved layout)
+    call k_softmax_init<<<C * n_head, 256, 0, stream>>>(d_O_acc, d_l_acc, d_m_acc, n_head, C, D)
+    call cuda_check_last('prefill softmax init')
+
+    ! Loop over KV chunks
+    do kv_start = 0, n_ctx_total - 1, CHUNK_KV
+      chunk_len = min(CHUNK_KV, n_ctx_total - kv_start)
+      S = chunk_len
+
+      ! Q_abs @ K_nope^T → S_chunk
+      ! Q_abs layout: (D_NOPE, C, n_head), stride per head = D_NOPE * C
+      ! K_nope: first D_NOPE elements of each KV column, stride = kv_dim
+      ! K starts at d_kv + kv_start * kv_dim (0-indexed)
+      ! SGEMM: op(K)=T means K^T. A=K(D_NOPE, S), B=Q(D_NOPE, C), C_out=S(S, C)
+      ! Result: S(S, C) = K^T @ Q = (D_NOPE, S)^T @ (D_NOPE, C) → (S, C)
+      ! Q_abs layout: (d_nope * n_head, C) column-major in Fortran.
+      ! For head h, token t: element at flat index (t-1)*(d_nope*n_head) + h*d_nope.
+      ! cuBLAS sees B_h as (ldb=d_nope*n_head, C) starting at offset h*d_nope.
+      ! strideB between heads = d_nope elements.
+      alpha = 1.0; beta = 0.0
+      istat = cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, &
+           S, C, d_nope, alpha, &
+           d_kv(kv_start * kv_dim + 1), kv_dim, 0_8, &
+           d_q_abs, d_nope * n_head, int(d_nope, 8), &
+           beta, d_S, S, int(S * C, 8), n_head)
+
+      ! Q_pe layout: (d_rope * n_head, C), same pattern.
+      alpha = 1.0; beta = 1.0
+      istat = cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, &
+           S, C, d_rope, alpha, &
+           d_kv(kv_start * kv_dim + d_nope + 1), kv_dim, 0_8, &
+           d_q_pe, d_rope * n_head, int(d_rope, 8), &
+           beta, d_S, S, int(S * C, 8), n_head)
+
+      ! Online softmax update (per head, C threads per head)
+      do h = 0, n_head - 1
+        call k_softmax_update<<<(C + 255) / 256, min(C, 256), 0, stream>>>( &
+             d_S(h * S * C + 1), &
+             d_O_acc, d_l_acc, d_m_acc, &
+             S, C, D, n_head, h, kv_start, n_ctx_base, scale)
+      end do
+      call cuda_check_last('prefill softmax update')
+
+      ! P @ V → accumulate into O_acc
+      ! P = S_chunk after softmax (S, C) per head
+      ! V = K[0:D_NOPE] (same as K_nope, shape D_NOPE × chunk_len, stride kv_dim)
+      ! O_acc += V @ P = (D_NOPE, S) @ (S, C) → (D_NOPE, C) per head
+      ! P@V: V has same layout as K_nope (d_nope rows, lda=kv_dim, broadcast).
+      ! O_acc layout: (d_nope * n_head, C), ldc = d_nope * n_head, strideC = d_nope.
+      alpha = 1.0; beta = 1.0
+      istat = cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, &
+           D, C, S, alpha, &
+           d_kv(kv_start * kv_dim + 1), kv_dim, 0_8, &
+           d_S, S, int(S * C, 8), &
+           beta, d_O_acc, D * n_head, int(D, 8), n_head)
+    end do
+
+    ! Finalize: V_out = O_acc / l_acc (interleaved layout)
+    call k_softmax_finalize<<<C * n_head, 256, 0, stream>>>( &
+         d_O_acc, d_l_acc, d_v_out, n_head, C, D)
+    call cuda_check_last('prefill softmax finalize')
+  end subroutine
+
+end module attn_prefill

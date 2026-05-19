@@ -306,6 +306,16 @@ $(BUILDDIR)/test_batch_kernels: $(BUILDDIR)/cuda_checks.o \
                                 $(TESTDIR)/test_batch_kernels.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 
+$(BUILDDIR)/attn_prefill.o: $(SRCDIR)/attn_prefill.cuf $(BUILDDIR)/cuda_checks.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
+
+$(BUILDDIR)/test_attn_prefill: $(BUILDDIR)/utils.o $(BUILDDIR)/cuda_checks.o \
+                                $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                                $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/attn_prefill.o \
+                                $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                                $(TESTDIR)/test_attn_prefill.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -cudalib=cublas $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_attn_batch: $(BUILDDIR)/utils.o $(BUILDDIR)/cuda_checks.o \
                               $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
                               $(BUILDDIR)/gpu_launch.o \
