@@ -33,6 +33,7 @@ module gguf
     character(len=:), allocatable :: val_str
     integer(4) :: arr_type = -1
     integer(8) :: arr_n = 0
+    integer(8) :: arr_data_off = 0
   end type
 
   type, public :: gguf_tensor_t
@@ -56,6 +57,7 @@ module gguf
   end type
 
   public :: gguf_load, gguf_unload, gguf_find_key, gguf_tensor_ptr
+  public :: gguf_read_str_array
 
 contains
 
@@ -565,6 +567,7 @@ contains
       if (.not. ok .or. kv%arr_n < 0 .or. .not. is_valid_array_type(kv%arr_type)) then
         ok = .false.; return
       end if
+      kv%arr_data_off = off
       call skip_arr_data(base, off, file_size, kv%arr_type, kv%arr_n, ok)
     case (10, 11)
       call read_i64(base, off, file_size, kv%val_u64, ok)
@@ -623,6 +626,57 @@ contains
     case default
       ok = .false.
     end select
+  end subroutine
+
+  subroutine gguf_read_str_array(gf, kv_idx, buf, offsets, lengths, nstr, ok)
+    type(gguf_file_t), intent(in) :: gf
+    integer, intent(in) :: kv_idx
+    character(len=1), allocatable, intent(out) :: buf(:)
+    integer, allocatable, intent(out) :: offsets(:), lengths(:)
+    integer, intent(out) :: nstr
+    logical, intent(out) :: ok
+
+    integer(8) :: off, slen, total, i, j
+    type(c_ptr) :: base
+    character(kind=c_char), pointer :: cp(:)
+
+    ok = .false.; nstr = 0
+    if (kv_idx < 1 .or. kv_idx > int(gf%n_kv)) return
+    if (gf%kvs(kv_idx)%arr_type /= GGUF_TYPE_STRING) return
+
+    nstr = int(gf%kvs(kv_idx)%arr_n)
+    if (nstr <= 0) then; nstr = 0; return; end if
+    base = gf%mm%ptr
+    allocate(offsets(nstr), lengths(nstr))
+
+    ok = .true.
+    off = gf%kvs(kv_idx)%arr_data_off
+    total = 0
+    do i = 1, nstr
+      call read_i64(base, off, gf%file_size, slen, ok)
+      if (.not. ok .or. slen < 0 .or. slen > GGUF_MAX_STRING_BYTES) then
+        ok = .false.; return
+      end if
+      offsets(int(i)) = int(total) + 1
+      lengths(int(i)) = int(slen)
+      total = total + slen
+      off = off + slen
+    end do
+
+    allocate(buf(int(total)))
+    off = gf%kvs(kv_idx)%arr_data_off
+    j = 1
+    do i = 1, nstr
+      call read_i64(base, off, gf%file_size, slen, ok)
+      if (.not. ok) return
+      if (slen > 0) then
+        call c_f_pointer(c_ptr_offset(base, off), cp, [int(slen)])
+        buf(int(j):int(j + slen - 1)) = cp(1:int(slen))
+        j = j + slen
+      end if
+      off = off + slen
+    end do
+    ok = .true.
   end subroutine
 
 end module gguf

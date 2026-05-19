@@ -9,6 +9,7 @@ program test_decode
   use iso_fortran_env, only: int8, int64, real32
   use model, only: model_t, model_params_t, model_load, model_load_params, model_unload
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, engine_generate
+  use sampling, only: sampling_params_t, sampling_init
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free
   use moe, only: moe_config_t, moe_config_init
   use worker, only: worker_state_t, worker_init, worker_loop
@@ -37,6 +38,11 @@ program test_decode
   logical :: token_id_seen = .false.
   logical :: n_total_seen = .false.
   logical :: generate_seen = .false.
+  real(real32) :: cfg_temperature = 0.0
+  real(real32) :: cfg_top_p = 1.0
+  integer :: cfg_top_k_samp = 0
+  integer :: cfg_seed = -1
+  type(sampling_params_t) :: samp_params
   logical :: cfg_ok
   character(len=160) :: cfg_reason
 
@@ -142,6 +148,33 @@ contains
         forced_seen = .true.
         call parse_token_list(forced_str, forced_ids, n_forced, '--teacher-forcing')
         i = i + 2
+      else if (arg == '--temperature' .or. arg == '--temp') then
+        call get_required_value(i, arg, val)
+        read(val, *, err=81) cfg_temperature
+        if (cfg_temperature < 0.0) call fatal('--temperature must be non-negative')
+        i = i + 2
+        goto 82
+   81   call fatal('invalid float for --temperature: '//trim(val))
+   82   continue
+      else if (arg == '--top-p') then
+        call get_required_value(i, arg, val)
+        read(val, *, err=83) cfg_top_p
+        if (cfg_top_p <= 0.0 .or. cfg_top_p > 1.0) call fatal('--top-p must be in (0, 1]')
+        i = i + 2
+        goto 84
+   83   call fatal('invalid float for --top-p: '//trim(val))
+   84   continue
+      else if (arg == '--top-k') then
+        call get_required_value(i, arg, val)
+        if (.not. parse_integer_token(val, cfg_top_k_samp)) &
+          call fatal('invalid integer for --top-k: '//trim(val))
+        if (cfg_top_k_samp < 0) call fatal('--top-k must be non-negative')
+        i = i + 2
+      else if (arg == '--seed') then
+        call get_required_value(i, arg, val)
+        if (.not. parse_integer_token(val, cfg_seed)) &
+          call fatal('invalid integer for --seed: '//trim(val))
+        i = i + 2
       else if (arg == '--jsonl') then
         jsonl_seen = .true.
         i = i + 1
@@ -176,12 +209,18 @@ contains
     call shmem_barrier_all()
     write(*,'(a)') '  all ready'; flush(6)
 
+    call sampling_init(samp_params, cfg_temperature, cfg_top_p, cfg_top_k_samp, cfg_seed)
+    if (cfg_temperature > 0.0) then
+      write(*,'(a,f6.3,a,f6.3,a,i0,a,i0)') '  sampling: temp=', cfg_temperature, &
+           ' top_p=', cfg_top_p, ' top_k=', cfg_top_k_samp, ' seed=', cfg_seed
+    end if
+
     if (forced_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen)
+           forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen, samp=samp_params)
     else
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           jsonl=jsonl_seen)
+           jsonl=jsonl_seen, samp=samp_params)
     end if
     call engine_free(eng)
   end subroutine
@@ -334,8 +373,19 @@ contains
   end function
 
   subroutine usage()
-    if (me == 0) write(*,'(a)') &
-      'Usage: test_decode <shard-1.gguf> [--n-total N] [--generate N] [--prompt id,id,...] [--teacher-forcing id,id,...] [--jsonl] [token_id]'
+    if (me == 0) then
+      write(*,'(a)') 'Usage: test_decode <shard-1.gguf> [options] [token_id]'
+      write(*,'(a)') 'Options:'
+      write(*,'(a)') '  --prompt id,id,...      Comma-separated token IDs'
+      write(*,'(a)') '  --generate N            Number of tokens to generate'
+      write(*,'(a)') '  --temperature F         Sampling temperature (0=greedy)'
+      write(*,'(a)') '  --top-p F               Nucleus sampling threshold (0,1]'
+      write(*,'(a)') '  --top-k N               Top-k sampling (0=disabled)'
+      write(*,'(a)') '  --seed N                Random seed (-1=random)'
+      write(*,'(a)') '  --teacher-forcing ids   Forced token IDs during generation'
+      write(*,'(a)') '  --n-total N             Expert placement (default: 86)'
+      write(*,'(a)') '  --jsonl                 Emit JSONL logprob lines'
+    end if
   end subroutine
 
   subroutine fatal(msg)
