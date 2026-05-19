@@ -1,6 +1,6 @@
 module dispatch
   use iso_c_binding
-  use iso_fortran_env, only: error_unit, int32, real32
+  use iso_fortran_env, only: error_unit, int32, int64, real32, real64
   use shmem
   use moe, only: moe_config_t, moe_partition_routes
   implicit none
@@ -10,6 +10,7 @@ module dispatch
   integer, public, parameter :: SHMEM_CMP_GE = 5
   integer, public, parameter :: CACHE_HEADER_SIZE = 64
   integer, public, parameter :: CACHE_MAGIC = int(Z'454D494B')
+  integer, public, parameter :: DISPATCH_WAIT_DEFAULT_TIMEOUT_MS = 30000
 
   type, public :: dispatch_t
     integer(c_int), contiguous, pointer :: req_flag(:) => null(), req_nsel(:) => null()
@@ -210,16 +211,100 @@ contains
     call shmem_quiet()
   end subroutine
 
-  subroutine dispatch_wait(d)
+  subroutine dispatch_wait(d, timeout_ms, ok)
     type(dispatch_t), intent(in) :: d
-    integer :: ww
+    integer, intent(in), optional :: timeout_ms
+    logical, intent(out), optional :: ok
+    integer :: ww, limit_ms
+    integer(int64) :: spin_count
     integer(c_int32_t), pointer :: rflag_w(:)
+    integer(c_int32_t) :: target
+    integer(c_int) :: ready
+    integer(int64) :: start_count, count_rate
+    real(real64) :: elapsed_ms
+
+    if (present(ok)) ok = .true.
+    limit_ms = DISPATCH_WAIT_DEFAULT_TIMEOUT_MS
+    if (present(timeout_ms)) limit_ms = timeout_ms
+    if (limit_ms <= 0) then
+      call report_invalid_timeout(limit_ms)
+      if (present(ok)) then
+        ok = .false.
+        return
+      end if
+      error stop 'dispatch_wait invalid timeout'
+    end if
+
+    call system_clock(start_count, count_rate)
+    target = int(d%global_layer, c_int32_t)
     do ww = 1, d%n_workers
       call c_f_pointer(d%rflag_w_cps(ww), rflag_w, [1])
-      call shmem_int32_wait_until(rflag_w(1), SHMEM_CMP_GE, &
-           int(d%global_layer, c_int32_t))
+      spin_count = 0
+      do
+        ready = shmem_int32_test(rflag_w(1), SHMEM_CMP_GE, target)
+        if (ready /= 0) exit
+        spin_count = spin_count + 1
+        if (mod(spin_count, 1024_int64) /= 0_int64) cycle
+        if (dispatch_wait_expired(start_count, count_rate, limit_ms, elapsed_ms)) then
+          call report_dispatch_timeout(d, ww, rflag_w(1), target, elapsed_ms, limit_ms)
+          if (present(ok)) then
+            ok = .false.
+            return
+          end if
+          error stop 'dispatch_wait timeout'
+        end if
+      end do
     end do
     call shmem_quiet()
+  end subroutine
+
+  logical function dispatch_wait_expired(start_count, count_rate, timeout_ms, elapsed_ms) result(expired)
+    integer(int64), intent(in) :: start_count, count_rate
+    integer, intent(in) :: timeout_ms
+    real(real64), intent(out) :: elapsed_ms
+    integer(int64) :: now_count
+
+    if (count_rate <= 0_int64) then
+      elapsed_ms = 0.0_real64
+      expired = .false.
+      return
+    end if
+
+    call system_clock(now_count)
+    elapsed_ms = 1000.0_real64 * real(now_count - start_count, real64) / &
+         real(count_rate, real64)
+    expired = elapsed_ms >= real(timeout_ms, real64)
+  end function
+
+  subroutine report_invalid_timeout(timeout_ms)
+    integer, intent(in) :: timeout_ms
+    if (shmem_my_pe() == 0) then
+      write(error_unit, '(a,i0,a)') &
+           'dispatch_wait: timeout_ms=', timeout_ms, ' must be positive.'
+    end if
+  end subroutine
+
+  subroutine report_dispatch_timeout(d, worker_id, observed, target, elapsed_ms, timeout_ms)
+    type(dispatch_t), intent(in) :: d
+    integer, intent(in) :: worker_id, timeout_ms
+    integer(c_int32_t), intent(in) :: observed, target
+    real(real64), intent(in) :: elapsed_ms
+    integer :: ww
+
+    write(error_unit, '(a,i0,a,f0.1,a,i0,a)') &
+         'dispatch_wait: timeout waiting for worker PE ', worker_id, &
+         ' after ', elapsed_ms, ' ms (limit ', timeout_ms, ' ms).'
+    write(error_unit, '(a,i0,a,i0,a,i0,a,i0)') &
+         'dispatch_wait: expected response flag >= ', target, &
+         ', observed ', observed, ', global_layer ', d%global_layer, &
+         ', n_workers ', d%n_workers
+    write(error_unit, '(a)', advance='no') 'dispatch_wait: response flags:'
+    do ww = 1, d%n_workers
+      write(error_unit, '(1x,i0)', advance='no') d%resp_flags(ww)
+    end do
+    write(error_unit, *)
+    write(error_unit, '(a)') &
+         'dispatch_wait: worker may have crashed or stopped before publishing its response flag.'
   end subroutine
 
   subroutine dispatch_shutdown(d)

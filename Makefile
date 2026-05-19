@@ -52,7 +52,8 @@ all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
      $(BUILDDIR)/test_engine_cache \
-     $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_zero_worker \
+     $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
+     $(BUILDDIR)/test_dispatch_zero_worker \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
 
 dirs:
@@ -165,6 +166,11 @@ $(BUILDDIR)/test_engine_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
 $(BUILDDIR)/test_dispatch_init: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
                                 $(BUILDDIR)/dispatch.o \
                                 $(TESTDIR)/test_dispatch_init.f90 | dirs
+	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
+
+$(BUILDDIR)/test_dispatch_timeout: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
+                                   $(BUILDDIR)/dispatch.o \
+                                   $(TESTDIR)/test_dispatch_timeout.f90 | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $^ -o $@ $(OSHLIBS)
 
 $(BUILDDIR)/test_dispatch_zero_worker: $(BUILDDIR)/fmmap.o \
@@ -314,8 +320,10 @@ test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_quant $(BUIL
 	$(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 	$(BUILDDIR)/test_worker $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
 
-test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_zero_worker
+test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
+               $(BUILDDIR)/test_dispatch_zero_worker
 	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_init
+	$(OSHRUN) -np 2 $(BUILDDIR)/test_dispatch_timeout
 	$(OSHRUN) -np 3 $(BUILDDIR)/test_dispatch_zero_worker
 	@set +e; \
 	  $(OSHRUN) -np 1 $(BUILDDIR)/test_dispatch_init too_many_workers > $(BUILDDIR)/test_dispatch_init.invalid.log 2>&1; \
