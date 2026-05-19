@@ -181,15 +181,16 @@ contains
 
   ! --- Batch RMSNorm: grid (C, 1, 1), block 256 ---
   ! x(n, C) column-major, w(n) shared, y(n, C) column-major.
-  attributes(global) subroutine rms_norm_batch_k(x, w, y, n, stride)
+  attributes(global) subroutine rms_norm_batch_k(x, w, y, n, in_stride, out_stride)
     real(4), intent(in)  :: x(*), w(*)
     real(4), intent(out) :: y(*)
-    integer, value :: n, stride
+    integer, value :: n, in_stride, out_stride
     real(4), shared :: ss(256)
-    integer :: tid, i, half, base
+    integer :: tid, i, half, base, obase
     real(4) :: acc, sc
 
-    base = (blockIdx%x - 1) * stride
+    base = (blockIdx%x - 1) * in_stride
+    obase = (blockIdx%x - 1) * out_stride
     tid = threadIdx%x
     acc = 0.0
     do i = tid, n, 256
@@ -211,7 +212,7 @@ contains
     call syncthreads()
 
     do i = tid, n, 256
-      y(base + i) = x(base + i) * sc * w(i)
+      y(obase + i) = x(base + i) * sc * w(i)
     end do
   end subroutine
 

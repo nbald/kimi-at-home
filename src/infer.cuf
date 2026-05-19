@@ -772,6 +772,7 @@ contains
         rc = cudaMemcpy(d_hidden(t*eng%n_embd+1), eng%d_ping, &
              eng%n_embd, cudaMemcpyDeviceToDevice)
       end do
+
     end do
 
     ! Copy last token's hidden state to eng%d_ping for lm_head
@@ -841,6 +842,7 @@ contains
       else
         call engine_merge_moe_layer(eng, disp, eng%d_pong, il, pos)
       end if
+
     end do
   end subroutine
 
