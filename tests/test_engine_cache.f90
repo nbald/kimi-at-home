@@ -60,6 +60,32 @@ program test_engine_cache
   call assert_contains(reason, 'layout_hash', 'bad layout hash reason')
 
   call kimi26_params(params)
+  call engine_cache_layout_from_params(params, layout, ok, reason)
+  call engine_cache_fill_header(layout, words, .true.)
+  params%gguf_hash = params%gguf_hash + 1_int64
+  call engine_cache_layout_from_params(params, other, ok, reason)
+  call assert_true(ok, 'model-hash alternate layout should be valid')
+  call assert_true(engine_cache_hash(other) == engine_cache_hash(layout), &
+       'layout hash should not change when only GGUF identity changes')
+  call assert_false(engine_cache_validate_header(words, other%total_bytes, other, reason), &
+       'header from one GGUF identity must fail for another')
+  call assert_contains(reason, 'model_hash', 'bad model hash reason')
+
+  call kimi26_params(params)
+  call engine_cache_layout_from_params(params, layout, ok, reason)
+  call engine_cache_fill_header(layout, words, .true.)
+  params%vocab_size = params%vocab_size + 1
+  call engine_cache_layout_from_params(params, other, ok, reason)
+  call assert_true(ok, 'config-hash alternate layout should be valid')
+  call assert_true(engine_cache_hash(other) == engine_cache_hash(layout), &
+       'layout hash should not change when only non-layout config changes')
+  call assert_true(other%config_hash /= layout%config_hash, &
+       'config hash must change when non-layout model config changes')
+  call assert_false(engine_cache_validate_header(words, other%total_bytes, other, reason), &
+       'header from one model config must fail for another')
+  call assert_contains(reason, 'config_hash', 'bad config hash reason')
+
+  call kimi26_params(params)
   params%dense_lead = 2
   call engine_cache_layout_from_params(params, other, ok, reason)
   call assert_false(ok, 'unsupported dense_lead must fail')
@@ -80,6 +106,35 @@ contains
     p%n_ff_dense = 18432
     p%dense_lead = 1
     p%key_length = 576
+    p%vocab_size = 163840
+    p%kv_lora_rank = 512
+    p%q_lora_rank = 1536
+    p%n_head = 64
+    p%n_head_kv = 1
+    p%value_length = 512
+    p%n_ctx_train = 262144
+    p%n_ctx_orig_yarn = 4096
+    p%rope_scaling_type = 'yarn'
+    p%rope_theta = 50000.0
+    p%rope_freq_base = 50000.0
+    p%rope_scaling_factor = 64.0
+    p%rope_freq_scale = 1.0 / 64.0
+    p%yarn_ext_factor = 1.0
+    p%yarn_attn_factor = 0.70627
+    p%yarn_beta_fast = 32.0
+    p%yarn_beta_slow = 1.0
+    p%rope_yarn_log_mul = 1.0
+    p%rope_attn_factor = 1.0
+    p%rope_corr_dim_low = 8.0
+    p%rope_corr_dim_high = 20.0
+    p%rope_mscale = 1.4159
+    p%rope_kq_mscale = 1.4159
+    p%routed_scaling_factor = 2.446
+    p%expert_gating_func = 1
+    p%expert_weights_norm = 1
+    p%n_expert_groups = 8
+    p%n_group_used = 4
+    p%gguf_hash = 123456789_int64
   end subroutine
 
   subroutine assert_true(cond, msg)

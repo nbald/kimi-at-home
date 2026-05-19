@@ -1,12 +1,12 @@
 module engine_cache
-  use iso_fortran_env, only: int64
+  use iso_fortran_env, only: int32, int64, real32
   use model, only: model_params_t
   use quant, only: Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES
   implicit none
   private
 
   integer(int64), public, parameter :: ENGINE_CACHE_MAGIC = int(Z'454D494B', int64)
-  integer(int64), public, parameter :: ENGINE_CACHE_VERSION = 2_int64
+  integer(int64), public, parameter :: ENGINE_CACHE_VERSION = 3_int64
   integer, public, parameter :: ENGINE_CACHE_HEADER_SIZE = 256
   integer, public, parameter :: ENGINE_CACHE_HEADER_WORDS = ENGINE_CACHE_HEADER_SIZE / 8
 
@@ -35,6 +35,8 @@ module engine_cache
   integer, parameter :: H_NORM_BYTES = 23
   integer, parameter :: H_GATE_BYTES = 24
   integer, parameter :: H_PROBS_BYTES = 25
+  integer, parameter :: H_MODEL_HASH = 26
+  integer, parameter :: H_CONFIG_HASH = 27
 
   type, public :: engine_cache_layout_t
     integer :: n_embd = 0
@@ -59,10 +61,13 @@ module engine_cache
     integer(int64) :: probs_bytes = 0
     integer(int64) :: payload_bytes = 0
     integer(int64) :: total_bytes = 0
+    integer(int64) :: model_hash = 0
+    integer(int64) :: config_hash = 0
   end type
 
   public :: engine_cache_layout_from_params
   public :: engine_cache_hash
+  public :: engine_cache_config_hash
   public :: engine_cache_fill_header
   public :: engine_cache_validate_header
 
@@ -84,6 +89,7 @@ contains
     layout%dense_lead = params%dense_lead
     layout%n_moe_layers = params%n_layer - params%dense_lead
     layout%kv_dim = params%key_length
+    layout%model_hash = params%gguf_hash
 
     ok = engine_cache_layout_is_valid(layout, reason)
     if (.not. ok) return
@@ -114,6 +120,7 @@ contains
          layout%dense_gu_bytes + layout%dense_gu_bytes + layout%dense_d_bytes + &
          layout%norm_bytes + layout%gate_bytes + layout%probs_bytes
     layout%total_bytes = int(ENGINE_CACHE_HEADER_SIZE, int64) + layout%payload_bytes
+    layout%config_hash = engine_cache_config_hash(params, layout)
 
     reason = 'ok'
   end subroutine
@@ -151,6 +158,8 @@ contains
       reason = 'n_moe_layers must be positive'
     else if (layout%kv_dim <= 0) then
       reason = 'kv_dim must be positive'
+    else if (layout%model_hash == 0_int64) then
+      reason = 'model_hash must be set'
     else
       ok = .true.
       reason = 'ok'
@@ -187,6 +196,55 @@ contains
     call fnv_add(h, layout%total_bytes)
   end function
 
+  function engine_cache_config_hash(params, layout) result(h)
+    type(model_params_t), intent(in) :: params
+    type(engine_cache_layout_t), intent(in) :: layout
+    integer(int64) :: h
+
+    h = int(Z'CBF29CE484222325', int64)
+    call fnv_add(h, 1_int64)
+    call fnv_add(h, params%gguf_hash)
+    call fnv_add(h, engine_cache_hash(layout))
+
+    call fnv_add(h, int(params%n_embd, int64))
+    call fnv_add(h, int(params%n_layer, int64))
+    call fnv_add(h, int(params%n_expert, int64))
+    call fnv_add(h, int(params%n_expert_used, int64))
+    call fnv_add(h, int(params%n_expert_shared, int64))
+    call fnv_add(h, int(params%n_ff_exp, int64))
+    call fnv_add(h, int(params%n_ff_dense, int64))
+    call fnv_add(h, int(params%dense_lead, int64))
+    call fnv_add(h, int(params%vocab_size, int64))
+    call fnv_add(h, int(params%kv_lora_rank, int64))
+    call fnv_add(h, int(params%q_lora_rank, int64))
+    call fnv_add(h, int(params%n_head, int64))
+    call fnv_add(h, int(params%n_head_kv, int64))
+    call fnv_add(h, int(params%key_length, int64))
+    call fnv_add(h, int(params%value_length, int64))
+    call fnv_add(h, int(params%n_ctx_train, int64))
+    call fnv_add(h, int(params%n_ctx_orig_yarn, int64))
+    call fnv_add_str(h, params%rope_scaling_type)
+    call fnv_add_real32(h, params%rope_theta)
+    call fnv_add_real32(h, params%rope_freq_base)
+    call fnv_add_real32(h, params%rope_scaling_factor)
+    call fnv_add_real32(h, params%rope_freq_scale)
+    call fnv_add_real32(h, params%yarn_ext_factor)
+    call fnv_add_real32(h, params%yarn_attn_factor)
+    call fnv_add_real32(h, params%yarn_beta_fast)
+    call fnv_add_real32(h, params%yarn_beta_slow)
+    call fnv_add_real32(h, params%rope_yarn_log_mul)
+    call fnv_add_real32(h, params%rope_attn_factor)
+    call fnv_add_real32(h, params%rope_corr_dim_low)
+    call fnv_add_real32(h, params%rope_corr_dim_high)
+    call fnv_add_real32(h, params%rope_mscale)
+    call fnv_add_real32(h, params%rope_kq_mscale)
+    call fnv_add_real32(h, params%routed_scaling_factor)
+    call fnv_add(h, int(params%expert_gating_func, int64))
+    call fnv_add(h, int(params%expert_weights_norm, int64))
+    call fnv_add(h, int(params%n_expert_groups, int64))
+    call fnv_add(h, int(params%n_group_used, int64))
+  end function
+
   subroutine engine_cache_fill_header(layout, words, valid)
     type(engine_cache_layout_t), intent(in) :: layout
     integer(int64), intent(out) :: words(:)
@@ -219,6 +277,8 @@ contains
     words(H_NORM_BYTES) = layout%norm_bytes
     words(H_GATE_BYTES) = layout%gate_bytes
     words(H_PROBS_BYTES) = layout%probs_bytes
+    words(H_MODEL_HASH) = layout%model_hash
+    words(H_CONFIG_HASH) = layout%config_hash
   end subroutine
 
   logical function engine_cache_validate_header(words, file_bytes, expected, reason) result(ok)
@@ -293,6 +353,10 @@ contains
                          'gate_bytes', reason)) return
     if (.not. check_word(words(H_PROBS_BYTES), expected%probs_bytes, &
                          'probs_bytes', reason)) return
+    if (.not. check_word(words(H_MODEL_HASH), expected%model_hash, &
+                         'model_hash', reason)) return
+    if (.not. check_word(words(H_CONFIG_HASH), expected%config_hash, &
+                         'config_hash', reason)) return
 
     reason = 'ok'
     ok = .true.
@@ -303,6 +367,26 @@ contains
     integer(int64), intent(in) :: v
     h = ieor(h, v)
     h = h * int(Z'100000001B3', int64)
+  end subroutine
+
+  subroutine fnv_add_str(h, s)
+    integer(int64), intent(inout) :: h
+    character(len=*), intent(in) :: s
+    integer :: i
+
+    call fnv_add(h, int(len_trim(s), int64))
+    do i = 1, len_trim(s)
+      call fnv_add(h, int(iachar(s(i:i)), int64))
+    end do
+  end subroutine
+
+  subroutine fnv_add_real32(h, v)
+    integer(int64), intent(inout) :: h
+    real(real32), intent(in) :: v
+    integer(int32) :: bits
+
+    bits = transfer(v, bits)
+    call fnv_add(h, int(bits, int64))
   end subroutine
 
   logical function check_word(got, expected, name, reason) result(ok)

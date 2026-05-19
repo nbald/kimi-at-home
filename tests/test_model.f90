@@ -51,6 +51,10 @@ contains
     call assert_eq(m%params%n_head_kv, 1, 'n_head_kv')
     call assert_eq(m%params%key_length, 576, 'key_length')
     call assert_eq(m%params%value_length, 512, 'value_length')
+    if (m%params%gguf_hash == 0_int64) then
+      write(*, '(a)') 'FAIL: gguf_hash was not populated'
+      error stop
+    end if
 
     if (abs(m%params%rope_theta - 50000.0) > 1.0) then
       write(*, '(a,es12.4)') 'FAIL: rope_theta = ', m%params%rope_theta

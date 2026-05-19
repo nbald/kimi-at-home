@@ -46,6 +46,7 @@ module model
     integer :: expert_weights_norm = 0
     integer :: n_expert_groups = 1
     integer :: n_group_used = 1
+    integer(int64) :: gguf_hash = 0
   end type
 
   type, public :: tensor_entry_t
@@ -118,6 +119,7 @@ contains
     end do
 
     call extract_params(m)
+    m%params%gguf_hash = model_identity_hash(m)
     m%loaded = .true.
 
     write(*, '(a,i0,a,i0,a)') 'model_load: ', m%n_shards, ' shards, ', &
@@ -432,6 +434,101 @@ contains
     if (idx > 0) then
       m%params%n_ff_exp = int(m%tensors(idx)%dims(2))
     end if
+  end subroutine
+
+  function model_identity_hash(m) result(h)
+    type(model_t), intent(in) :: m
+    integer(int64) :: h
+    integer :: s, i, j
+
+    h = int(Z'CBF29CE484222325', int64)
+    call hash_add_i64(h, 1_int64)
+    call hash_add_i64(h, int(m%n_shards, int64))
+    call hash_add_i64(h, int(m%n_tensors, int64))
+
+    do s = 1, m%n_shards
+      call hash_add_i64(h, int(m%shards(s)%version, int64))
+      call hash_add_i64(h, m%shards(s)%n_tensors)
+      call hash_add_i64(h, m%shards(s)%n_kv)
+      call hash_add_i64(h, m%shards(s)%file_size)
+      call hash_add_i64(h, m%shards(s)%data_offset)
+
+      do i = 1, int(m%shards(s)%n_kv)
+        call hash_add_str(h, m%shards(s)%kvs(i)%key)
+        call hash_add_i64(h, int(m%shards(s)%kvs(i)%vtype, int64))
+        select case (m%shards(s)%kvs(i)%vtype)
+        case (0, 1, 2, 3, 4, 5, 7)
+          call hash_add_i64(h, int(m%shards(s)%kvs(i)%val_u32, int64))
+        case (6)
+          call hash_add_real32(h, m%shards(s)%kvs(i)%val_f32)
+        case (8)
+          if (allocated(m%shards(s)%kvs(i)%val_str)) then
+            call hash_add_str(h, m%shards(s)%kvs(i)%val_str)
+          else
+            call hash_add_str(h, '')
+          end if
+        case (9)
+          call hash_add_i64(h, int(m%shards(s)%kvs(i)%arr_type, int64))
+          call hash_add_i64(h, m%shards(s)%kvs(i)%arr_n)
+        case (10, 11)
+          call hash_add_i64(h, m%shards(s)%kvs(i)%val_u64)
+        case (12)
+          call hash_add_real64(h, m%shards(s)%kvs(i)%val_f64)
+        case default
+          call hash_add_i64(h, -1_int64)
+        end select
+      end do
+    end do
+
+    do i = 1, m%n_tensors
+      call hash_add_str(h, m%tensors(i)%name)
+      call hash_add_i64(h, int(m%tensors(i)%shard, int64))
+      call hash_add_i64(h, m%tensors(i)%tidx)
+      call hash_add_i64(h, int(m%tensors(i)%n_dims, int64))
+      do j = 1, 4
+        call hash_add_i64(h, m%tensors(i)%dims(j))
+      end do
+      call hash_add_i64(h, int(m%tensors(i)%ttype, int64))
+      if (m%tensors(i)%shard > 0) then
+        call hash_add_i64(h, m%shards(m%tensors(i)%shard)%tensors(m%tensors(i)%tidx)%offset)
+      end if
+    end do
+  end function
+
+  subroutine hash_add_i64(h, v)
+    integer(int64), intent(inout) :: h
+    integer(int64), intent(in) :: v
+    h = ieor(h, v)
+    h = h * int(Z'100000001B3', int64)
+  end subroutine
+
+  subroutine hash_add_str(h, s)
+    integer(int64), intent(inout) :: h
+    character(len=*), intent(in) :: s
+    integer :: i
+
+    call hash_add_i64(h, int(len_trim(s), int64))
+    do i = 1, len_trim(s)
+      call hash_add_i64(h, int(iachar(s(i:i)), int64))
+    end do
+  end subroutine
+
+  subroutine hash_add_real32(h, v)
+    integer(int64), intent(inout) :: h
+    real(real32), intent(in) :: v
+    integer(int32) :: bits
+
+    bits = transfer(v, bits)
+    call hash_add_i64(h, int(bits, int64))
+  end subroutine
+
+  subroutine hash_add_real64(h, v)
+    integer(int64), intent(inout) :: h
+    real(8), intent(in) :: v
+    integer(int64) :: bits
+
+    bits = transfer(v, bits)
+    call hash_add_i64(h, bits)
   end subroutine
 
 end module model
