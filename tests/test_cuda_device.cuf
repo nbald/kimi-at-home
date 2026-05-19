@@ -1,0 +1,42 @@
+program test_cuda_device
+  use cudafor
+  use cuda_checks, only: cuda_check, cuda_select_device
+  implicit none
+
+  integer :: default_device, expected_device, current_device
+
+  default_device = 0
+  expected_device = -1
+  call parse_optional_arg(1, default_device, 'default_device')
+  call parse_optional_arg(2, expected_device, 'expected_device')
+
+  call cuda_select_device(default_device, 'test_cuda_device')
+  call cuda_check(cudaGetDevice(current_device), 'test_cuda_device cudaGetDevice')
+
+  if (expected_device >= 0 .and. current_device /= expected_device) then
+    write(*,'(a,i0,a,i0)') 'FAIL: selected device ', current_device, &
+         ' expected ', expected_device
+    error stop 1
+  end if
+
+  write(*,'(a,i0)') 'PASS cuda device ', current_device
+
+contains
+
+  subroutine parse_optional_arg(index, value, name)
+    integer, intent(in) :: index
+    integer, intent(inout) :: value
+    character(len=*), intent(in) :: name
+    character(len=64) :: arg
+    integer :: status
+
+    if (command_argument_count() < index) return
+    call get_command_argument(index, arg)
+    read(arg, *, iostat=status) value
+    if (status /= 0) then
+      write(*,'(a,a,a)') 'FAIL: invalid ', trim(name), ' argument'
+      error stop 1
+    end if
+  end subroutine parse_optional_arg
+
+end program test_cuda_device

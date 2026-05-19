@@ -6,6 +6,9 @@
 #
 # --quick (default): prompts <= 50 tokens (~15 min, ~20 tests)
 # --all:  all 89 prompts (~3h)
+#
+# Environment:
+#   KIMI_CUDA_DEVICE selects the logical CUDA device for the engine PE.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -168,6 +171,9 @@ for ti, ref in enumerate(refs):
         env_lines.append("export PATH=" + shlex.quote(":".join(path_parts)) + ":$PATH")
     if HPCX_LIB:
         env_lines.append("export LD_LIBRARY_PATH=" + shlex.quote(HPCX_LIB) + ":${LD_LIBRARY_PATH:-}")
+    for name in ("KIMI_CUDA_DEVICE", "CUDA_VISIBLE_DEVICES"):
+        if name in os.environ:
+            env_lines.append(f"export {name}=" + shlex.quote(os.environ[name]))
     env = "\n".join(env_lines)
     script = f"""cd {shlex.quote(ROOT)}
 {env}

@@ -4,7 +4,7 @@ module cuda_checks
   implicit none
   private
 
-  public :: cuda_check, cuda_check_last
+  public :: cuda_check, cuda_check_last, cuda_select_device
 
 contains
 
@@ -24,5 +24,121 @@ contains
 
     call cuda_check(cudaGetLastError(), where)
   end subroutine cuda_check_last
+
+  subroutine cuda_select_device(default_device, where)
+    integer, intent(in) :: default_device
+    character(len=*), intent(in) :: where
+
+    character(len=1024) :: kimi_env, visible_env
+    integer :: device, count, rc
+    integer :: kimi_len, kimi_status, visible_len, visible_status
+
+    device = default_device
+
+    call get_environment_variable('KIMI_CUDA_DEVICE', kimi_env, &
+         length=kimi_len, status=kimi_status)
+    if (kimi_status < 0) then
+      write(error_unit,'(a,": KIMI_CUDA_DEVICE is too long")') trim(where)
+      error stop 1
+    end if
+
+    if (kimi_status == 0 .and. kimi_len > 0) then
+      if (.not. parse_device_id(kimi_env(1:kimi_len), device)) then
+        write(error_unit,'(a,": invalid KIMI_CUDA_DEVICE=",a)') &
+             trim(where), trim(kimi_env(1:kimi_len))
+        error stop 1
+      end if
+    else
+      call get_environment_variable('CUDA_VISIBLE_DEVICES', visible_env, &
+           length=visible_len, status=visible_status)
+      if (visible_status < 0) then
+        write(error_unit,'(a,": CUDA_VISIBLE_DEVICES is too long")') trim(where)
+        error stop 1
+      end if
+      if (visible_status == 0 .and. visible_len > 0) then
+        if (visible_device_count(visible_env(1:visible_len)) == 1) device = 0
+      end if
+    end if
+
+    rc = cudaGetDeviceCount(count)
+    call cuda_check(rc, trim(where)//' cudaGetDeviceCount')
+    if (count <= 0) then
+      write(error_unit,'(a,": no CUDA devices are visible")') trim(where)
+      call print_cuda_env()
+      error stop 1
+    end if
+    if (device < 0 .or. device >= count) then
+      write(error_unit,'(a,": requested CUDA device ",i0," but only ",i0," visible device(s) exist")') &
+           trim(where), device, count
+      call print_cuda_env()
+      error stop 1
+    end if
+
+    call cuda_check(cudaSetDevice(device), trim(where)//' cudaSetDevice')
+  end subroutine cuda_select_device
+
+  logical function parse_device_id(text, value)
+    character(len=*), intent(in) :: text
+    integer, intent(out) :: value
+    character(len=len(text)) :: trimmed
+    integer :: first, last, j, ios
+
+    parse_device_id = .false.
+    trimmed = trim(adjustl(text))
+    first = 1
+    last = len_trim(trimmed)
+    if (last < first) return
+    if (trimmed(first:first) == '+' .or. trimmed(first:first) == '-') first = first + 1
+    if (first > last) return
+    do j = first, last
+      if (trimmed(j:j) < '0' .or. trimmed(j:j) > '9') return
+    end do
+    read(trimmed(1:last), *, iostat=ios) value
+    parse_device_id = (ios == 0)
+  end function parse_device_id
+
+  integer function visible_device_count(text) result(n)
+    character(len=*), intent(in) :: text
+    character(len=len(text)) :: token
+    integer :: pos, comma_pos, end_pos
+
+    n = 0
+    pos = 1
+    do while (pos <= len_trim(text))
+      comma_pos = index(text(pos:), ',')
+      if (comma_pos == 0) then
+        end_pos = len_trim(text)
+      else
+        end_pos = pos + comma_pos - 2
+      end if
+      if (end_pos >= pos) then
+        token = trim(adjustl(text(pos:end_pos)))
+        if (len_trim(token) > 0 .and. trim(token) /= '-1') n = n + 1
+      end if
+      if (comma_pos == 0) exit
+      pos = end_pos + 2
+    end do
+  end function visible_device_count
+
+  subroutine print_cuda_env()
+    character(len=1024) :: value
+    integer :: value_len, status
+
+    call get_environment_variable('KIMI_CUDA_DEVICE', value, &
+         length=value_len, status=status)
+    if (status == 0 .and. value_len > 0) then
+      write(error_unit,'("  KIMI_CUDA_DEVICE=",a)') trim(value(1:value_len))
+    else
+      write(error_unit,'("  KIMI_CUDA_DEVICE=<unset>")')
+    end if
+
+    call get_environment_variable('CUDA_VISIBLE_DEVICES', value, &
+         length=value_len, status=status)
+    if (status == 0 .and. value_len > 0) then
+      write(error_unit,'("  CUDA_VISIBLE_DEVICES=",a)') trim(value(1:value_len))
+    else
+      write(error_unit,'("  CUDA_VISIBLE_DEVICES=<unset-or-empty>")')
+    end if
+  end subroutine print_cuda_env
 
 end module cuda_checks

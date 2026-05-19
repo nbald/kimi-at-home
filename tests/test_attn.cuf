@@ -1,6 +1,6 @@
 program test_attn
   use cudafor
-  use cuda_checks, only: cuda_check
+  use cuda_checks, only: cuda_check, cuda_select_device
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use model
@@ -23,7 +23,7 @@ program test_attn
   end if
   call get_command_argument(1, path)
 
-  call cuda_check(cudaSetDevice(0), 'test_attn cudaSetDevice')
+  call cuda_select_device(0, 'test_attn')
   mdl = model_load(trim(path))
   if (.not. mdl%loaded) then
     write(*,'(a)') 'FAIL: model_load'

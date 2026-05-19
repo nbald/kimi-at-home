@@ -4,7 +4,7 @@
 program test_decode
   use shmem
   use cudafor
-  use cuda_checks, only: cuda_check
+  use cuda_checks, only: cuda_check, cuda_select_device
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
   use model, only: model_t, model_params_t, model_load, model_load_params, model_unload
@@ -141,7 +141,7 @@ contains
   subroutine run_engine()
     type(engine_t) :: eng
 
-    call cuda_check(cudaSetDevice(1), 'test_decode cudaSetDevice')
+    call cuda_select_device(1, 'test_decode')
     write(*,'(a,i0,a)') 'Engine: ', n_workers, ' workers'
     !$ write(*,'(a,i0)') '  OMP threads: ', omp_get_max_threads()
 

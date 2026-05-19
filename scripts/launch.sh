@@ -24,6 +24,7 @@ Environment overrides:
   NVHPC_HOME          NVIDIA HPC SDK root
   CUDA_VERSION        CUDA version below NVHPC comm_libs
   HPCX_OMPI_HOME      HPC-X Open MPI root
+  KIMI_CUDA_DEVICE    logical CUDA device for the engine PE
   KIMI_DRY_RUN=1      print resolved remote commands without executing them
 USAGE
 }
@@ -171,6 +172,12 @@ if [[ -n "$HPCX_BIN" ]]; then
 fi
 if [[ -n "$HPCX_LIB" ]]; then
   remote_script+=("export LD_LIBRARY_PATH=$(printf '%q' "$HPCX_LIB"):\${LD_LIBRARY_PATH:-}")
+fi
+if [[ -n "${KIMI_CUDA_DEVICE+x}" ]]; then
+  remote_script+=("export KIMI_CUDA_DEVICE=$(printf '%q' "$KIMI_CUDA_DEVICE")")
+fi
+if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+  remote_script+=("export CUDA_VISIBLE_DEVICES=$(printf '%q' "$CUDA_VISIBLE_DEVICES")")
 fi
 remote_script+=(
   "export UCX_WARN_UNUSED_ENV_VARS=n"

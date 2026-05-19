@@ -80,6 +80,9 @@ def run_engine(prompt_ids, n_positions, forced_ids):
         env_lines.append("export PATH=" + shlex.quote(":".join(path_parts)) + ":$PATH")
     if HPCX_LIB:
         env_lines.append("export LD_LIBRARY_PATH=" + shlex.quote(HPCX_LIB) + ":${LD_LIBRARY_PATH:-}")
+    for name in ("KIMI_CUDA_DEVICE", "CUDA_VISIBLE_DEVICES"):
+        if name in os.environ:
+            env_lines.append(f"export {name}=" + shlex.quote(os.environ[name]))
     env = "\n".join(env_lines)
     script = f"""cd {shlex.quote(REMOTE_ROOT)}
 {env}

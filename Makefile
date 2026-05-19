@@ -244,6 +244,10 @@ $(BUILDDIR)/test_logits: $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/logits.o \
                          $(TESTDIR)/test_logits.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -lcuda
 
+$(BUILDDIR)/test_cuda_device: $(BUILDDIR)/cuda_checks.o \
+                              $(TESTDIR)/test_cuda_device.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $^ -o $@ -lcudadevrt -lcuda
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/utils.o \
                            $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \
