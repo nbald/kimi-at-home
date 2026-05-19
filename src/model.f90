@@ -1,11 +1,13 @@
 module model
   use iso_c_binding
-  use iso_fortran_env, only: int32, int64, real32
+  use iso_fortran_env, only: error_unit, int32, int64, real32
   use gguf
   implicit none
   private
 
   integer, parameter, public :: MODEL_MAX_SHARDS = 16
+  integer, parameter, public :: GGUF_TYPE_F32 = 0
+  integer, parameter, public :: GGUF_TYPE_Q8_0 = 8
   integer, parameter :: MAX_TENSORS = 1200
 
   type, public :: model_params_t
@@ -71,6 +73,9 @@ module model
   public :: model_load, model_unload, model_find_tensor, model_tensor_ptr
   public :: model_tensor_dims, model_tensor_type
   public :: model_tensor_location
+  public :: model_tensor_n_dims
+  public :: model_check_f32_vector, model_check_f32_matrix, model_check_q8_matrix
+  public :: model_require_f32_vector, model_require_f32_matrix, model_require_q8_matrix
 
 contains
 
@@ -178,6 +183,17 @@ contains
     dims = m%tensors(idx)%dims
   end function
 
+  function model_tensor_n_dims(m, idx) result(n_dims)
+    type(model_t), intent(in) :: m
+    integer, intent(in) :: idx
+    integer :: n_dims
+    if (idx < 1 .or. idx > m%n_tensors) then
+      n_dims = 0
+    else
+      n_dims = m%tensors(idx)%n_dims
+    end if
+  end function
+
   function model_tensor_type(m, idx) result(tt)
     type(model_t), intent(in) :: m
     integer, intent(in) :: idx
@@ -199,6 +215,222 @@ contains
     tidx = m%tensors(idx)%tidx
     shard_fd = m%shards(s)%mm%fd
     file_offset = m%shards(s)%data_offset + m%shards(s)%tensors(tidx)%offset
+  end subroutine
+
+  function model_check_f32_vector(m, name, n, reason, out_idx) result(ok)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n
+    character(len=*), intent(out), optional :: reason
+    integer, intent(out), optional :: out_idx
+    logical :: ok
+    integer :: idx, nd
+    integer(int64) :: dims(4)
+
+    ok = .false.
+    if (present(out_idx)) out_idx = 0
+    idx = model_find_tensor(m, name)
+    if (idx == 0) then
+      call model_set_reason(reason, 'tensor not found: '//trim(name))
+      return
+    end if
+
+    if (m%tensors(idx)%ttype /= GGUF_TYPE_F32) then
+      call write_reason_type(reason, name, m%tensors(idx)%ttype, GGUF_TYPE_F32)
+      return
+    end if
+
+    nd = m%tensors(idx)%n_dims
+    dims = m%tensors(idx)%dims
+    if (nd /= 1 .or. dims(1) /= int(n, int64)) then
+      call write_reason_shape_vector(reason, name, dims, nd, int(n, int64))
+      return
+    end if
+
+    if (present(out_idx)) out_idx = idx
+    ok = .true.
+  end function
+
+  function model_check_q8_matrix(m, name, n_cols, n_rows, reason, out_idx) result(ok)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n_cols, n_rows
+    character(len=*), intent(out), optional :: reason
+    integer, intent(out), optional :: out_idx
+    logical :: ok
+    integer :: idx, nd, i
+    integer(int64) :: dims(4), rows
+
+    ok = .false.
+    if (present(out_idx)) out_idx = 0
+    idx = model_find_tensor(m, name)
+    if (idx == 0) then
+      call model_set_reason(reason, 'tensor not found: '//trim(name))
+      return
+    end if
+
+    if (m%tensors(idx)%ttype /= GGUF_TYPE_Q8_0) then
+      call write_reason_type(reason, name, m%tensors(idx)%ttype, GGUF_TYPE_Q8_0)
+      return
+    end if
+
+    nd = m%tensors(idx)%n_dims
+    dims = m%tensors(idx)%dims
+    if (nd < 2 .or. nd > 4 .or. dims(1) /= int(n_cols, int64)) then
+      call write_reason_shape_matrix(reason, name, dims, nd, int(n_cols, int64), int(n_rows, int64))
+      return
+    end if
+
+    rows = 1_int64
+    do i = 2, nd
+      rows = rows * dims(i)
+    end do
+    if (rows /= int(n_rows, int64)) then
+      call write_reason_shape_matrix(reason, name, dims, nd, int(n_cols, int64), int(n_rows, int64))
+      return
+    end if
+
+    if (present(out_idx)) out_idx = idx
+    ok = .true.
+  end function
+
+  function model_check_f32_matrix(m, name, n_cols, n_rows, reason, out_idx) result(ok)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n_cols, n_rows
+    character(len=*), intent(out), optional :: reason
+    integer, intent(out), optional :: out_idx
+    logical :: ok
+    integer :: idx, nd, i
+    integer(int64) :: dims(4), rows
+
+    ok = .false.
+    if (present(out_idx)) out_idx = 0
+    idx = model_find_tensor(m, name)
+    if (idx == 0) then
+      call model_set_reason(reason, 'tensor not found: '//trim(name))
+      return
+    end if
+
+    if (m%tensors(idx)%ttype /= GGUF_TYPE_F32) then
+      call write_reason_type(reason, name, m%tensors(idx)%ttype, GGUF_TYPE_F32)
+      return
+    end if
+
+    nd = m%tensors(idx)%n_dims
+    dims = m%tensors(idx)%dims
+    if (nd < 2 .or. nd > 4 .or. dims(1) /= int(n_cols, int64)) then
+      call write_reason_shape_matrix(reason, name, dims, nd, int(n_cols, int64), int(n_rows, int64))
+      return
+    end if
+
+    rows = 1_int64
+    do i = 2, nd
+      rows = rows * dims(i)
+    end do
+    if (rows /= int(n_rows, int64)) then
+      call write_reason_shape_matrix(reason, name, dims, nd, int(n_cols, int64), int(n_rows, int64))
+      return
+    end if
+
+    if (present(out_idx)) out_idx = idx
+    ok = .true.
+  end function
+
+  subroutine model_require_f32_vector(m, name, n, p)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n
+    type(c_ptr), intent(out) :: p
+    character(len=256) :: reason
+
+    p = c_null_ptr
+    if (.not. model_check_f32_vector(m, name, n, reason)) then
+      write(error_unit,'(a,a)') 'FATAL: ', trim(reason)
+      error stop 1
+    end if
+    p = model_tensor_ptr(m, name)
+    if (.not. c_associated(p)) then
+      write(error_unit,'(a,a)') 'FATAL: tensor has no data pointer: ', trim(name)
+      error stop 1
+    end if
+  end subroutine
+
+  subroutine model_require_f32_matrix(m, name, n_cols, n_rows, p)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n_cols, n_rows
+    type(c_ptr), intent(out) :: p
+    character(len=256) :: reason
+
+    p = c_null_ptr
+    if (.not. model_check_f32_matrix(m, name, n_cols, n_rows, reason)) then
+      write(error_unit,'(a,a)') 'FATAL: ', trim(reason)
+      error stop 1
+    end if
+    p = model_tensor_ptr(m, name)
+    if (.not. c_associated(p)) then
+      write(error_unit,'(a,a)') 'FATAL: tensor has no data pointer: ', trim(name)
+      error stop 1
+    end if
+  end subroutine
+
+  subroutine model_require_q8_matrix(m, name, n_cols, n_rows, p)
+    type(model_t), intent(in) :: m
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n_cols, n_rows
+    type(c_ptr), intent(out) :: p
+    character(len=256) :: reason
+
+    p = c_null_ptr
+    if (.not. model_check_q8_matrix(m, name, n_cols, n_rows, reason)) then
+      write(error_unit,'(a,a)') 'FATAL: ', trim(reason)
+      error stop 1
+    end if
+    p = model_tensor_ptr(m, name)
+    if (.not. c_associated(p)) then
+      write(error_unit,'(a,a)') 'FATAL: tensor has no data pointer: ', trim(name)
+      error stop 1
+    end if
+  end subroutine
+
+  subroutine model_set_reason(reason, msg)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: msg
+    if (present(reason)) reason = msg
+  end subroutine
+
+  subroutine write_reason_type(reason, name, got, expected)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: got, expected
+    if (present(reason)) then
+      write(reason,'(a,a,a,i0,a,i0)') 'tensor ', trim(name), &
+        ' has wrong type: got ', got, ' expected ', expected
+    end if
+  end subroutine
+
+  subroutine write_reason_shape_vector(reason, name, dims, nd, n)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: name
+    integer(int64), intent(in) :: dims(4), n
+    integer, intent(in) :: nd
+    if (present(reason)) then
+      write(reason,'(a,a,a,i0,a,4(i0,1x),a,i0)') 'tensor ', trim(name), &
+        ' has wrong shape: ndims=', nd, ' dims=', dims, ' expected vector ', n
+    end if
+  end subroutine
+
+  subroutine write_reason_shape_matrix(reason, name, dims, nd, n_cols, n_rows)
+    character(len=*), intent(out), optional :: reason
+    character(len=*), intent(in) :: name
+    integer(int64), intent(in) :: dims(4), n_cols, n_rows
+    integer, intent(in) :: nd
+    if (present(reason)) then
+      write(reason,'(a,a,a,i0,a,4(i0,1x),a,i0,a,i0)') 'tensor ', trim(name), &
+        ' has wrong shape: ndims=', nd, ' dims=', dims, &
+        ' expected matrix cols=', n_cols, ' rows=', n_rows
+    end if
   end subroutine
 
   ! --- internal: split path parsing ---

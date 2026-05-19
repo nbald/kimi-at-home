@@ -21,6 +21,7 @@ program test_model
 
   call check_params(m)
   call check_tensor_lookup(m)
+  call check_tensor_contracts(m)
   call check_tensor_data(m)
 
   call model_unload(m)
@@ -172,6 +173,53 @@ contains
     end if
 
     write(*, '(a,i0,a)') '  tensor lookup OK (', m%n_tensors, ' tensors indexed)'
+  end subroutine
+
+  subroutine check_tensor_contracts(m)
+    type(model_t), intent(in) :: m
+    character(len=256) :: reason
+    integer :: idx
+
+    if (.not. model_check_f32_vector(m, 'output_norm.weight', 7168, reason, idx)) then
+      write(*, '(a,a)') 'FAIL: output_norm contract: ', trim(reason)
+      error stop
+    end if
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: output_norm contract did not return tensor index'
+      error stop
+    end if
+
+    if (.not. model_check_q8_matrix(m, 'output.weight', 7168, 163840, reason)) then
+      write(*, '(a,a)') 'FAIL: output.weight contract: ', trim(reason)
+      error stop
+    end if
+
+    if (.not. model_check_q8_matrix(m, 'blk.1.attn_k_b.weight', 128, 512 * 64, reason)) then
+      write(*, '(a,a)') 'FAIL: 3D attn_k_b contract: ', trim(reason)
+      error stop
+    end if
+
+    if (.not. model_check_f32_matrix(m, 'blk.1.ffn_gate_inp.weight', 7168, 384, reason)) then
+      write(*, '(a,a)') 'FAIL: gate_inp F32 matrix contract: ', trim(reason)
+      error stop
+    end if
+
+    if (model_check_f32_vector(m, 'blk.1.ffn_gate_inp.weight', 7168 * 384, reason)) then
+      write(*, '(a)') 'FAIL: matrix tensor accepted as F32 vector'
+      error stop
+    end if
+
+    if (model_check_q8_matrix(m, 'output.weight', 7168, 163839, reason)) then
+      write(*, '(a)') 'FAIL: output.weight accepted wrong row count'
+      error stop
+    end if
+
+    if (model_check_f32_vector(m, 'nonexistent.tensor', 1, reason)) then
+      write(*, '(a)') 'FAIL: missing tensor accepted by F32 contract'
+      error stop
+    end if
+
+    write(*, '(a)') '  tensor contracts OK'
   end subroutine
 
   subroutine check_tensor_data(m)

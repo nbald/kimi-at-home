@@ -10,7 +10,8 @@ program prepare_engine
        ENGINE_CACHE_HEADER_WORDS, engine_cache_fill_header, &
        engine_cache_layout_from_params, engine_cache_validate_header
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
-  use model, only: model_t, model_load, model_unload, model_tensor_ptr
+  use model, only: model_t, model_load, model_unload, &
+       model_require_f32_vector, model_require_f32_matrix, model_require_q8_matrix
   implicit none
 
   character(len=512) :: gguf_path, tname
@@ -88,21 +89,21 @@ program prepare_engine
   write(*,'(a)') '  copying shared expert...'
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_shexp.weight'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
     call c_f_pointer(tp, src_i8, [layout%shexp_gu_bytes])
     shm_ptr(offset+1 : offset+layout%shexp_gu_bytes) = src_i8(1:layout%shexp_gu_bytes)
     offset = offset + layout%shexp_gu_bytes
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_shexp.weight'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
     call c_f_pointer(tp, src_i8, [layout%shexp_gu_bytes])
     shm_ptr(offset+1 : offset+layout%shexp_gu_bytes) = src_i8(1:layout%shexp_gu_bytes)
     offset = offset + layout%shexp_gu_bytes
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_shexp.weight'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_ff_dense, layout%n_embd, tp)
     call c_f_pointer(tp, src_i8, [layout%shexp_d_bytes])
     shm_ptr(offset+1 : offset+layout%shexp_d_bytes) = src_i8(1:layout%shexp_d_bytes)
     offset = offset + layout%shexp_d_bytes
@@ -110,15 +111,15 @@ program prepare_engine
 
   ! Dense FFN layer 0
   write(*,'(a)') '  copying dense FFN...'
-  tp = model_tensor_ptr(mdl, 'blk.0.ffn_gate.weight')
+  call model_require_q8_matrix(mdl, 'blk.0.ffn_gate.weight', layout%n_embd, layout%n_ff_dense, tp)
   call c_f_pointer(tp, src_i8, [layout%dense_gu_bytes])
   shm_ptr(offset+1 : offset+layout%dense_gu_bytes) = src_i8(1:layout%dense_gu_bytes)
   offset = offset + layout%dense_gu_bytes
-  tp = model_tensor_ptr(mdl, 'blk.0.ffn_up.weight')
+  call model_require_q8_matrix(mdl, 'blk.0.ffn_up.weight', layout%n_embd, layout%n_ff_dense, tp)
   call c_f_pointer(tp, src_i8, [layout%dense_gu_bytes])
   shm_ptr(offset+1 : offset+layout%dense_gu_bytes) = src_i8(1:layout%dense_gu_bytes)
   offset = offset + layout%dense_gu_bytes
-  tp = model_tensor_ptr(mdl, 'blk.0.ffn_down.weight')
+  call model_require_q8_matrix(mdl, 'blk.0.ffn_down.weight', layout%n_ff_dense, layout%n_embd, tp)
   call c_f_pointer(tp, src_i8, [layout%dense_d_bytes])
   shm_ptr(offset+1 : offset+layout%dense_d_bytes) = src_i8(1:layout%dense_d_bytes)
   offset = offset + layout%dense_d_bytes
@@ -127,7 +128,7 @@ program prepare_engine
   write(*,'(a)') '  copying norms + router...'
   do il = 1, layout%n_layers
     write(tname, '(a,i0,a)') 'blk.', il-1, '.ffn_norm.weight'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_f32_vector(mdl, trim(tname), layout%n_embd, tp)
     call c_f_pointer(tp, src_f32, [layout%n_embd])
     shm_ptr(offset+1 : offset+layout%n_embd*4) = &
          transfer(src_f32(1:layout%n_embd), shm_ptr(1:layout%n_embd*4))
@@ -137,7 +138,7 @@ program prepare_engine
   ! Router gate_inp (60 layers)
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_inp.weight'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_f32_matrix(mdl, trim(tname), layout%n_embd, layout%n_expert, tp)
     call c_f_pointer(tp, src_f32, [layout%n_embd * layout%n_expert])
     shm_ptr(offset+1 : offset+layout%n_embd*layout%n_expert*4) = &
          transfer(src_f32(1:layout%n_embd*layout%n_expert), &
@@ -148,7 +149,7 @@ program prepare_engine
   ! exp_probs_b (60 layers)
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.exp_probs_b.bias'
-    tp = model_tensor_ptr(mdl, trim(tname))
+    call model_require_f32_vector(mdl, trim(tname), layout%n_expert, tp)
     call c_f_pointer(tp, src_f32, [layout%n_expert])
     shm_ptr(offset+1 : offset+layout%n_expert*4) = &
          transfer(src_f32(1:layout%n_expert), shm_ptr(1:layout%n_expert*4))

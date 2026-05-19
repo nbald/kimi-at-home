@@ -33,6 +33,9 @@ program test_attn
   call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
 
   ! --- Test 1: load attention layer ---
+  call test_missing_tensor_status()
+  write(*,'(a)') '  PASS missing tensor contract'
+
   call attn_load_layer(layer, mdl, 1)
   if (.not. layer%loaded) then
     write(*,'(a)') 'FAIL: attn_load_layer'
@@ -60,6 +63,24 @@ program test_attn
   write(*,'(a)') 'PASS'
 
 contains
+
+  subroutine test_missing_tensor_status()
+    type(model_t) :: fake
+    type(attn_layer_t) :: bad
+    logical :: ok
+
+    fake%params%n_embd = 7168
+    fake%params%n_head = 64
+    fake%params%q_lora_rank = 1536
+    fake%params%kv_lora_rank = 512
+    fake%params%key_length = 576
+
+    call attn_load_layer(bad, fake, 0, ok)
+    if (ok .or. bad%loaded) then
+      write(*,'(a)') 'FAIL: attn_load_layer accepted missing mandatory tensors'
+      error stop
+    end if
+  end subroutine
 
   subroutine check_dims(lay)
     type(attn_layer_t), intent(in) :: lay

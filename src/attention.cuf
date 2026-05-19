@@ -518,16 +518,24 @@ contains
 
   ! --- Layer loading ---
 
-  subroutine attn_load_layer(layer, mdl, il)
-    use model
+  subroutine attn_load_layer(layer, mdl, il, ok)
+    use model, only: model_t, model_find_tensor, model_tensor_dims, &
+                     model_tensor_type, model_check_f32_vector, &
+                     model_check_q8_matrix, model_tensor_ptr, GGUF_TYPE_Q8_0
     type(attn_layer_t), intent(inout) :: layer
     type(model_t), intent(in) :: mdl
     integer, intent(in) :: il
+    logical, intent(out), optional :: ok
     character(len=80) :: pfx
     integer :: idx
     integer(int64) :: dims(4)
+    logical :: fatal, all_loaded
+    character(len=256) :: reason
 
     write(pfx, '(a,i0,a)') 'blk.', il, '.'
+    fatal = .not. present(ok)
+    if (present(ok)) ok = .false.
+    layer%loaded = .false.
 
     layer%n_embd      = mdl%params%n_embd
     layer%n_head      = mdl%params%n_head
@@ -544,43 +552,77 @@ contains
     layer%rope_corr_dim_high = mdl%params%rope_corr_dim_high
 
     idx = model_find_tensor(mdl, trim(pfx)//'attn_k_b.weight')
-    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_k_b not found'; return; end if
+    if (idx == 0) then
+      call attn_load_fail('tensor not found: '//trim(pfx)//'attn_k_b.weight', fatal)
+      return
+    end if
+    if (model_tensor_type(mdl, idx) /= GGUF_TYPE_Q8_0) then
+      write(reason,'(a,a,a,i0,a,i0)') 'tensor ', trim(pfx)//'attn_k_b.weight', &
+        ' has wrong type: got ', model_tensor_type(mdl, idx), ' expected ', GGUF_TYPE_Q8_0
+      call attn_load_fail(reason, fatal)
+      return
+    end if
     dims = model_tensor_dims(mdl, idx)
     layer%qk_nope = int(dims(1))
 
     idx = model_find_tensor(mdl, trim(pfx)//'attn_v_b.weight')
-    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_v_b not found'; return; end if
+    if (idx == 0) then
+      call attn_load_fail('tensor not found: '//trim(pfx)//'attn_v_b.weight', fatal)
+      return
+    end if
+    if (model_tensor_type(mdl, idx) /= GGUF_TYPE_Q8_0) then
+      write(reason,'(a,a,a,i0,a,i0)') 'tensor ', trim(pfx)//'attn_v_b.weight', &
+        ' has wrong type: got ', model_tensor_type(mdl, idx), ' expected ', GGUF_TYPE_Q8_0
+      call attn_load_fail(reason, fatal)
+      return
+    end if
     dims = model_tensor_dims(mdl, idx)
     layer%v_head = int(dims(2))
 
     idx = model_find_tensor(mdl, trim(pfx)//'attn_q_b.weight')
-    if (idx == 0) then; write(*,'(a)') 'attn_load: attn_q_b not found'; return; end if
+    if (idx == 0) then
+      call attn_load_fail('tensor not found: '//trim(pfx)//'attn_q_b.weight', fatal)
+      return
+    end if
+    if (model_tensor_type(mdl, idx) /= GGUF_TYPE_Q8_0) then
+      write(reason,'(a,a,a,i0,a,i0)') 'tensor ', trim(pfx)//'attn_q_b.weight', &
+        ' has wrong type: got ', model_tensor_type(mdl, idx), ' expected ', GGUF_TYPE_Q8_0
+      call attn_load_fail(reason, fatal)
+      return
+    end if
     dims = model_tensor_dims(mdl, idx)
     layer%q_full = int(dims(2))
 
     layer%out_dim = layer%n_head * layer%v_head
 
-    call load_f32_tensor(mdl, trim(pfx)//'attn_norm.weight', &
-         layer%d_attn_norm, layer%n_embd)
-    call load_f32_tensor(mdl, trim(pfx)//'attn_q_a_norm.weight', &
-         layer%d_q_a_norm, layer%q_lora_rank)
-    call load_f32_tensor(mdl, trim(pfx)//'attn_kv_a_norm.weight', &
-         layer%d_kv_a_norm, layer%kv_lora_rank)
+    all_loaded = .true.
+    all_loaded = load_f32_tensor(mdl, trim(pfx)//'attn_norm.weight', &
+         layer%d_attn_norm, layer%n_embd, fatal) .and. all_loaded
+    all_loaded = load_f32_tensor(mdl, trim(pfx)//'attn_q_a_norm.weight', &
+         layer%d_q_a_norm, layer%q_lora_rank, fatal) .and. all_loaded
+    all_loaded = load_f32_tensor(mdl, trim(pfx)//'attn_kv_a_norm.weight', &
+         layer%d_kv_a_norm, layer%kv_lora_rank, fatal) .and. all_loaded
 
-    call load_q8_tensor(mdl, trim(pfx)//'attn_q_a.weight', &
-         layer%d_wq_a, layer%n_embd, layer%q_lora_rank)
-    call load_q8_tensor(mdl, trim(pfx)//'attn_q_b.weight', &
-         layer%d_wq_b, layer%q_lora_rank, layer%q_full)
-    call load_q8_tensor(mdl, trim(pfx)//'attn_kv_a_mqa.weight', &
-         layer%d_wkv_a, layer%n_embd, layer%kv_a_dim)
-    call load_q8_tensor(mdl, trim(pfx)//'attn_k_b.weight', &
-         layer%d_wk_b, layer%qk_nope, layer%kv_lora_rank * layer%n_head)
-    call load_q8_tensor(mdl, trim(pfx)//'attn_v_b.weight', &
-         layer%d_wv_b, layer%kv_lora_rank, layer%v_head * layer%n_head)
-    call load_q8_tensor(mdl, trim(pfx)//'attn_output.weight', &
-         layer%d_wo, layer%out_dim, layer%n_embd)
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_q_a.weight', &
+         layer%d_wq_a, layer%n_embd, layer%q_lora_rank, fatal) .and. all_loaded
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_q_b.weight', &
+         layer%d_wq_b, layer%q_lora_rank, layer%q_full, fatal) .and. all_loaded
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_kv_a_mqa.weight', &
+         layer%d_wkv_a, layer%n_embd, layer%kv_a_dim, fatal) .and. all_loaded
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_k_b.weight', &
+         layer%d_wk_b, layer%qk_nope, layer%kv_lora_rank * layer%n_head, fatal) .and. all_loaded
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_v_b.weight', &
+         layer%d_wv_b, layer%kv_lora_rank, layer%v_head * layer%n_head, fatal) .and. all_loaded
+    all_loaded = load_q8_tensor(mdl, trim(pfx)//'attn_output.weight', &
+         layer%d_wo, layer%out_dim, layer%n_embd, fatal) .and. all_loaded
+
+    if (.not. all_loaded) then
+      call attn_free_layer(layer)
+      return
+    end if
 
     layer%loaded = .true.
+    if (present(ok)) ok = .true.
   end subroutine
 
   subroutine attn_free_layer(layer)
@@ -758,40 +800,78 @@ contains
 
   ! --- Private helpers ---
 
-  subroutine load_f32_tensor(mdl, name, d_arr, n)
-    use model
+  logical function load_f32_tensor(mdl, name, d_arr, n, fatal) result(ok)
+    use model, only: model_t, model_check_f32_vector, model_tensor_ptr
     type(model_t), intent(in) :: mdl
     character(len=*), intent(in) :: name
     real(4), device, allocatable, intent(out) :: d_arr(:)
     integer, intent(in) :: n
+    logical, intent(in) :: fatal
     type(c_ptr) :: p
     real(real32), pointer :: hp(:)
+    character(len=256) :: reason
+
+    ok = .false.
+    if (.not. model_check_f32_vector(mdl, name, n, reason)) then
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+
     p = model_tensor_ptr(mdl, name)
     if (.not. c_associated(p)) then
-      write(*,'(a,a)') 'WARN: tensor not found: ', name; return
+      call attn_load_fail('tensor has no data pointer: '//trim(name), fatal)
+      return
     end if
     call c_f_pointer(p, hp, [n])
     allocate(d_arr(n))
     d_arr = hp
-  end subroutine
+    ok = .true.
+  end function
 
-  subroutine load_q8_tensor(mdl, name, d_arr, n_cols, n_rows)
-    use model
+  logical function load_q8_tensor(mdl, name, d_arr, n_cols, n_rows, fatal) result(ok)
+    use model, only: model_t, model_check_q8_matrix, model_tensor_ptr
     type(model_t), intent(in) :: mdl
     character(len=*), intent(in) :: name
     integer(1), device, allocatable, intent(out) :: d_arr(:)
     integer, intent(in) :: n_cols, n_rows
+    logical, intent(in) :: fatal
     type(c_ptr) :: p
     integer(int8), pointer :: hp(:)
     integer :: nbytes
+    character(len=256) :: reason
+
+    ok = .false.
+    if (mod(n_cols, QK8) /= 0) then
+      write(reason,'(a,a,a,i0,a,i0)') 'tensor ', trim(name), &
+        ' has non-Q8 block-aligned column count ', n_cols, ' block ', QK8
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+    if (.not. model_check_q8_matrix(mdl, name, n_cols, n_rows, reason)) then
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+
     nbytes = n_rows * (n_cols / QK8) * BB8
     p = model_tensor_ptr(mdl, name)
     if (.not. c_associated(p)) then
-      write(*,'(a,a)') 'WARN: tensor not found: ', name; return
+      call attn_load_fail('tensor has no data pointer: '//trim(name), fatal)
+      return
     end if
     call c_f_pointer(p, hp, [nbytes])
     allocate(d_arr(nbytes))
     d_arr = hp
+    ok = .true.
+  end function
+
+  subroutine attn_load_fail(reason, fatal)
+    character(len=*), intent(in) :: reason
+    logical, intent(in) :: fatal
+
+    if (fatal) then
+      write(error_unit,'(a,a)') 'FATAL: attn_load_layer: ', trim(reason)
+      error stop 1
+    end if
   end subroutine
 
 end module attention

@@ -129,19 +129,13 @@ contains
     allocate(eng%d_ping(eng%n_embd))
     allocate(eng%d_pong(eng%n_embd))
 
-    p = model_tensor_ptr(mdl, 'output_norm.weight')
-    if (.not. c_associated(p)) then
-      write(*,'(a)') 'FAIL: output_norm.weight not found'; return
-    end if
+    call model_require_f32_vector(mdl, 'output_norm.weight', eng%n_embd, p)
     call c_f_pointer(p, hp_f32, [eng%n_embd])
     allocate(eng%d_output_norm(eng%n_embd))
     eng%d_output_norm = hp_f32
 
     nbytes = eng%n_vocab * (eng%n_embd / QK8) * BB8
-    p = model_tensor_ptr(mdl, 'output.weight')
-    if (.not. c_associated(p)) then
-      write(*,'(a)') 'FAIL: output.weight not found'; return
-    end if
+    call model_require_q8_matrix(mdl, 'output.weight', eng%n_embd, eng%n_vocab, p)
     call c_f_pointer(p, hp_bytes, [nbytes])
     allocate(eng%d_lm_head(nbytes))
     eng%d_lm_head = hp_bytes
