@@ -4,7 +4,9 @@
 #   make              — gfortran (fast dev iteration)
 #   make FC=nvfortran — nvfortran (CUDA Fortran, -tp=zen2)
 
-FC       := gfortran
+ifeq ($(origin FC),default)
+  FC := gfortran
+endif
 CC       ?= gcc
 OSHFORT  ?= oshfort
 OSHRUN   ?= oshrun
@@ -12,7 +14,7 @@ GPU_HOST ?= gpu-5-ib
 
 SRCDIR   := src
 TESTDIR  := tests
-BUILDDIR := build
+BUILDDIR ?= build
 MODDIR   := $(BUILDDIR)/mod
 
 FFLAGS_COMMON := -O2 -Wall -fPIC
@@ -38,10 +40,14 @@ OSHLIBS  := $(shell $(OSHFORT) --showme:link 2>/dev/null)
 
 # CUDA (nvfortran + nvcc for PTX assembly)
 CUDAFLAGS := -cuda -gpu=cc70
-NVCC     ?= /home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/cuda/12.9/bin/nvcc
+NVHPC_HOME ?= $(HOME)/nvidia/hpc_sdk/Linux_x86_64/26.3
+CUDA_HOME  ?= $(NVHPC_HOME)/cuda/12.9
+NVCC     ?= $(if $(wildcard $(CUDA_HOME)/bin/nvcc),$(CUDA_HOME)/bin/nvcc,nvcc)
 NVCCFLAGS := -arch=sm_70 -rdc=true -Wno-deprecated-gpu-targets
-PTXAS    ?= $(dir $(NVCC))ptxas
-GGUF     ?= /home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
+PTXAS    ?= $(if $(findstring /,$(NVCC)),$(dir $(NVCC))ptxas,ptxas)
+KIMI_K26_GGUF_DIR ?= $(HOME)/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL
+GGUF     ?= $(KIMI_K26_GGUF_DIR)/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
+CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2
 
 # --- Targets ---
 
@@ -353,21 +359,22 @@ bench-dot: $(BUILDDIR)/bench_dot
 
 decode: $(BUILDDIR)/test_decode
 	$(OSHRUN) -np 9 \
-	  --host 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2 \
+	  --host $(CLUSTER_HOSTS) \
 	  --bind-to socket --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/test_decode \
-	  /home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
+	  $(GGUF)
 
 bench-moe: $(BUILDDIR)/bench_moe
 	$(OSHRUN) -np 9 \
-	  --host 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2 \
+	  --host $(CLUSTER_HOSTS) \
 	  --bind-to socket --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/bench_moe
 
 # === Oracle ggml (CPU reference, upstream vierge) ===
 
-LLAMA_DIR    := /home/nicolas/llama.cpp
-GGML_LIBDIR  := $(LLAMA_DIR)/build-cpu/ggml/src
+LLAMA_DIR    ?= $(HOME)/llama.cpp
+GGML_BUILD_DIR ?= $(LLAMA_DIR)/build-cpu
+GGML_LIBDIR  ?= $(GGML_BUILD_DIR)/ggml/src
 GGML_LIBS    := $(GGML_LIBDIR)/libggml-cpu.a $(GGML_LIBDIR)/libggml-base.a \
                 $(GGML_LIBDIR)/libggml.a
 ORACLE_LINK  := $(GGML_LIBS) -lstdc++ -lm -lpthread -ldl -lgomp
@@ -488,9 +495,10 @@ CORE_SMOKE_BINS := $(BUILDDIR)/test_oracle_sanity \
 
 smoke-core:
 	@if [ "$$(hostname -s)" = "gpu-5" ] || [ "$$(hostname)" = "$(GPU_HOST)" ]; then \
-	  make FC=nvfortran smoke-core-local GGUF="$(GGUF)"; \
+	  $(MAKE) FC=nvfortran smoke-core-local GGUF="$(GGUF)" BUILDDIR="$(BUILDDIR)" \
+	    LLAMA_DIR="$(LLAMA_DIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)"; \
 	else \
-	  ssh $(GPU_HOST) '$(CURDIR)/scripts/gpu-run.sh make FC=nvfortran smoke-core-local GGUF="$(GGUF)"'; \
+	  ssh $(GPU_HOST) 'KIMI_ENGINE_ROOT="$(CURDIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)" "$(CURDIR)/scripts/gpu-run.sh" make FC=nvfortran smoke-core-local GGUF="$(GGUF)" BUILDDIR="$(BUILDDIR)" LLAMA_DIR="$(LLAMA_DIR)"'; \
 	fi
 
 smoke-core-local: smoke-core-build smoke-core-run
