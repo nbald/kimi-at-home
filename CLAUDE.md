@@ -18,8 +18,10 @@ Replaces the llama.cpp fork.
   SIMD instructions no compiler auto-generates (vpmaddubsw). Assembled
   by `gcc -c`, called from Fortran via `bind(C)`.
 - CUDA Fortran (nvfortran) for GPU kernels.
-- ISO_C_BINDING for mmap, future ggml flash attention binding, and
-  the ASM kernel. Minimize C surface.
+- PTX assembly kernels (`src/gpu_*.ptx`) assembled by nvcc, launched
+  via CUDA driver API.
+- ISO_C_BINDING for mmap, ASM kernel, and CUDA driver API. Minimize
+  C surface.
 
 ## Compiler rules
 
@@ -39,9 +41,15 @@ Tests in `tests/`. Work tracking in `work/`.
 
 Key files:
 ```
+src/engine.cuf         Decode loop, CUDA graph, MoE orchestration
+src/attention.cuf      MLA: RMSNorm, Q/KV proj, RoPE, flash attn
+src/gpu_gemv_sm70.ptx  Full PTX GEMV kernel (800 GB/s on V100)
+src/gpu_attn_sm70.ptx  Flash attention PTX kernel
+src/moe.f90            Router, placement, partition
+src/dispatch.f90       SHMEM dispatch protocol
+src/worker.f90         Worker: receive, SwiGLU compute, respond
 src/quant.f90          Q4_0/Q8_0: 3 backends (F32, int-accum, ASM)
 src/quant_avx2.S       AVX2 kernels (vpmaddubsw, vcvtph2ps)
-src/worker.f90         Selected-expert matvec, backend selectable
 src/gguf.f90           GGUF v3 parser, mmap-based
 src/fmmap.f90          POSIX mmap wrapper
 src/shmem.f90          OpenSHMEM bindings
