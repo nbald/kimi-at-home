@@ -33,6 +33,9 @@ program test_attn
   call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
 
   ! --- Test 1: load attention layer ---
+  call test_topk_capacity_contract()
+  write(*,'(a)') '  PASS topk capacity contract'
+
   call test_missing_tensor_status()
   write(*,'(a)') '  PASS missing tensor contract'
 
@@ -63,6 +66,41 @@ program test_attn
   write(*,'(a)') 'PASS'
 
 contains
+
+  subroutine test_topk_capacity_contract()
+    logical :: ok
+    character(len=160) :: reason
+
+    call topk_select_check_capacity(384, 8, ok, reason)
+    if (.not. ok) then
+      write(*,'(a,a)') 'FAIL: K2.6 router shape rejected: ', trim(reason)
+      error stop
+    end if
+
+    call topk_select_check_capacity(TOPK_SELECT_MAX_EXPERTS, 8, ok, reason)
+    if (.not. ok) then
+      write(*,'(a,a)') 'FAIL: max supported router shape rejected: ', trim(reason)
+      error stop
+    end if
+
+    call topk_select_check_capacity(TOPK_SELECT_MAX_EXPERTS + 1, 8, ok, reason)
+    if (ok) then
+      write(*,'(a)') 'FAIL: oversized expert count accepted'
+      error stop
+    end if
+
+    call topk_select_check_capacity(384, 385, ok, reason)
+    if (ok) then
+      write(*,'(a)') 'FAIL: n_used > n_expert accepted'
+      error stop
+    end if
+
+    call topk_select_check_capacity(0, 1, ok, reason)
+    if (ok) then
+      write(*,'(a)') 'FAIL: non-positive n_expert accepted'
+      error stop
+    end if
+  end subroutine
 
   subroutine test_missing_tensor_status()
     type(model_t) :: fake

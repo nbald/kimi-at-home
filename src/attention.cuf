@@ -9,6 +9,7 @@ module attention
   private
 
   integer, parameter :: QK8 = 32, BB8 = 34
+  integer, parameter, public :: TOPK_SELECT_MAX_EXPERTS = 512
   real(4), parameter :: RMS_EPS = 1.0e-5
 
   type, public :: attn_layer_t
@@ -98,9 +99,32 @@ module attention
   public :: extract_q_pe_k, f32_gemv_k, sigmoid_bias_k, silu_mul_k
   public :: vec_add_k, vec_iadd_k
   public :: topk_select_k
+  public :: topk_select_check_capacity
   public :: merge_workers_k
 
 contains
+
+  subroutine topk_select_check_capacity(n_expert, n_used, ok, reason)
+    integer, intent(in) :: n_expert, n_used
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: reason
+
+    ok = .false.
+    reason = ''
+    if (n_expert <= 0) then
+      write(reason, '(a,i0)') 'n_expert must be positive, got ', n_expert
+    else if (n_expert > TOPK_SELECT_MAX_EXPERTS) then
+      write(reason, '(a,i0,a,i0)') 'n_expert=', n_expert, &
+           ' exceeds topk_select_k shared capacity=', TOPK_SELECT_MAX_EXPERTS
+    else if (n_used <= 0) then
+      write(reason, '(a,i0)') 'n_used must be positive, got ', n_used
+    else if (n_used > n_expert) then
+      write(reason, '(a,i0,a,i0)') 'n_used=', n_used, &
+           ' exceeds n_expert=', n_expert
+    else
+      ok = .true.
+    end if
+  end subroutine
 
   ! --- RMSNorm GPU kernel ---
   attributes(global) subroutine rms_norm_k(x, w, y, n)
@@ -291,13 +315,16 @@ contains
     integer, value :: n_expert, n_used
     real(4), value :: scaling
 
-    real(4), shared :: s_biased(512)
+    real(4), shared :: s_biased(TOPK_SELECT_MAX_EXPERTS)
     real(4), shared :: wv(32)
     integer, shared :: wi(32)
     integer :: tid, k, i, best_idx
     real(4) :: my_val, best_val, wsum
 
     tid = threadIdx%x
+    if (n_expert <= 0 .or. n_expert > TOPK_SELECT_MAX_EXPERTS) return
+    if (n_used <= 0 .or. n_used > n_expert) return
+
     do i = tid, n_expert, 32
       s_biased(i) = biased(i)
     end do

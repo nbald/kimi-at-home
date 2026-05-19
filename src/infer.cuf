@@ -461,6 +461,12 @@ contains
     n_ff = params%n_ff_exp
     n_ff_dense = params%n_ff_dense
     scaling = params%routed_scaling_factor
+    call topk_select_check_capacity(n_expert, n_used, ok, reason)
+    if (.not. ok) then
+      write(error_unit,'(a,a)') 'engine_load_moe: unsupported router top-k shape: ', &
+           trim(reason)
+      error stop 1
+    end if
 
     eng%n_workers = n_workers
     eng%n_expert = n_expert
