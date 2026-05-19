@@ -63,6 +63,7 @@ module gpu_launch
 
   type(c_ptr) :: cu_attn_mod = c_null_ptr
   type(c_ptr) :: cu_attn_vec_k = c_null_ptr
+  type(c_ptr) :: cu_attn_batch_k = c_null_ptr
   logical :: attn_loaded = .false.
   character(len=1024) :: attn_cubin_path = ''
 
@@ -70,7 +71,7 @@ module gpu_launch
   public :: gpu_launch_gemv_batched_s
   public :: gpu_launch_gemm_s
   public :: gpu_launch_cleanup, gpu_launch_gemv_bench
-  public :: gpu_launch_attn_init, gpu_launch_attn_vec
+  public :: gpu_launch_attn_init, gpu_launch_attn_vec, gpu_launch_attn_batch
 
 contains
 
@@ -344,6 +345,9 @@ contains
     rc = cuModuleGetFunction(cu_attn_vec_k, cu_attn_mod, &
          'mla_attn_vec_f32'//c_null_char)
     call check_cu(rc, 'cuModuleGetFunction', 'mla_attn_vec_f32', attn_cubin_path)
+    rc = cuModuleGetFunction(cu_attn_batch_k, cu_attn_mod, &
+         'mla_attn_batch_f32'//c_null_char)
+    call check_cu(rc, 'cuModuleGetFunction', 'mla_attn_batch_f32', attn_cubin_path)
     attn_loaded = .true.
   end subroutine
 
@@ -384,6 +388,49 @@ contains
     rc = cuLaunchKernel(cu_attn_vec_k, n_head, 1, 1, 32, 4, 1, &
          16, c_stream, args, c_null_ptr)
     call check_cu(rc, 'cuLaunchKernel', 'mla_attn_vec_f32', attn_cubin_path)
+  end subroutine
+
+  ! Batch attention: grid (n_head, n_tokens). C queries against shared KV cache.
+  ! Causal: token t attends to positions 0..n_ctx_base+t.
+  subroutine gpu_launch_attn_batch(d_q_abs, d_q_pe, d_kv, d_v_out, &
+       n_ctx_base, n_tokens, kv_stride, scale, n_head, stream)
+    real(4), device, target, intent(in)    :: d_q_abs(*)
+    real(4), device, target, intent(in)    :: d_q_pe(*)
+    real(4), device, target, intent(in)    :: d_kv(*)
+    real(4), device, target, intent(out)   :: d_v_out(*)
+    integer, intent(in) :: n_ctx_base, n_tokens, kv_stride, n_head
+    real(4), intent(in) :: scale
+    integer(cuda_stream_kind), intent(in) :: stream
+
+    type(c_devptr) :: p_qa, p_qp, p_kv, p_vo
+    type(c_ptr), target :: cp_qa, cp_qp, cp_kv, cp_vo
+    integer(c_int), target :: c_nctx_base, c_ntok, c_stride
+    real(c_float), target :: c_scale
+    type(c_ptr) :: args(8), c_stream
+    integer(c_int) :: rc
+
+    p_qa = c_devloc(d_q_abs(1)); cp_qa = transfer(p_qa, cp_qa)
+    p_qp = c_devloc(d_q_pe(1));  cp_qp = transfer(p_qp, cp_qp)
+    p_kv = c_devloc(d_kv(1));    cp_kv = transfer(p_kv, cp_kv)
+    p_vo = c_devloc(d_v_out(1)); cp_vo = transfer(p_vo, cp_vo)
+    c_nctx_base = n_ctx_base
+    c_ntok = n_tokens
+    c_stride = kv_stride
+    c_scale = scale
+
+    args(1) = c_loc(cp_qa)
+    args(2) = c_loc(cp_qp)
+    args(3) = c_loc(cp_kv)
+    args(4) = c_loc(cp_vo)
+    args(5) = c_loc(c_nctx_base)
+    args(6) = c_loc(c_ntok)
+    args(7) = c_loc(c_stride)
+    args(8) = c_loc(c_scale)
+
+    c_stream = transfer(stream, c_stream)
+    rc = cuLaunchKernel(cu_attn_batch_k, n_head, n_tokens, 1, 32, 4, 1, &
+         16, c_stream, args, c_null_ptr)
+    call check_cu(rc, 'cuLaunchKernel', 'mla_attn_batch_f32', attn_cubin_path)
   end subroutine
 
 end module gpu_launch

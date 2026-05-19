@@ -365,3 +365,263 @@ END_CTX:
 DONE:
     ret;
 }
+
+// Batch MLA attention: C query tokens against shared KV cache.
+// Grid: (n_head, n_tokens, 1). Block: (32, 4, 1) = 128 threads.
+// blockIdx.x = head, blockIdx.y = token index t within chunk.
+// Causal: token t attends to KV positions 0..n_ctx_base+t (inclusive).
+// Q/V layouts: [kv_lora_rank * n_head, n_tokens] column-major in token dim.
+// Q_pe layout: [qk_rope * n_head, n_tokens] column-major.
+// KV cache: [kv_dim, max_ctx] F32 column-major (shared, read-only).
+.entry mla_attn_batch_f32(
+    .param .u64 param_q_abs,
+    .param .u64 param_q_pe,
+    .param .u64 param_kv,
+    .param .u64 param_v_out,
+    .param .u32 param_n_ctx_base,
+    .param .u32 param_n_tokens,
+    .param .u32 param_kv_stride,
+    .param .f32 param_scale
+)
+{
+    .reg .u64 q_abs_base, q_pe_base, kv_base, v_out_base;
+    .reg .u32 n_ctx_base, n_tokens, kv_stride, head_id, tok_id, tid, warp_id, lane;
+    .reg .f32 scale;
+    .reg .u32 tmp32, n_ctx;
+    .reg .u64 tmp64, addr;
+    .reg .f32 kq_max, kq_sum, score, old_max, rescale, exp_score;
+    .reg .f32 val, acc, qval, kval;
+    .reg .pred p;
+
+    ld.param.u64 q_abs_base, [param_q_abs];
+    ld.param.u64 q_pe_base, [param_q_pe];
+    ld.param.u64 kv_base, [param_kv];
+    ld.param.u64 v_out_base, [param_v_out];
+    ld.param.u32 n_ctx_base, [param_n_ctx_base];
+    ld.param.u32 n_tokens, [param_n_tokens];
+    ld.param.u32 kv_stride, [param_kv_stride];
+    ld.param.f32 scale, [param_scale];
+
+    mov.u32 head_id, %ctaid.x;
+    mov.u32 tok_id, %ctaid.y;
+    mov.u32 warp_id, %tid.y;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 tid, warp_id, 32, lane;
+
+    // Causal context for this token: n_ctx_base + tok_id + 1
+    add.u32 n_ctx, n_ctx_base, tok_id;
+    add.u32 n_ctx, n_ctx, 1;
+
+    // Q_absorbed for this (head, token):
+    //   q_abs_base + tok_id * (512 * n_head * 4) + head_id * (512 * 4)
+    .reg .u64 q_abs_head, q_pe_head;
+    .reg .u32 head_off_abs, head_off_pe, tok_off_abs, tok_off_pe;
+    // Per-head stride: 512 * 4 = 2048 bytes
+    mul.lo.u32 head_off_abs, head_id, 2048;
+    // Per-token stride: 512 * n_head * 4 bytes. n_head = gridDim.x.
+    .reg .u32 n_head_grid;
+    mov.u32 n_head_grid, %nctaid.x;
+    mul.lo.u32 tok_off_abs, n_head_grid, 2048;
+    mul.lo.u32 tok_off_abs, tok_off_abs, tok_id;
+    add.u32 tok_off_abs, tok_off_abs, head_off_abs;
+    cvt.u64.u32 tmp64, tok_off_abs;
+    add.u64 q_abs_head, q_abs_base, tmp64;
+
+    // Q_pe: q_pe_base + tok_id * (64 * n_head * 4) + head_id * (64 * 4)
+    mul.lo.u32 head_off_pe, head_id, 256;  // 64 * 4
+    mul.lo.u32 tok_off_pe, n_head_grid, 256;
+    mul.lo.u32 tok_off_pe, tok_off_pe, tok_id;
+    add.u32 tok_off_pe, tok_off_pe, head_off_pe;
+    cvt.u64.u32 tmp64, tok_off_pe;
+    add.u64 q_pe_head, q_pe_base, tmp64;
+
+    // V_out base for this token (head offset applied at store time)
+    .reg .u64 v_out_tok;
+    .reg .u32 tok_off_v;
+    mul.lo.u32 tok_off_v, n_head_grid, 2048;
+    mul.lo.u32 tok_off_v, tok_off_v, tok_id;
+    cvt.u64.u32 tmp64, tok_off_v;
+    add.u64 v_out_tok, v_out_base, tmp64;
+
+    mov.f32 kq_max, 0fFF7FFFFF;
+    mov.f32 kq_sum, 0f00000000;
+
+    .reg .f32 v_acc0, v_acc1, v_acc2, v_acc3;
+    mov.f32 v_acc0, 0f00000000;
+    mov.f32 v_acc1, 0f00000000;
+    mov.f32 v_acc2, 0f00000000;
+    mov.f32 v_acc3, 0f00000000;
+
+    .reg .u32 j, base_idx, byte_off;
+    .reg .u64 kv_col_base;
+    .reg .u32 kv_stride_bytes;
+    .reg .u32 col_off_u32;
+    .reg .u64 col_off;
+    .reg .f32 partial_sum;
+    .reg .f32 qa0, qa1, qa2, qa3;
+    .reg .u64 qa_addr, k_addr;
+    .reg .f32 qp_val, kp_val;
+    .reg .u64 qp_addr, kp_addr;
+    .reg .u32 pe_byte_off, k_pe_byte_off;
+    .reg .f32 final_score;
+    .reg .f32 s0, s1, s2, s3;
+    .reg .f32 neg_80;
+    .reg .f32 v0, v1, v2, v3;
+    .reg .u64 v_addr;
+    .reg .f32 inv_sum;
+    .reg .pred pz;
+    .reg .u64 out_addr;
+    .reg .u32 out_off;
+    .shared .align 4 .f32 smem_scores_b[4];
+    .reg .u32 smem_off_b;
+
+    mul.lo.u32 kv_stride_bytes, kv_stride, 4;
+    mul.lo.u32 base_idx, tid, 4;
+
+    mov.u32 j, 0;
+B_LOOP_CTX:
+    setp.ge.u32 p, j, n_ctx;
+    @p bra B_END_CTX;
+
+    mul.lo.u32 col_off_u32, j, kv_stride_bytes;
+    cvt.u64.u32 col_off, col_off_u32;
+    add.u64 kv_col_base, kv_base, col_off;
+
+    mov.f32 partial_sum, 0f00000000;
+
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra B_SKIP_DOT512;
+
+    mul.lo.u32 byte_off, base_idx, 4;
+    cvt.u64.u32 tmp64, byte_off;
+    add.u64 qa_addr, q_abs_head, tmp64;
+    ld.global.f32 qa0, [qa_addr];
+    ld.global.f32 qa1, [qa_addr+4];
+    ld.global.f32 qa2, [qa_addr+8];
+    ld.global.f32 qa3, [qa_addr+12];
+
+    add.u64 k_addr, kv_col_base, tmp64;
+    ld.global.f32 kval, [k_addr];
+    fma.rn.f32 partial_sum, qa0, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+4];
+    fma.rn.f32 partial_sum, qa1, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+8];
+    fma.rn.f32 partial_sum, qa2, kval, partial_sum;
+    ld.global.f32 kval, [k_addr+12];
+    fma.rn.f32 partial_sum, qa3, kval, partial_sum;
+
+B_SKIP_DOT512:
+
+    setp.lt.u32 p, tid, 64;
+    @!p bra B_SKIP_DOT64;
+
+    mul.lo.u32 pe_byte_off, tid, 4;
+    cvt.u64.u32 tmp64, pe_byte_off;
+    add.u64 qp_addr, q_pe_head, tmp64;
+    ld.global.f32 qp_val, [qp_addr];
+
+    add.u32 k_pe_byte_off, pe_byte_off, 2048;
+    cvt.u64.u32 tmp64, k_pe_byte_off;
+    add.u64 kp_addr, kv_col_base, tmp64;
+    ld.global.f32 kp_val, [kp_addr];
+    fma.rn.f32 partial_sum, qp_val, kp_val, partial_sum;
+
+B_SKIP_DOT64:
+
+    call (partial_sum), warp_reduce_sum_attn, (partial_sum);
+
+    setp.eq.u32 p, lane, 0;
+    @!p bra B_SKIP_WARP_WRITE;
+    mul.lo.u32 tmp32, warp_id, 4;
+    mov.u32 smem_off_b, smem_scores_b;
+    add.u32 smem_off_b, smem_off_b, tmp32;
+    st.shared.f32 [smem_off_b], partial_sum;
+B_SKIP_WARP_WRITE:
+    bar.sync 0;
+
+    mov.f32 final_score, 0f00000000;
+    setp.eq.u32 p, tid, 0;
+    @!p bra B_SKIP_FINAL_SUM;
+    ld.shared.f32 s0, [smem_scores_b];
+    ld.shared.f32 s1, [smem_scores_b+4];
+    ld.shared.f32 s2, [smem_scores_b+8];
+    ld.shared.f32 s3, [smem_scores_b+12];
+    add.f32 final_score, s0, s1;
+    add.f32 final_score, final_score, s2;
+    add.f32 final_score, final_score, s3;
+    mul.f32 final_score, final_score, scale;
+    st.shared.f32 [smem_scores_b], final_score;
+B_SKIP_FINAL_SUM:
+    bar.sync 0;
+    ld.shared.f32 score, [smem_scores_b];
+
+    mov.f32 old_max, kq_max;
+    max.f32 kq_max, kq_max, score;
+
+    mov.f32 neg_80, 0fC2A00000;
+    sub.f32 rescale, old_max, kq_max;
+    mul.f32 rescale, rescale, 0f3FB8AA3B;
+    max.f32 rescale, rescale, neg_80;
+    ex2.approx.f32 rescale, rescale;
+
+    sub.f32 exp_score, score, kq_max;
+    mul.f32 exp_score, exp_score, 0f3FB8AA3B;
+    max.f32 exp_score, exp_score, neg_80;
+    ex2.approx.f32 exp_score, exp_score;
+
+    fma.rn.f32 kq_sum, kq_sum, rescale, exp_score;
+
+    mul.f32 v_acc0, v_acc0, rescale;
+    mul.f32 v_acc1, v_acc1, rescale;
+    mul.f32 v_acc2, v_acc2, rescale;
+    mul.f32 v_acc3, v_acc3, rescale;
+
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra B_SKIP_V_ACCUM;
+
+    mul.lo.u32 byte_off, base_idx, 4;
+    cvt.u64.u32 tmp64, byte_off;
+    add.u64 v_addr, kv_col_base, tmp64;
+    ld.global.f32 v0, [v_addr];
+    ld.global.f32 v1, [v_addr+4];
+    ld.global.f32 v2, [v_addr+8];
+    ld.global.f32 v3, [v_addr+12];
+
+    fma.rn.f32 v_acc0, exp_score, v0, v_acc0;
+    fma.rn.f32 v_acc1, exp_score, v1, v_acc1;
+    fma.rn.f32 v_acc2, exp_score, v2, v_acc2;
+    fma.rn.f32 v_acc3, exp_score, v3, v_acc3;
+
+B_SKIP_V_ACCUM:
+    bar.sync 0;
+
+    add.u32 j, j, 1;
+    bra B_LOOP_CTX;
+
+B_END_CTX:
+
+    setp.gt.f32 pz, kq_sum, 0f00000000;
+    @!pz mov.f32 inv_sum, 0f00000000;
+    @pz rcp.approx.f32 inv_sum, kq_sum;
+
+    mul.f32 v_acc0, v_acc0, inv_sum;
+    mul.f32 v_acc1, v_acc1, inv_sum;
+    mul.f32 v_acc2, v_acc2, inv_sum;
+    mul.f32 v_acc3, v_acc3, inv_sum;
+
+    setp.lt.u32 p, base_idx, 512;
+    @!p bra B_DONE;
+
+    mul.lo.u32 out_off, head_id, 2048;
+    mul.lo.u32 byte_off, base_idx, 4;
+    add.u32 out_off, out_off, byte_off;
+    cvt.u64.u32 tmp64, out_off;
+    add.u64 out_addr, v_out_tok, tmp64;
+    st.global.f32 [out_addr], v_acc0;
+    st.global.f32 [out_addr+4], v_acc1;
+    st.global.f32 [out_addr+8], v_acc2;
+    st.global.f32 [out_addr+12], v_acc3;
+
+B_DONE:
+    ret;
+}
