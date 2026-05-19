@@ -89,17 +89,17 @@ program prepare_engine
   write(*,'(a)') '  copying shared expert...'
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_shexp.weight'
-    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_exp, tp)
     call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_gu_bytes, trim(tname))
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_shexp.weight'
-    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_exp, tp)
     call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_gu_bytes, trim(tname))
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_shexp.weight'
-    call model_require_q8_matrix(mdl, trim(tname), layout%n_ff_dense, layout%n_embd, tp)
+    call model_require_q8_matrix(mdl, trim(tname), layout%n_ff_exp, layout%n_embd, tp)
     call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_d_bytes, trim(tname))
   end do
 

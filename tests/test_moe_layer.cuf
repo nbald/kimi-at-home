@@ -1,7 +1,7 @@
 ! test_moe_layer.cuf — Compare MoE dispatch+merge against CPU oracle.
 ! Run: oshrun -np 9 ... build/test_moe_layer <shard1.gguf>
-! PE 0: engine on GPU, computes 1 token through 2 layers, then
-!       re-runs layer 1 MoE on a known input and compares vs oracle.
+! PE 0: engine on GPU, runs layer 1 MoE on a known input and compares
+!       the distributed production path against local CPU oracles.
 ! PE 1-8: workers (same as test_decode)
 program test_moe_layer
   use shmem
@@ -11,16 +11,17 @@ program test_moe_layer
   use iso_fortran_env, only: int8, int64, real32
   use model, only: model_t, model_load, model_load_params, model_unload, &
                    model_tensor_ptr, model_params_t
-  use infer, only: engine_t, engine_load, engine_load_moe, engine_free, &
-                   engine_decode_token, engine_route_moe_layer, &
+  use infer, only: engine_t, engine_load_moe, engine_free, &
+                   engine_route_moe_layer, &
                    engine_launch_shared_expert, engine_dispatch_moe_layer, &
                    engine_merge_moe_layer
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free, &
                       dispatch_shutdown
   use moe, only: moe_config_t, moe_config_init
   use worker, only: worker_state_t, worker_init, worker_loop, &
-                    worker_swiglu_expert
-  use gpu_launch, only: gpu_launch_init, gpu_launch_attn_init
+                    worker_swiglu_expert, WORKER_BACKEND_ASM, &
+                    WORKER_BACKEND_F32
+  use gpu_launch, only: gpu_launch_init
   use ggml_oracle
   use utils, only: stdout_line_buffered, get_bindir
   !$ use omp_lib
@@ -30,7 +31,7 @@ program test_moe_layer
 
   integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
-  type(model_params_t) :: params
+  type(model_params_t) :: params, probe_params
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
@@ -57,6 +58,11 @@ program test_moe_layer
       error stop
     end if
     params = mdl%params
+    if (params%n_ff_exp <= 0) then
+      probe_params = model_load_params(trim(gguf_path))
+      params%n_ff_exp = probe_params%n_ff_exp
+    end if
+    call require_params_loaded(params)
   else
     params = model_load_params(trim(gguf_path))
     call require_params_loaded(params)
@@ -110,18 +116,25 @@ contains
 
     real(4), allocatable :: h_input(:), h_normed(:), h_ffn_norm(:)
     real(4), allocatable :: h_moe_gpu(:), h_moe_ref(:)
-    real(4), allocatable :: h_expert_out(:), h_merged(:), h_shexp_out(:)
+    real(4), allocatable :: h_expert_out(:), h_expert_f32(:)
+    real(4), allocatable :: h_merged(:), h_routed_f32(:), h_shexp_out(:)
     integer, allocatable :: gpu_ids(:), ref_ids(:)
     real(4), allocatable :: gpu_wts(:), ref_wts(:)
+    integer(int64) :: clk_rate
+    integer(int64) :: t_route0, t_route1, t_shared1, t_dispatch1
+    integer(int64) :: t_merge0, t_merge1, t_q8_0, t_q8_1, t_f32_0, t_f32_1
 
     pass = 0; fail = 0
     call oracle_cpu_init()
+    call system_clock(count_rate=clk_rate)
     call cuda_select_device(1, 'test_moe_layer')
     call gpu_launch_init(trim(get_bindir())//'q8_gemv.cubin')
-    call gpu_launch_attn_init(trim(get_bindir())//'mla_attn.cubin')
 
-    call engine_load(eng, mdl)
-    call engine_load_moe(eng, n_workers, mdl%params, MAX_CTX)
+    eng%n_layers = mdl%params%n_layer
+    eng%n_embd = mdl%params%n_embd
+    eng%n_vocab = mdl%params%vocab_size
+    call cuda_check(cudaStreamCreate(eng%stream), 'test_moe_layer MoE stream create')
+    call engine_load_moe(eng, n_workers, params, MAX_CTX)
     write(*,'(a)') '  waiting for workers...'
     call shmem_barrier_all()
 
@@ -134,11 +147,6 @@ contains
 
     write(*,'(a)') '=== test_moe_layer: MoE dispatch vs CPU oracle ==='
 
-    ! First: warm up the cluster with a full decode
-    call engine_decode_token(eng, disp, mdl, 11470, 0, moe_cfg)
-    call cuda_check(cudaStreamSynchronize(eng%stream), 'test_moe_layer warmup sync')
-    write(*,'(a)') '  warmup done'
-
     ! Now: run JUST the MoE part of layer 1 on a known input
     allocate(h_input(n_embd), h_normed(n_embd), h_ffn_norm(n_embd))
     allocate(h_moe_gpu(n_embd), h_moe_ref(n_embd))
@@ -148,6 +156,23 @@ contains
     do i = 1, n_embd
       h_input(i) = sin(real(i) * 0.013) * 0.5 + cos(real(i) * 0.0037) * 0.3
     end do
+
+    ! Warm up only the MoE path under test. This avoids folding first-touch
+    ! worker scratch allocation and CUDA launch setup into the focused timing.
+    block
+      real(4), device, allocatable :: d_warm(:), d_warm_out(:)
+
+      allocate(d_warm(n_embd), d_warm_out(n_embd))
+      d_warm = h_input
+      d_warm_out = 0.0
+      call engine_route_moe_layer(eng, d_warm, il)
+      call engine_launch_shared_expert(eng, il)
+      call engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
+      call engine_merge_moe_layer(eng, disp, d_warm_out, il)
+      call cuda_check(cudaStreamSynchronize(eng%stream), 'test_moe_layer warmup sync')
+      deallocate(d_warm, d_warm_out)
+      write(*,'(a)') '  MoE-only warmup done'
+    end block
 
     ! Load ffn_norm to host (avoid device-to-device slice copy)
     block
@@ -166,14 +191,21 @@ contains
 
       allocate(d_in(n_embd), d_out(n_embd))
       d_in = h_input
+      d_out = 0.0
 
+      call system_clock(t_route0)
       call engine_route_moe_layer(eng, d_in, il)
+      call system_clock(t_route1)
       call engine_launch_shared_expert(eng, il)
+      call system_clock(t_shared1)
       call engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
+      call system_clock(t_dispatch1)
       gpu_ids(1:n_used) = eng%sel_ids(1:n_used)
       gpu_wts(1:n_used) = eng%sel_wts(1:n_used)
+      call system_clock(t_merge0)
       call engine_merge_moe_layer(eng, disp, d_out, il)
       call cuda_check(cudaStreamSynchronize(stream0), 'test_moe_layer merge sync')
+      call system_clock(t_merge1)
       h_moe_gpu = d_out
 
       deallocate(d_in, d_out)
@@ -228,8 +260,10 @@ contains
     end if
 
     ! Expert SwiGLU on CPU for each selected expert
-    allocate(h_expert_out(n_embd), h_merged(n_embd))
+    allocate(h_expert_out(n_embd), h_expert_f32(n_embd))
+    allocate(h_merged(n_embd), h_routed_f32(n_embd))
     h_merged = 0.0
+    h_routed_f32 = 0.0
     block
       type(c_ptr) :: gp, up, dp
       integer(1), pointer :: gb(:), ub(:), db(:)
@@ -247,6 +281,7 @@ contains
       call c_f_pointer(up, ub, [int(n_expert, 8) * es_gu])
       call c_f_pointer(dp, db, [int(n_expert, 8) * es_d])
 
+      call system_clock(t_q8_0)
       do k = 1, n_used
         eid = ref_ids(k)
         eoff_g = int(eid - 1, 8) * es_gu
@@ -257,10 +292,35 @@ contains
              gb(eoff_g+1 : eoff_g+es_gu), &
              ub(eoff_u+1 : eoff_u+es_gu), &
              db(eoff_d+1 : eoff_d+es_d), &
-             h_normed, n_embd, n_ff, h_expert_out)
+             h_normed, n_embd, n_ff, h_expert_out, WORKER_BACKEND_ASM)
         h_merged = h_merged + ref_wts(k) * h_expert_out
       end do
+      call system_clock(t_q8_1)
+
+      call system_clock(t_f32_0)
+      do k = 1, n_used
+        eid = ref_ids(k)
+        eoff_g = int(eid - 1, 8) * es_gu
+        eoff_u = int(eid - 1, 8) * es_gu
+        eoff_d = int(eid - 1, 8) * es_d
+
+        call worker_swiglu_expert( &
+             gb(eoff_g+1 : eoff_g+es_gu), &
+             ub(eoff_u+1 : eoff_u+es_gu), &
+             db(eoff_d+1 : eoff_d+es_d), &
+             h_normed, n_embd, n_ff, h_expert_f32, WORKER_BACKEND_F32)
+        h_routed_f32 = h_routed_f32 + ref_wts(k) * h_expert_f32
+      end do
+      call system_clock(t_f32_1)
     end block
+
+    call print_q8_impact_report(h_merged, h_routed_f32, n_embd, &
+         elapsed_ms(t_route0, t_route1, clk_rate), &
+         elapsed_ms(t_route1, t_shared1, clk_rate), &
+         elapsed_ms(t_shared1, t_dispatch1, clk_rate), &
+         elapsed_ms(t_merge0, t_merge1, clk_rate), &
+         elapsed_ms(t_q8_0, t_q8_1, clk_rate), &
+         elapsed_ms(t_f32_0, t_f32_1, clk_rate))
 
     ! Shared expert on CPU
     allocate(h_shexp_out(n_embd))
@@ -346,6 +406,40 @@ contains
       wsum = wsum + wts(i)
     end do
     wts = wts / max(wsum, 1.0e-20) * scale
+  end subroutine
+
+  real(4) function elapsed_ms(t0, t1, rate) result(ms)
+    integer(int64), intent(in) :: t0, t1, rate
+
+    ms = real(t1 - t0, 4) / real(rate, 4) * 1000.0
+  end function
+
+  subroutine print_q8_impact_report(q8_routed, f32_routed, n_embd, &
+       route_ms, shared_launch_ms, dispatch_ms, merge_ms, q8_ref_ms, f32_ref_ms)
+    real(4), intent(in) :: q8_routed(:), f32_routed(:)
+    integer, intent(in) :: n_embd
+    real(4), intent(in) :: route_ms, shared_launch_ms, dispatch_ms, merge_ms
+    real(4), intent(in) :: q8_ref_ms, f32_ref_ms
+    real(4) :: l2_q8, l2_f32, l2_diff, rel_err, max_err
+
+    l2_q8 = sqrt(sum(q8_routed(1:n_embd)**2))
+    l2_f32 = sqrt(sum(f32_routed(1:n_embd)**2))
+    l2_diff = sqrt(sum((q8_routed(1:n_embd) - f32_routed(1:n_embd))**2))
+    rel_err = l2_diff / max(l2_f32, 1.0e-10)
+    max_err = maxval(abs(q8_routed(1:n_embd) - f32_routed(1:n_embd)))
+
+    write(*,'(a)') '  MoE Q8 impact (focused layer 1 path):'
+    write(*,'(a,f9.3,a,f9.3)') '    routed L2: q8=', l2_q8, ' f32=', l2_f32
+    write(*,'(a,es10.3,a,es10.3)') '    routed q8-vs-f32 rel_err=', rel_err, &
+         ' max_err=', max_err
+    write(*,'(a)') '    production path timing (ms):'
+    write(*,'(a,f8.3)') '      route GPU + D2H sync point: ', route_ms
+    write(*,'(a,f8.3)') '      shared expert launch:       ', shared_launch_ms
+    write(*,'(a,f8.3)') '      dispatch+worker roundtrip:  ', dispatch_ms
+    write(*,'(a,f8.3)') '      merge incl H2D response:    ', merge_ms
+    write(*,'(a)') '    local routed oracle timing (ms):'
+    write(*,'(a,f8.3)') '      Q8 worker backend:          ', q8_ref_ms
+    write(*,'(a,f8.3)') '      F32 worker backend:         ', f32_ref_ms
   end subroutine
 
 end program test_moe_layer

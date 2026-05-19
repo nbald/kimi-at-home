@@ -105,13 +105,20 @@ contains
       end if
       m%shards(s) = gf
 
-      if (.not. append_shard_tensors(m, s)) then
+      if (.not. append_shard_tensors(m, s, gf)) then
         call model_unload(m)
         return
       end if
     end do
 
     call extract_params(m)
+    if (m%params%n_ff_exp <= 0) then
+      do s = 2, n_split
+        call make_shard_path(path_shard1, prefix_len, s, n_split, shard_path)
+        call infer_n_ff_exp_from_shard(trim(shard_path), m%params%n_ff_exp)
+        if (m%params%n_ff_exp > 0) exit
+      end do
+    end if
     m%params%gguf_hash = model_identity_hash(m)
     m%loaded = .true.
 
@@ -145,7 +152,7 @@ contains
       return
     end if
     m%shards(1) = gf
-    if (.not. append_shard_tensors(m, 1)) then
+    if (.not. append_shard_tensors(m, 1, gf)) then
       call model_unload(m)
       return
     end if
@@ -517,25 +524,26 @@ contains
     out_path = template(1:prefix_len) // snum // '-of-' // stot // '.gguf'
   end subroutine
 
-  logical function append_shard_tensors(m, s) result(ok)
+  logical function append_shard_tensors(m, s, gf) result(ok)
     type(model_t), intent(inout) :: m
     integer, intent(in) :: s
+    type(gguf_file_t), intent(in) :: gf
     integer(int64) :: i
 
     ok = .false.
-    do i = 1, m%shards(s)%n_tensors
+    do i = 1, gf%n_tensors
       m%n_tensors = m%n_tensors + 1
       if (m%n_tensors > MAX_TENSORS) then
         write(*, '(a,i0)') 'model_load: too many tensors, max=', MAX_TENSORS
         return
       end if
-      m%tensors(m%n_tensors)%name = m%shards(s)%tensors(i)%name
-      m%tensors(m%n_tensors)%name_len = len_trim(m%shards(s)%tensors(i)%name)
+      m%tensors(m%n_tensors)%name = gf%tensors(i)%name
+      m%tensors(m%n_tensors)%name_len = len_trim(gf%tensors(i)%name)
       m%tensors(m%n_tensors)%shard = s
       m%tensors(m%n_tensors)%tidx = i
-      m%tensors(m%n_tensors)%n_dims = m%shards(s)%tensors(i)%n_dims
-      m%tensors(m%n_tensors)%dims = m%shards(s)%tensors(i)%dims
-      m%tensors(m%n_tensors)%ttype = m%shards(s)%tensors(i)%ttype
+      m%tensors(m%n_tensors)%n_dims = gf%tensors(i)%n_dims
+      m%tensors(m%n_tensors)%dims = gf%tensors(i)%dims
+      m%tensors(m%n_tensors)%ttype = gf%tensors(i)%ttype
     end do
     ok = .true.
   end function

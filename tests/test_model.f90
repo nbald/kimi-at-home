@@ -195,6 +195,24 @@ contains
       error stop
     end if
 
+    idx = model_find_tensor(m, 'blk.1.ffn_gate_shexp.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.1.ffn_gate_shexp.weight not found'
+      error stop
+    end if
+    dims = model_tensor_dims(m, idx)
+    call assert_eq(int(dims(1)), 7168, 'gate_shexp dim1')
+    call assert_eq(int(dims(2)), 2048, 'gate_shexp dim2')
+
+    idx = model_find_tensor(m, 'blk.1.ffn_down_shexp.weight')
+    if (idx == 0) then
+      write(*, '(a)') 'FAIL: blk.1.ffn_down_shexp.weight not found'
+      error stop
+    end if
+    dims = model_tensor_dims(m, idx)
+    call assert_eq(int(dims(1)), 2048, 'down_shexp dim1')
+    call assert_eq(int(dims(2)), 7168, 'down_shexp dim2')
+
     idx = model_find_tensor(m, 'blk.1.exp_probs_b.bias')
     if (idx == 0) then
       write(*, '(a)') 'FAIL: blk.1.exp_probs_b.bias not found'
