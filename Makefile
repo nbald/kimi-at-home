@@ -51,7 +51,7 @@ CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.1
 
 # --- Targets ---
 
-.PHONY: all clean test test-dispatch bench bench-q4_0 bench-moe dirs \
+.PHONY: all clean test test-dispatch test-decode-cli bench bench-q4_0 bench-moe dirs \
         smoke-core smoke-core-local smoke-core-build smoke-core-run
 
 all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
@@ -355,6 +355,10 @@ test-dispatch: $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout 
 	    exit 1; \
 	  fi; \
 	  echo "PASS dispatch_init rejects n_workers > MAX_WORKERS"
+
+test-decode-cli: $(BUILDDIR)/test_decode
+	TEST_DECODE="$(BUILDDIR)/test_decode" OSHRUN="$(OSHRUN)" \
+	  python3 $(TESTDIR)/test_decode_cli.py
 
 bench: $(BUILDDIR)/bench_shmem
 	@echo "=== SHMEM local (2 PEs) ==="
