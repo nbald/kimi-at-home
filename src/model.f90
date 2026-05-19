@@ -70,7 +70,7 @@ module model
     logical :: loaded = .false.
   end type
 
-  public :: model_load, model_unload, model_find_tensor, model_tensor_ptr
+  public :: model_load, model_load_params, model_unload, model_find_tensor, model_tensor_ptr
   public :: model_tensor_dims, model_tensor_type
   public :: model_tensor_location
   public :: model_tensor_n_dims
@@ -84,7 +84,6 @@ contains
     type(model_t) :: m
     character(len=512) :: shard_path
     integer :: s, n_split, prefix_len
-    integer(int64) :: i
     type(gguf_file_t) :: gf
 
     call parse_split_pattern(path_shard1, prefix_len, n_split)
@@ -106,21 +105,10 @@ contains
       end if
       m%shards(s) = gf
 
-      do i = 1, gf%n_tensors
-        m%n_tensors = m%n_tensors + 1
-        if (m%n_tensors > MAX_TENSORS) then
-          write(*, '(a,i0)') 'model_load: too many tensors, max=', MAX_TENSORS
-          call model_unload(m)
-          return
-        end if
-        m%tensors(m%n_tensors)%name = gf%tensors(i)%name
-        m%tensors(m%n_tensors)%name_len = len_trim(gf%tensors(i)%name)
-        m%tensors(m%n_tensors)%shard = s
-        m%tensors(m%n_tensors)%tidx = i
-        m%tensors(m%n_tensors)%n_dims = gf%tensors(i)%n_dims
-        m%tensors(m%n_tensors)%dims = gf%tensors(i)%dims
-        m%tensors(m%n_tensors)%ttype = gf%tensors(i)%ttype
-      end do
+      if (.not. append_shard_tensors(m, s)) then
+        call model_unload(m)
+        return
+      end if
     end do
 
     call extract_params(m)
@@ -132,6 +120,50 @@ contains
     write(*, '(a,i0,a,i0,a,i0,a,i0)') '  n_embd=', m%params%n_embd, &
       ' n_layer=', m%params%n_layer, ' n_expert=', m%params%n_expert, &
       ' n_expert_used=', m%params%n_expert_used
+  end function
+
+  function model_load_params(path_shard1) result(params)
+    character(len=*), intent(in) :: path_shard1
+    type(model_params_t) :: params
+    type(model_t) :: m
+    type(gguf_file_t) :: gf
+    character(len=512) :: shard_path
+    integer :: s, n_split, prefix_len
+
+    call parse_split_pattern(path_shard1, prefix_len, n_split)
+    if (n_split <= 0 .or. n_split > MODEL_MAX_SHARDS) then
+      write(*, '(a)') 'model_load_params: cannot parse split pattern from filename'
+      return
+    end if
+
+    allocate(m%tensors(MAX_TENSORS))
+    m%n_shards = 1
+    gf = gguf_load(trim(path_shard1))
+    if (.not. gf%valid) then
+      write(*, '(a,a)') 'model_load_params: failed to open shard: ', trim(path_shard1)
+      call model_unload(m)
+      return
+    end if
+    m%shards(1) = gf
+    if (.not. append_shard_tensors(m, 1)) then
+      call model_unload(m)
+      return
+    end if
+    call extract_params(m)
+
+    if (m%params%n_ff_exp <= 0) then
+      do s = 2, n_split
+        call make_shard_path(path_shard1, prefix_len, s, n_split, shard_path)
+        call infer_n_ff_exp_from_shard(trim(shard_path), m%params%n_ff_exp)
+        if (m%params%n_ff_exp > 0) exit
+      end do
+    end if
+
+    params = m%params
+    ! This lightweight path intentionally does not compute the full split
+    ! identity hash, because doing so requires retaining every shard index.
+    params%gguf_hash = 0_int64
+    call model_unload(m)
   end function
 
   subroutine model_unload(m)
@@ -485,6 +517,29 @@ contains
     out_path = template(1:prefix_len) // snum // '-of-' // stot // '.gguf'
   end subroutine
 
+  logical function append_shard_tensors(m, s) result(ok)
+    type(model_t), intent(inout) :: m
+    integer, intent(in) :: s
+    integer(int64) :: i
+
+    ok = .false.
+    do i = 1, m%shards(s)%n_tensors
+      m%n_tensors = m%n_tensors + 1
+      if (m%n_tensors > MAX_TENSORS) then
+        write(*, '(a,i0)') 'model_load: too many tensors, max=', MAX_TENSORS
+        return
+      end if
+      m%tensors(m%n_tensors)%name = m%shards(s)%tensors(i)%name
+      m%tensors(m%n_tensors)%name_len = len_trim(m%shards(s)%tensors(i)%name)
+      m%tensors(m%n_tensors)%shard = s
+      m%tensors(m%n_tensors)%tidx = i
+      m%tensors(m%n_tensors)%n_dims = m%shards(s)%tensors(i)%n_dims
+      m%tensors(m%n_tensors)%dims = m%shards(s)%tensors(i)%dims
+      m%tensors(m%n_tensors)%ttype = m%shards(s)%tensors(i)%ttype
+    end do
+    ok = .true.
+  end function
+
   ! --- internal: extract model params from shard 1 metadata ---
 
   subroutine extract_params(m)
@@ -666,6 +721,23 @@ contains
     if (idx > 0) then
       m%params%n_ff_exp = int(m%tensors(idx)%dims(2))
     end if
+  end subroutine
+
+  subroutine infer_n_ff_exp_from_shard(path, n_ff_exp)
+    character(len=*), intent(in) :: path
+    integer, intent(inout) :: n_ff_exp
+    type(gguf_file_t) :: gf
+    integer(int64) :: i
+
+    gf = gguf_load(path)
+    if (.not. gf%valid) return
+    do i = 1, gf%n_tensors
+      if (gf%tensors(i)%name == 'blk.1.ffn_gate_exps.weight') then
+        if (gf%tensors(i)%n_dims >= 2) n_ff_exp = int(gf%tensors(i)%dims(2))
+        exit
+      end if
+    end do
+    call gguf_unload(gf)
   end subroutine
 
   function model_identity_hash(m) result(h)

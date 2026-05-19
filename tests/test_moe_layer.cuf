@@ -9,8 +9,8 @@ program test_moe_layer
   use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
-  use model, only: model_t, model_load, model_unload, model_tensor_ptr, &
-                   model_params_t
+  use model, only: model_t, model_load, model_load_params, model_unload, &
+                   model_tensor_ptr, model_params_t
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, &
                    engine_decode_token, engine_route_moe_layer, &
                    engine_launch_shared_expert, engine_dispatch_moe_layer, &
@@ -30,6 +30,7 @@ program test_moe_layer
 
   integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
+  type(model_params_t) :: params
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
@@ -48,8 +49,20 @@ program test_moe_layer
     call shmem_finalize(); stop
   end if
 
-  mdl = model_load(trim(gguf_path))
-  call moe_config_init(moe_cfg, mdl%params%n_expert, n_workers, -1, &
+  if (me == 0) then
+    mdl = model_load(trim(gguf_path))
+    if (.not. mdl%loaded) then
+      write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
+      call shmem_finalize()
+      error stop
+    end if
+    params = mdl%params
+  else
+    params = model_load_params(trim(gguf_path))
+    call require_params_loaded(params)
+  end if
+
+  call moe_config_init(moe_cfg, params%n_expert, n_workers, -1, &
        cfg_ok, cfg_reason)
   if (.not. cfg_ok) then
     if (me == 0) write(*,'(a,a)') 'ERROR: invalid MoE placement: ', trim(cfg_reason)
@@ -57,7 +70,7 @@ program test_moe_layer
     error stop
   end if
 
-  call dispatch_init(disp, n_workers, mdl%params%n_embd, mdl%params%n_expert_used)
+  call dispatch_init(disp, n_workers, params%n_embd, params%n_expert_used)
 
   if (me == 0) then
     call run_engine_test()
@@ -65,19 +78,29 @@ program test_moe_layer
     block
       type(worker_state_t) :: ws
       call worker_init(ws, disp, moe_cfg, me, n_workers, &
-           mdl%params%n_embd, mdl%params%n_ff_exp, &
-           mdl%params%n_layer - mdl%params%dense_lead)
+           params%n_embd, params%n_ff_exp, &
+           params%n_layer - params%dense_lead)
       call shmem_barrier_all()
       call worker_loop(ws, disp)
     end block
   end if
 
   call shmem_barrier_all()
-  call model_unload(mdl)
+  if (me == 0) call model_unload(mdl)
   call dispatch_free(disp)
   call shmem_finalize()
 
 contains
+
+  subroutine require_params_loaded(p)
+    type(model_params_t), intent(in) :: p
+    if (p%n_embd <= 0 .or. p%n_layer <= 0 .or. p%n_expert <= 0 .or. &
+        p%n_expert_used <= 0 .or. p%n_ff_exp <= 0 .or. p%vocab_size <= 0) then
+      write(*,'(a,i0,a)') 'PE ', me, ': model_load_params failed'
+      call shmem_finalize()
+      error stop
+    end if
+  end subroutine
 
   subroutine run_engine_test()
     type(engine_t) :: eng

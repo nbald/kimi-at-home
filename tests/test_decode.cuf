@@ -7,7 +7,7 @@ program test_decode
   use cuda_checks, only: cuda_check
   use iso_c_binding
   use iso_fortran_env, only: int8, int64, real32
-  use model, only: model_t, model_load, model_unload
+  use model, only: model_t, model_params_t, model_load, model_load_params, model_unload
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, engine_generate
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free
   use moe, only: moe_config_t, moe_config_init
@@ -22,6 +22,7 @@ program test_decode
 
   integer(c_int) :: me, npes, n_workers
   type(model_t) :: mdl
+  type(model_params_t) :: params
   type(moe_config_t) :: moe_cfg
   type(dispatch_t) :: disp
   character(len=512) :: gguf_path
@@ -46,24 +47,30 @@ program test_decode
   end if
 
   call parse_args()
-  mdl = model_load(trim(gguf_path))
-  if (.not. mdl%loaded) then
-    write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
-    call shmem_finalize(); error stop
+  if (me == 0) then
+    mdl = model_load(trim(gguf_path))
+    if (.not. mdl%loaded) then
+      write(*,'(a,i0,a)') 'PE ', me, ': model_load failed'
+      call shmem_finalize(); error stop
+    end if
+    params = mdl%params
+  else
+    params = model_load_params(trim(gguf_path))
+    call require_params_loaded(params)
   end if
   call build_prompt()
   if (forced_seen .and. n_generate == 0) n_generate = n_forced
-  call validate_prompt_ids(prompt_ids, n_prompt, mdl%params%vocab_size)
-  if (forced_seen) call validate_token_list(forced_ids, n_forced, mdl%params%vocab_size, '--teacher-forcing')
+  call validate_prompt_ids(prompt_ids, n_prompt, params%vocab_size)
+  if (forced_seen) call validate_token_list(forced_ids, n_forced, params%vocab_size, '--teacher-forcing')
 
-  call moe_config_init(moe_cfg, mdl%params%n_expert, n_workers, cfg_n_total, &
+  call moe_config_init(moe_cfg, params%n_expert, n_workers, cfg_n_total, &
        cfg_ok, cfg_reason)
   if (.not. cfg_ok) call fatal('invalid MoE placement: '//trim(cfg_reason))
   if (me == 0) write(*,'(a,i0,a,i0,a,i0)') &
     '  expert config: primary=', moe_cfg%n_primary, &
     ' replicas=', moe_cfg%n_replicas, ' total=', moe_cfg%n_total
 
-  call dispatch_init(disp, n_workers, mdl%params%n_embd, mdl%params%n_expert_used)
+  call dispatch_init(disp, n_workers, params%n_embd, params%n_expert_used)
 
   if (me == 0) then
     call run_engine()
@@ -71,15 +78,15 @@ program test_decode
     block
       type(worker_state_t) :: ws
       call worker_init(ws, disp, moe_cfg, me, n_workers, &
-           mdl%params%n_embd, mdl%params%n_ff_exp, &
-           mdl%params%n_layer - mdl%params%dense_lead)
+           params%n_embd, params%n_ff_exp, &
+           params%n_layer - params%dense_lead)
       call shmem_barrier_all()
       call worker_loop(ws, disp)
     end block
   end if
 
   call shmem_barrier_all()
-  call model_unload(mdl)
+  if (me == 0) call model_unload(mdl)
   call dispatch_free(disp)
   call shmem_finalize()
 
@@ -153,6 +160,16 @@ contains
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg)
     end if
     call engine_free(eng)
+  end subroutine
+
+  subroutine require_params_loaded(p)
+    type(model_params_t), intent(in) :: p
+    if (p%n_embd <= 0 .or. p%n_layer <= 0 .or. p%n_expert <= 0 .or. &
+        p%n_expert_used <= 0 .or. p%n_ff_exp <= 0 .or. p%vocab_size <= 0) then
+      write(*,'(a,i0,a)') 'PE ', me, ': model_load_params failed'
+      call shmem_finalize()
+      error stop
+    end if
   end subroutine
 
   subroutine build_prompt()

@@ -6,12 +6,16 @@ program test_model
 
   character(len=512) :: path
   type(model_t) :: m
+  type(model_params_t) :: meta_params
 
   if (command_argument_count() < 1) then
     write(*, '(a)') 'Usage: test_model <path-to-shard-1.gguf>'
     stop 1
   end if
   call get_command_argument(1, path)
+
+  meta_params = model_load_params(trim(path))
+  call check_light_params(meta_params)
 
   m = model_load(trim(path))
   if (.not. m%loaded) then
@@ -20,6 +24,7 @@ program test_model
   end if
 
   call check_params(m)
+  call check_light_matches_full(meta_params, m%params)
   call check_tensor_lookup(m)
   call check_tensor_contracts(m)
   call check_tensor_data(m)
@@ -103,6 +108,38 @@ contains
     end if
 
     write(*, '(a)') '  params OK'
+  end subroutine
+
+  subroutine check_light_params(p)
+    type(model_params_t), intent(in) :: p
+
+    call assert_eq(p%n_embd, 7168, 'light n_embd')
+    call assert_eq(p%n_layer, 61, 'light n_layer')
+    call assert_eq(p%n_expert, 384, 'light n_expert')
+    call assert_eq(p%n_expert_used, 8, 'light n_expert_used')
+    call assert_eq(p%n_ff_exp, 2048, 'light n_ff_exp')
+    call assert_eq(p%vocab_size, 163840, 'light vocab_size')
+    if (p%gguf_hash /= 0_int64) then
+      write(*, '(a)') 'FAIL: lightweight params should not claim a full GGUF hash'
+      error stop
+    end if
+
+    write(*, '(a)') '  lightweight params OK'
+  end subroutine
+
+  subroutine check_light_matches_full(light, full)
+    type(model_params_t), intent(in) :: light, full
+
+    call assert_eq(light%n_embd, full%n_embd, 'light/full n_embd')
+    call assert_eq(light%n_layer, full%n_layer, 'light/full n_layer')
+    call assert_eq(light%n_expert, full%n_expert, 'light/full n_expert')
+    call assert_eq(light%n_expert_used, full%n_expert_used, 'light/full n_expert_used')
+    call assert_eq(light%n_ff_exp, full%n_ff_exp, 'light/full n_ff_exp')
+    call assert_eq(light%vocab_size, full%vocab_size, 'light/full vocab_size')
+    call assert_eq(light%kv_lora_rank, full%kv_lora_rank, 'light/full kv_lora_rank')
+    call assert_eq(light%key_length, full%key_length, 'light/full key_length')
+
+    write(*, '(a)') '  lightweight/full params match'
   end subroutine
 
   subroutine check_tensor_lookup(m)
