@@ -110,7 +110,7 @@ contains
 
     ! --- 1. RMSNorm batch ---
     call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
-         d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd, C)
+         d_hidden, layer%d_attn_norm, sc%normed, layer%n_embd, layer%n_embd)
     call cuda_check_last('attn_batch rms_norm 1')
 
     ! --- 2. F32→F16 activation + HGEMM wq_a ---
@@ -121,7 +121,7 @@ contains
 
     ! --- 3. RMSNorm + F32→F16 + HGEMM wq_b ---
     call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
-         sc%qa, layer%d_q_a_norm, sc%qa_n, layer%q_lora_rank, C)
+         sc%qa, layer%d_q_a_norm, sc%qa_n, layer%q_lora_rank, layer%q_lora_rank)
     n_el = layer%q_lora_rank * C
     call f32_to_f16_k<<<(n_el + 255) / 256, 256, 0, stream>>>(sc%qa_n, sc%x_f16, n_el)
     call hgemm_proj_gemm_s(layer%d_wq_b_f16, sc%x_f16, sc%q, &
@@ -135,7 +135,7 @@ contains
 
     ! --- 5. KV norm ---
     call rms_norm_batch_k<<<C, 256, 0, stream>>>( &
-         sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank, C)
+         sc%kv, layer%d_kv_a_norm, sc%kv_cmpr, layer%kv_lora_rank, layer%kv_a_dim)
 
     ! --- 6. Batch RoPE ---
     ! Grid: (n_heads, C). Token t gets position base_pos + t.
@@ -157,7 +157,8 @@ contains
     ! --- 8. KV cache batch write ---
     call kv_store_batch_k<<<dim3((kv%kv_dim + 255) / 256, C, 1), 256, 0, stream>>>( &
          sc%kv_cmpr, sc%kv(layer%kv_lora_rank + 1), &
-         kv%k, layer%kv_lora_rank, d_rope, pos, kv%kv_dim)
+         kv%k, layer%kv_lora_rank, d_rope, pos, kv%kv_dim, &
+         layer%kv_lora_rank, layer%kv_a_dim)
     call cuda_check_last('attn_batch kv_store')
 
     ! --- 9. cuBLAS chunked attention ---

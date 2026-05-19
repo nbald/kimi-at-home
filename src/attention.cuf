@@ -329,18 +329,17 @@ contains
   ! --- Batch KV store: grid ((kv_dim+255)/256, C), block 256 ---
   ! Stores C tokens at positions pos..pos+C-1 in column-major KV cache.
   ! kv_cmpr(n_cmpr, C), k_pe(n_pe, C) -> dst(n_cmpr+n_pe, max_ctx)
-  attributes(global) subroutine kv_store_batch_k(kv_cmpr, k_pe, dst, n_cmpr, n_pe, pos, kv_stride)
+  attributes(global) subroutine kv_store_batch_k(kv_cmpr, k_pe, dst, n_cmpr, n_pe, pos, kv_stride, &
+       cmpr_stride, pe_stride)
     real(4), intent(in)  :: kv_cmpr(*), k_pe(*)
     real(4), intent(out) :: dst(*)
-    integer, value :: n_cmpr, n_pe, pos, kv_stride
-    integer :: i, t, src_off, dst_off
+    integer, value :: n_cmpr, n_pe, pos, kv_stride, cmpr_stride, pe_stride
+    integer :: i, t, dst_off
     i = (blockIdx%x - 1) * blockDim%x + threadIdx%x
     t = blockIdx%y - 1
     dst_off = (pos + t) * kv_stride
-    src_off = t * n_cmpr
-    if (i <= n_cmpr) dst(dst_off + i) = kv_cmpr(src_off + i)
-    src_off = t * n_pe
-    if (i <= n_pe) dst(dst_off + n_cmpr + i) = k_pe(src_off + i)
+    if (i <= n_cmpr) dst(dst_off + i) = kv_cmpr(t * cmpr_stride + i)
+    if (i <= n_pe) dst(dst_off + n_cmpr + i) = k_pe(t * pe_stride + i)
   end subroutine
 
   ! --- Batch vector add: grid ((n+255)/256, C), block 256 ---
