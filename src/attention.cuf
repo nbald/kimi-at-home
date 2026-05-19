@@ -31,6 +31,17 @@ module attention
     integer :: q_full       = 0
     integer :: kv_a_dim     = 0
     integer :: out_dim      = 0
+    ! Batched Q8 GEMV layout, computed once from the DeepSeek2 MLA tensor
+    ! shapes and guarded at load time.  The PTX kernel takes byte strides
+    ! between per-head weight/input batches and element strides for output.
+    integer :: wk_b_nb = 0
+    integer :: wk_b_stride_w_bytes = 0
+    integer :: wk_b_stride_q_bytes = 0
+    integer :: wk_b_stride_y = 0
+    integer :: wv_b_nb = 0
+    integer :: wv_b_stride_w_bytes = 0
+    integer :: wv_b_stride_q_bytes = 0
+    integer :: wv_b_stride_y = 0
     real(4) :: rope_freq_base = 10000.0
     real(4) :: rope_freq_scale = 1.0
     real(4) :: rope_ext_factor = 0.0
@@ -595,6 +606,8 @@ contains
 
     layer%out_dim = layer%n_head * layer%v_head
 
+    if (.not. attn_set_batched_gemv_layout(layer, fatal)) return
+
     all_loaded = .true.
     all_loaded = load_f32_tensor(mdl, trim(pfx)//'attn_norm.weight', &
          layer%d_attn_norm, layer%n_embd, fatal) .and. all_loaded
@@ -636,6 +649,14 @@ contains
     if (allocated(layer%d_attn_norm)) deallocate(layer%d_attn_norm)
     if (allocated(layer%d_q_a_norm))  deallocate(layer%d_q_a_norm)
     if (allocated(layer%d_kv_a_norm)) deallocate(layer%d_kv_a_norm)
+    layer%wk_b_nb = 0
+    layer%wk_b_stride_w_bytes = 0
+    layer%wk_b_stride_q_bytes = 0
+    layer%wk_b_stride_y = 0
+    layer%wv_b_nb = 0
+    layer%wv_b_stride_w_bytes = 0
+    layer%wv_b_stride_q_bytes = 0
+    layer%wv_b_stride_y = 0
     layer%loaded = .false.
   end subroutine
 
@@ -701,15 +722,13 @@ contains
 
     ! --- 5. wk_b absorption ---
     block
-      integer :: nb_q, nb_nope
+      integer :: nb_q
       nb_q = layer%q_full / QK
-      nb_nope = layer%qk_nope / QK
       call q8_1_quant_k<<<nb_q, 32, 0, stream>>>(sc%q, sc%q8_q, nb_q)
       call gpu_launch_gemv_batched_s(layer%d_wk_b, sc%q8_q, sc%absorbed, &
-           nb_nope, layer%kv_lora_rank, layer%n_head, &
-           layer%kv_lora_rank * nb_nope * BB0, &
-           head_k / QK * BB1, &
-           layer%kv_lora_rank, stream)
+           layer%wk_b_nb, layer%kv_lora_rank, layer%n_head, &
+           layer%wk_b_stride_w_bytes, layer%wk_b_stride_q_bytes, &
+           layer%wk_b_stride_y, stream)
     end block
 
     ! --- 6-7. Attention + wv_b decompress ---
@@ -791,14 +810,78 @@ contains
 
     ! Batched wv_b decompress: (512->128) x 64 heads
     call gpu_launch_gemv_batched_s(layer%d_wv_b, sc%d_q8_attn_v, sc%v_out, &
-         nb_kv, layer%v_head, n_head, &
-         layer%v_head * nb_kv * BB0, &
-         nb_kv * BB1, &
-         layer%v_head, stream)
+         layer%wv_b_nb, layer%v_head, n_head, &
+         layer%wv_b_stride_w_bytes, layer%wv_b_stride_q_bytes, &
+         layer%wv_b_stride_y, stream)
     call cuda_check_last('attn_with_kv_cache kernel launch')
   end subroutine
 
   ! --- Private helpers ---
+
+  logical function attn_set_batched_gemv_layout(layer, fatal) result(ok)
+    type(attn_layer_t), intent(inout) :: layer
+    logical, intent(in) :: fatal
+    integer :: head_k
+    character(len=256) :: reason
+
+    ok = .false.
+    head_k = layer%qk_nope + layer%qk_rope
+
+    if (layer%n_head <= 0 .or. layer%qk_nope <= 0 .or. &
+        layer%qk_rope <= 0 .or. layer%kv_lora_rank <= 0 .or. &
+        layer%v_head <= 0) then
+      write(reason,'(a)') 'invalid MLA dimensions for batched GEMV layout'
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+
+    if (layer%q_full /= head_k * layer%n_head) then
+      write(reason,'(a,i0,a,i0)') 'attn_q_b output dim ', layer%q_full, &
+        ' does not equal n_head * (qk_nope + qk_rope) = ', head_k * layer%n_head
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+    if (layer%out_dim /= layer%v_head * layer%n_head) then
+      write(reason,'(a,i0,a,i0)') 'attention output dim ', layer%out_dim, &
+        ' does not equal n_head * v_head = ', layer%v_head * layer%n_head
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+
+    if (mod(layer%qk_nope, QK) /= 0 .or. mod(head_k, QK) /= 0 .or. &
+        mod(layer%kv_lora_rank, QK) /= 0) then
+      write(reason,'(a,i0,a,i0,a,i0,a,i0)') &
+        'batched GEMV dimensions must be Q8 block aligned: qk_nope=', &
+        layer%qk_nope, ' head_k=', head_k, ' kv_lora_rank=', &
+        layer%kv_lora_rank, ' block=', QK
+      call attn_load_fail(reason, fatal)
+      return
+    end if
+
+    ! q8_gemv_batched_k addresses batches as:
+    !   weight: head * stride_w + row * (nb * BB0)
+    !   input:  head * stride_q + k_block * BB1
+    !   output: head * stride_y + row
+    !
+    ! llama.cpp DeepSeek2 uses:
+    !   wk_b = {qk_nope, kv_lora_rank, n_head}
+    !   wv_b = {kv_lora_rank, v_head, n_head}
+    !
+    ! wk_b consumes only q_nope from each full Q head, so its input stride
+    ! skips the following qk_rope blocks: (qk_nope + qk_rope) / QK * BB1.
+    ! wv_b consumes the contiguous per-head MLA value vector.
+    layer%wk_b_nb = layer%qk_nope / QK
+    layer%wk_b_stride_w_bytes = layer%kv_lora_rank * layer%wk_b_nb * BB0
+    layer%wk_b_stride_q_bytes = (head_k / QK) * BB1
+    layer%wk_b_stride_y = layer%kv_lora_rank
+
+    layer%wv_b_nb = layer%kv_lora_rank / QK
+    layer%wv_b_stride_w_bytes = layer%v_head * layer%wv_b_nb * BB0
+    layer%wv_b_stride_q_bytes = layer%wv_b_nb * BB1
+    layer%wv_b_stride_y = layer%v_head
+
+    ok = .true.
+  end function
 
   logical function load_f32_tensor(mdl, name, d_arr, n, fatal) result(ok)
     use model, only: model_t, model_check_f32_vector, model_tensor_ptr

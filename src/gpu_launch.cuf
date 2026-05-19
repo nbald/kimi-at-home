@@ -212,7 +212,8 @@ contains
     call check_cu(rc, 'cuLaunchKernel', 'q8_gemv_k', gemv_cubin_path)
   end subroutine
 
-  ! Batched GEMV: grid (n_rows, n_heads). ggml mmvq pattern.
+  ! Batched GEMV: grid (ceil(n_rows/4), n_heads). ggml mmvq pattern.
+  ! Strides are per head: stride_w/stride_q are bytes, stride_y is f32 elements.
   subroutine gpu_launch_gemv_batched_s(d_w, d_q, d_y, nb, n_rows, n_heads, &
        stride_w, stride_q, stride_y, stream)
     integer(1), device, target, intent(in)    :: d_w(*)

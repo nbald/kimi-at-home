@@ -94,6 +94,14 @@ contains
     call assert_eq(lay%q_full, 12288, 'q_full')
     call assert_eq(lay%kv_a_dim, 576, 'kv_a_dim')
     call assert_eq(lay%out_dim, 8192, 'out_dim')
+    call assert_eq(lay%wk_b_nb, 4, 'wk_b_nb')
+    call assert_eq(lay%wk_b_stride_w_bytes, 69632, 'wk_b_stride_w_bytes')
+    call assert_eq(lay%wk_b_stride_q_bytes, 216, 'wk_b_stride_q_bytes')
+    call assert_eq(lay%wk_b_stride_y, 512, 'wk_b_stride_y')
+    call assert_eq(lay%wv_b_nb, 16, 'wv_b_nb')
+    call assert_eq(lay%wv_b_stride_w_bytes, 69632, 'wv_b_stride_w_bytes')
+    call assert_eq(lay%wv_b_stride_q_bytes, 576, 'wv_b_stride_q_bytes')
+    call assert_eq(lay%wv_b_stride_y, 128, 'wv_b_stride_y')
   end subroutine
 
   subroutine test_rope()
