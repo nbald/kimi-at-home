@@ -331,6 +331,15 @@ $(BUILDDIR)/test_gemm: $(BUILDDIR)/utils.o \
                        $(TESTDIR)/test_gemm.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda
 
+$(BUILDDIR)/hgemm_proj.o: $(SRCDIR)/hgemm_proj.cuf $(BUILDDIR)/cuda_checks.o | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@ -cudalib=cublas
+
+$(BUILDDIR)/test_hgemm: $(BUILDDIR)/cuda_checks.o \
+                        $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                        $(BUILDDIR)/hgemm_proj.o \
+                        $(TESTDIR)/test_hgemm.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(filter-out %.cubin,$^) -o $@ -lcudadevrt -lcuda -cudalib=cublas
+
 $(BUILDDIR)/test_gpu_gemv: $(BUILDDIR)/utils.o \
                            $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                            $(BUILDDIR)/model.o $(BUILDDIR)/quant.o \

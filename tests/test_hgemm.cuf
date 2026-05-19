@@ -1,0 +1,180 @@
+program test_hgemm
+  use cudafor
+  use cuda_checks, only: cuda_check, cuda_check_last
+  use gpu_gemv_q8, only: q8_0_dequant_f16_k, q8_1_quant_k, QK, BB0, BB1
+  use hgemm_proj, only: hgemm_proj_init, hgemm_proj_free, hgemm_proj_gemm_s, f32_to_f16_k
+  implicit none
+
+  integer, parameter :: N_COLS = 7168, N_ROWS = 1536, C = 4
+
+  integer(1), allocatable :: h_q8(:)
+  real(4), allocatable :: h_x(:,:), h_y_ref(:,:), h_y_hgemm(:,:)
+  integer(1), device, allocatable :: d_q8(:)
+  integer(2), device, allocatable :: d_w_f16(:), d_x_f16(:)
+  real(4), device, allocatable :: d_x(:,:), d_y(:,:)
+  integer(cuda_stream_kind) :: stream
+  integer :: nb, nbytes, i, j, k, rc, pass_count
+  real(4) :: scale, max_err, rel_err, ref_val
+  integer(1) :: qval
+
+  nb = N_COLS / QK
+  nbytes = N_ROWS * nb * BB0
+
+  write(*,'(a)') '=== test_hgemm: Q8_0 dequant F16 + cuBLAS HGEMM ==='
+  write(*,'(a,i0,a,i0,a,i0)') 'Matrix: ', N_COLS, ' x ', N_ROWS, ', C = ', C
+
+  call cuda_check(cudaStreamCreate(stream), 'create stream')
+  call hgemm_proj_init(stream)
+
+  ! Generate synthetic Q8_0 weights (scale=0.01, values [-8..7])
+  allocate(h_q8(nbytes))
+  do i = 1, N_ROWS
+    do j = 1, nb
+      block
+        integer :: off, s_bits
+        real(4) :: s_val
+        real(2) :: s_half
+        off = (i - 1) * nb * BB0 + (j - 1) * BB0
+        s_val = 0.01
+        s_half = real(s_val, 2)
+        h_q8(off + 1:off + 2) = transfer(s_half, h_q8(1:2))
+        do k = 1, QK
+          h_q8(off + 2 + k) = int(mod(k + i + j, 16) - 8, 1)
+        end do
+      end block
+    end do
+  end do
+
+  ! Generate synthetic activations
+  allocate(h_x(N_COLS, C))
+  do j = 1, C
+    do i = 1, N_COLS
+      h_x(i, j) = sin(real(i + j * 100, 4)) * 0.1
+    end do
+  end do
+
+  ! Compute CPU reference: Y = W^T @ X
+  ! W is (n_cols, n_rows) stored as Q8_0, dequanted to F32
+  allocate(h_y_ref(N_ROWS, C))
+  h_y_ref = 0.0
+  do i = 1, N_ROWS
+    do j = 1, C
+      do k = 1, nb
+        block
+          integer :: off, elem
+          real(4) :: s
+          real(2) :: sh
+          off = (i - 1) * nb * BB0 + (k - 1) * BB0
+          sh = transfer(h_q8(off + 1:off + 2), sh)
+          s = real(sh, 4)
+          do elem = 1, QK
+            h_y_ref(i, j) = h_y_ref(i, j) + &
+                 s * real(int(h_q8(off + 2 + elem), 4), 4) * h_x((k-1)*QK + elem, j)
+          end do
+        end block
+      end do
+    end do
+  end do
+
+  ! Upload Q8_0 weights, dequant to F16
+  allocate(d_q8(nbytes))
+  d_q8 = h_q8
+  allocate(d_w_f16(N_COLS * N_ROWS))
+  call q8_0_dequant_f16_k<<<N_ROWS, 256>>>(d_q8, d_w_f16, nb, N_COLS)
+  call cuda_check_last('dequant launch')
+
+  ! Upload activations, convert to F16
+  allocate(d_x(N_COLS, C))
+  d_x = h_x
+  allocate(d_x_f16(N_COLS * C))
+  call f32_to_f16_k<<<(N_COLS * C + 255) / 256, 256>>>(d_x, d_x_f16, N_COLS * C)
+  call cuda_check_last('f32_to_f16 launch')
+
+  ! Run HGEMM
+  allocate(d_y(N_ROWS, C))
+  d_y = 0.0
+  call hgemm_proj_gemm_s(d_w_f16, d_x_f16, d_y, N_COLS, N_ROWS, C, stream)
+  rc = cudaDeviceSynchronize()
+
+  ! Compare
+  allocate(h_y_hgemm(N_ROWS, C))
+  h_y_hgemm = d_y
+
+  pass_count = 0
+  do j = 1, C
+    block
+      real(8) :: diff_sq, ref_sq, norm_err
+      diff_sq = 0.0d0
+      ref_sq = 0.0d0
+      do i = 1, N_ROWS
+        diff_sq = diff_sq + dble(h_y_hgemm(i,j) - h_y_ref(i,j))**2
+        ref_sq  = ref_sq  + dble(h_y_ref(i,j))**2
+      end do
+      norm_err = sqrt(diff_sq / max(ref_sq, 1.0d-30))
+      if (norm_err < 0.01d0) then
+        write(*,'(a,i0,a,es10.3,a)') '  token ', j, ': norm_err = ', real(norm_err,4), ' PASS'
+        pass_count = pass_count + 1
+      else
+        write(*,'(a,i0,a,es10.3,a)') '  token ', j, ': norm_err = ', real(norm_err,4), ' FAIL'
+        write(*,'(a,f12.6,a,f12.6)') '    y_ref(1)=', h_y_ref(1,j), ' y_hgemm(1)=', h_y_hgemm(1,j)
+      end if
+    end block
+  end do
+
+  if (pass_count == C) then
+    write(*,'(a,i0,a,i0,a)') 'PASS: ', pass_count, '/', C, ' tokens correct'
+  else
+    write(*,'(a,i0,a,i0,a)') 'FAIL: ', pass_count, '/', C, ' tokens correct'
+  end if
+
+  ! Bench: 100 iterations of HGEMM at C=4
+  call bench_hgemm(d_w_f16, d_x_f16, d_y, N_COLS, N_ROWS, C, stream, 100)
+
+  ! Bench K2.6 projection sizes at C=256
+  write(*,'(a)') ''
+  write(*,'(a)') '--- K2.6 projections bench (C=256) ---'
+  call bench_proj(7168,  1536, 256, stream)  ! wq_a
+  call bench_proj(1536, 12288, 256, stream)  ! wq_b
+  call bench_proj(7168,   576, 256, stream)  ! wkv_a
+  call bench_proj(8192,  7168, 256, stream)  ! wo
+
+  call hgemm_proj_free()
+  write(*,'(a)') 'test_hgemm: done'
+
+contains
+
+  subroutine bench_hgemm(d_w, d_x, d_y, nc, nr, nt, stream, n_iter)
+    integer(2), device :: d_w(*), d_x(*)
+    real(4), device :: d_y(*)
+    integer, intent(in) :: nc, nr, nt, n_iter
+    integer(cuda_stream_kind), intent(in) :: stream
+    type(cudaEvent) :: ev1, ev2
+    real(4) :: ms
+    integer :: it, rc2
+    rc2 = cudaEventCreate(ev1); rc2 = cudaEventCreate(ev2)
+    rc2 = cudaEventRecord(ev1, stream)
+    do it = 1, n_iter
+      call hgemm_proj_gemm_s(d_w, d_x, d_y, nc, nr, nt, stream)
+    end do
+    rc2 = cudaEventRecord(ev2, stream)
+    rc2 = cudaEventSynchronize(ev2)
+    call cuda_check(cudaEventElapsedTime(ms, ev1, ev2), 'elapsed')
+    write(*,'(a,f8.3,a,i0,a,i0,a,i0)') '  HGEMM avg: ', ms / real(n_iter), &
+         ' ms  [', nc, 'x', nr, '] C=', nt
+    rc2 = cudaEventDestroy(ev1); rc2 = cudaEventDestroy(ev2)
+  end subroutine
+
+  subroutine bench_proj(nc, nr, nt, stream)
+    integer, intent(in) :: nc, nr, nt
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer(2), device, allocatable :: dw(:), dx(:)
+    real(4), device, allocatable :: dy(:)
+    integer :: rc2
+    allocate(dw(nc * nr), dx(nc * nt), dy(nr * nt))
+    dw = 0; dx = 0; dy = 0.0
+    rc2 = cudaDeviceSynchronize()
+    call bench_hgemm(dw, dx, dy, nc, nr, nt, stream, 100)
+    deallocate(dw, dx, dy)
+  end subroutine
+
+end program

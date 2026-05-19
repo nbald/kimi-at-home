@@ -4,6 +4,7 @@ module attention
   use iso_c_binding
   use iso_fortran_env, only: error_unit, int8, int64, real32
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
+                          q8_0_dequant_f16_k, &
                           QK, BB0, BB1, NWARPS, WS
   implicit none
   private
@@ -19,6 +20,11 @@ module attention
     integer(1), device, allocatable :: d_wk_b(:)
     integer(1), device, allocatable :: d_wv_b(:)
     integer(1), device, allocatable :: d_wo(:)
+    ! F16 dequanted weights for cuBLAS HGEMM prefill (allocated at startup)
+    integer(2), device, allocatable :: d_wq_a_f16(:)
+    integer(2), device, allocatable :: d_wq_b_f16(:)
+    integer(2), device, allocatable :: d_wkv_a_f16(:)
+    integer(2), device, allocatable :: d_wo_f16(:)
     real(4), device, allocatable :: d_attn_norm(:)
     real(4), device, allocatable :: d_q_a_norm(:)
     real(4), device, allocatable :: d_kv_a_norm(:)
@@ -805,8 +811,32 @@ contains
       return
     end if
 
+    call attn_dequant_f16(layer)
+
     layer%loaded = .true.
     if (present(ok)) ok = .true.
+  end subroutine
+
+  subroutine attn_dequant_f16(layer)
+    type(attn_layer_t), intent(inout) :: layer
+    integer :: rc
+
+    call dequant_one(layer%d_wq_a,   layer%d_wq_a_f16,   layer%n_embd,      layer%q_lora_rank)
+    call dequant_one(layer%d_wq_b,   layer%d_wq_b_f16,   layer%q_lora_rank, layer%q_full)
+    call dequant_one(layer%d_wkv_a,  layer%d_wkv_a_f16,  layer%n_embd,      layer%kv_a_dim)
+    call dequant_one(layer%d_wo,     layer%d_wo_f16,      layer%out_dim,     layer%n_embd)
+
+    rc = cudaDeviceSynchronize()
+  contains
+    subroutine dequant_one(d_q8, d_f16, n_cols, n_rows)
+      integer(1), device, intent(in) :: d_q8(:)
+      integer(2), device, allocatable, intent(out) :: d_f16(:)
+      integer, intent(in) :: n_cols, n_rows
+      integer :: nb
+      nb = n_cols / QK8
+      allocate(d_f16(n_cols * n_rows))
+      call q8_0_dequant_f16_k<<<n_rows, 256>>>(d_q8, d_f16, nb, n_cols)
+    end subroutine
   end subroutine
 
   subroutine attn_free_layer(layer)
@@ -817,6 +847,10 @@ contains
     if (allocated(layer%d_wk_b))      deallocate(layer%d_wk_b)
     if (allocated(layer%d_wv_b))      deallocate(layer%d_wv_b)
     if (allocated(layer%d_wo))        deallocate(layer%d_wo)
+    if (allocated(layer%d_wq_a_f16))  deallocate(layer%d_wq_a_f16)
+    if (allocated(layer%d_wq_b_f16))  deallocate(layer%d_wq_b_f16)
+    if (allocated(layer%d_wkv_a_f16)) deallocate(layer%d_wkv_a_f16)
+    if (allocated(layer%d_wo_f16))    deallocate(layer%d_wo_f16)
     if (allocated(layer%d_attn_norm)) deallocate(layer%d_attn_norm)
     if (allocated(layer%d_q_a_norm))  deallocate(layer%d_q_a_norm)
     if (allocated(layer%d_kv_a_norm)) deallocate(layer%d_kv_a_norm)
