@@ -15,10 +15,22 @@ Usage:
   python3 tests/validate_logprobs.py --show
 """
 import json, os, sys, struct, re, subprocess
+from pathlib import Path
 
-GGUF_SHARD1 = "/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"
-VECTORS_DIR = os.path.join(os.path.dirname(__file__), "vectors", "raw")
-ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+ROOT = Path(os.environ.get(
+    "KIMI_ENGINE_ROOT",
+    Path(__file__).resolve().parent.parent,
+)).resolve()
+KIMI_K26_GGUF_DIR = Path(os.environ.get(
+    "KIMI_K26_GGUF_DIR",
+    Path.home() / "local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL",
+))
+GGUF_SHARD1 = os.environ.get(
+    "GGUF",
+    str(KIMI_K26_GGUF_DIR / "Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"),
+)
+VECTORS_DIR = os.environ.get("KIMI_RAW_VECTOR_DIR", str(ROOT / "tests" / "vectors" / "raw"))
+ENV_FILE = os.environ.get("KIMI_ENV_FILE", str(ROOT / ".env"))
 
 def load_env():
     env = {}

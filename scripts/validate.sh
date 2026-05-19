@@ -8,36 +8,60 @@
 # --all:  all 89 prompts (~3h)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-GGUF="/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${KIMI_ENGINE_ROOT:-$(cd -- "$script_dir/.." && pwd)}"
+KIMI_K26_GGUF_DIR="${KIMI_K26_GGUF_DIR:-$HOME/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL}"
+GGUF="${GGUF:-$KIMI_K26_GGUF_DIR/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf}"
 MODE="${1:---quick}"
-REF_DIR="$ROOT/tests/vectors/lmsys"
-LOG_DIR="/tmp/kimi-validate-$$"
+REF_DIR="${KIMI_REF_DIR:-$ROOT/tests/vectors/lmsys}"
+LOG_DIR="${KIMI_VALIDATE_LOG_DIR:-${TMPDIR:-/tmp}/kimi-validate-$$}"
+BUILDDIR="${BUILDDIR:-build}"
+TEST_DECODE="${TEST_DECODE:-$BUILDDIR/test_decode}"
+if [[ "$TEST_DECODE" = /* ]]; then
+    TEST_DECODE_PATH="$TEST_DECODE"
+else
+    TEST_DECODE_PATH="$ROOT/$TEST_DECODE"
+fi
+REMOTE_ROOT="${KIMI_REMOTE_ROOT:-$ROOT}"
+GPU_HOST="${GPU_HOST:-gpu-5-ib}"
+CLUSTER_HOSTS="${CLUSTER_HOSTS:-gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2}"
+CLUSTER_SSH_HOSTS="${KIMI_CLUSTER_SSH_HOSTS:-$(printf '%s' "$CLUSTER_HOSTS" | tr ',' '\n' | sed 's/:.*//' | awk '!seen[$0]++' | paste -sd ' ' -)}"
+OSHRUN="${OSHRUN:-oshrun}"
+
+NVHPC_HOME="${NVHPC_HOME:-$HOME/nvidia/hpc_sdk/Linux_x86_64/26.3}"
+CUDA_VERSION="${CUDA_VERSION:-12.9}"
+NV_BIN="${NVHPC_BIN:-$NVHPC_HOME/compilers/bin}"
+if [ -z "${HPCX_OMPI_HOME:-}" ]; then
+    hpcx_base="$NVHPC_HOME/comm_libs/$CUDA_VERSION/hpcx"
+    if [ -d "$hpcx_base" ]; then
+        HPCX_OMPI_HOME="$(find "$hpcx_base" -maxdepth 3 -type d -path '*/ompi' | sort | head -n 1)"
+    else
+        HPCX_OMPI_HOME=""
+    fi
+fi
+HPCX_BIN="${HPCX_BIN:-${HPCX_OMPI_HOME:+$HPCX_OMPI_HOME/bin}}"
+HPCX_LIB="${HPCX_LIB:-${HPCX_OMPI_HOME:+$HPCX_OMPI_HOME/lib}}"
 
 mkdir -p "$LOG_DIR"
-
-HPCX_BIN="/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/bin"
-HPCX_LIB="/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/lib"
-NV_BIN="/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin"
 
 echo "=== kimi-engine logprob validation ==="
 echo "Mode: $MODE | Logs: $LOG_DIR"
 echo
 
-if [ ! -f "$ROOT/build/test_decode" ]; then
-    echo "ERROR: build/test_decode missing. Run make FC=nvfortran"; exit 1
+if [ ! -f "$TEST_DECODE_PATH" ]; then
+    echo "ERROR: $TEST_DECODE_PATH missing. Run make FC=nvfortran"; exit 1
 fi
 
 # Kill stale
-for node in h262-1-ib h262-2-ib h262-3-ib h262-4-ib gpu-5-ib; do
+for node in $CLUSTER_SSH_HOSTS; do
     ssh -o ConnectTimeout=3 "$node" "pkill -9 -f test_decode; pkill -9 -f oshrun" 2>/dev/null || true
 done
 sleep 3
 
 MAX_TOK=$( [ "$MODE" = "--all" ] && echo 9999 || echo 50 )
 
-python3 - "$REF_DIR" "$LOG_DIR" "$MAX_TOK" "$GGUF" "$ROOT" "$NV_BIN" "$HPCX_BIN" "$HPCX_LIB" << 'PYEOF'
-import json, subprocess, re, sys, time, os, struct
+python3 - "$REF_DIR" "$LOG_DIR" "$MAX_TOK" "$GGUF" "$REMOTE_ROOT" "$NV_BIN" "$HPCX_BIN" "$HPCX_LIB" "$GPU_HOST" "$CLUSTER_HOSTS" "$OSHRUN" "$TEST_DECODE" << 'PYEOF'
+import json, subprocess, re, sys, time, os, struct, shlex
 
 REF_DIR = sys.argv[1]
 LOG_DIR = sys.argv[2]
@@ -47,6 +71,10 @@ ROOT = sys.argv[5]
 NV_BIN = sys.argv[6]
 HPCX_BIN = sys.argv[7]
 HPCX_LIB = sys.argv[8]
+GPU_HOST = sys.argv[9]
+CLUSTER_HOSTS = sys.argv[10]
+OSHRUN = sys.argv[11]
+TEST_DECODE = sys.argv[12]
 
 # Load vocab for decoding IDs → text
 def load_vocab(path):
@@ -134,22 +162,28 @@ for ti, ref in enumerate(refs):
 
     log_file = os.path.join(LOG_DIR, f"test_{pid:03d}.log")
 
-    script = f"""cd {ROOT}
-export PATH={NV_BIN}:{HPCX_BIN}:$PATH
-export LD_LIBRARY_PATH={HPCX_LIB}:${{LD_LIBRARY_PATH:-}}
+    path_parts = [p for p in (NV_BIN, HPCX_BIN) if p]
+    env_lines = []
+    if path_parts:
+        env_lines.append("export PATH=" + shlex.quote(":".join(path_parts)) + ":$PATH")
+    if HPCX_LIB:
+        env_lines.append("export LD_LIBRARY_PATH=" + shlex.quote(HPCX_LIB) + ":${LD_LIBRARY_PATH:-}")
+    env = "\n".join(env_lines)
+    script = f"""cd {shlex.quote(ROOT)}
+{env}
 export UCX_WARN_UNUSED_ENV_VARS=n
 export OMP_NUM_THREADS=16
 export OMP_PLACES=cores
 export OMP_PROC_BIND=false
-oshrun -np 9 \\
-  --host gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2 \\
+{shlex.quote(OSHRUN)} -np 9 \\
+  --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  build/test_decode '{GGUF}' --prompt {prompt_arg} --generate {n_gen}
+  {shlex.quote(TEST_DECODE)} {shlex.quote(GGUF)} --prompt {shlex.quote(prompt_arg)} --generate {n_gen}
 """
 
     try:
         result = subprocess.run(
-            ["ssh", "gpu-5-ib", "bash"],
+            ["ssh", GPU_HOST, "bash"],
             input=script, capture_output=True, text=True, timeout=300
         )
         output = result.stdout + result.stderr

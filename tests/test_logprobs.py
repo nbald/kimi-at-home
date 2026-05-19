@@ -8,15 +8,49 @@ TOP output lines, and computes comparison metrics on the reference prefix.
 Usage:
   python3 tests/test_logprobs.py [--quick] [--all] [--max-tok N]
 """
-import json, subprocess, re, sys, os, time, math
+import json, subprocess, re, sys, os, time, math, shlex
 from pathlib import Path
 
-ROOT = Path(__file__).parent.parent
-REF_DIR = ROOT / "tests" / "vectors" / "lmsys"
-GGUF = "/home/nicolas/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf"
-HPCX_BIN = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/bin"
-HPCX_LIB = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/comm_libs/12.9/hpcx/hpcx-2.25.1/ompi/lib"
-NV_BIN = "/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin"
+ROOT = Path(os.environ.get(
+    "KIMI_ENGINE_ROOT",
+    Path(__file__).resolve().parent.parent,
+)).resolve()
+REF_DIR = Path(os.environ.get("KIMI_REF_DIR", ROOT / "tests" / "vectors" / "lmsys"))
+KIMI_K26_GGUF_DIR = Path(os.environ.get(
+    "KIMI_K26_GGUF_DIR",
+    Path.home() / "local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL",
+))
+GGUF = Path(os.environ.get(
+    "GGUF",
+    KIMI_K26_GGUF_DIR / "Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf",
+))
+REMOTE_ROOT = os.environ.get("KIMI_REMOTE_ROOT", str(ROOT))
+TEST_DECODE = os.environ.get("TEST_DECODE", os.environ.get("KIMI_TEST_DECODE", "build/test_decode"))
+GPU_HOST = os.environ.get("GPU_HOST", "gpu-5-ib")
+CLUSTER_HOSTS = os.environ.get(
+    "CLUSTER_HOSTS",
+    "gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2",
+)
+CLUSTER_SSH_HOSTS = os.environ.get(
+    "KIMI_CLUSTER_SSH_HOSTS",
+    " ".join(dict.fromkeys(part.split(":", 1)[0] for part in CLUSTER_HOSTS.split(",") if part)),
+).split()
+OSHRUN = os.environ.get("OSHRUN", "oshrun")
+
+NVHPC_HOME = Path(os.environ.get("NVHPC_HOME", Path.home() / "nvidia/hpc_sdk/Linux_x86_64/26.3"))
+CUDA_VERSION = os.environ.get("CUDA_VERSION", "12.9")
+NV_BIN = os.environ.get("NVHPC_BIN", str(NVHPC_HOME / "compilers" / "bin"))
+
+def detect_hpcx_ompi():
+    base = NVHPC_HOME / "comm_libs" / CUDA_VERSION / "hpcx"
+    if not base.is_dir():
+        return ""
+    matches = sorted(base.glob("hpcx-*/ompi"))
+    return str(matches[0]) if matches else ""
+
+HPCX_OMPI_HOME = os.environ.get("HPCX_OMPI_HOME", detect_hpcx_ompi())
+HPCX_BIN = os.environ.get("HPCX_BIN", str(Path(HPCX_OMPI_HOME) / "bin") if HPCX_OMPI_HOME else "")
+HPCX_LIB = os.environ.get("HPCX_LIB", str(Path(HPCX_OMPI_HOME) / "lib") if HPCX_OMPI_HOME else "")
 N_GEN = 5  # reference positions to compare per prompt
 
 def load_refs(max_tok):
@@ -39,18 +73,24 @@ def run_engine(prompt_ids, n_positions, forced_ids):
     # more after each generated input token. To compare N reference positions,
     # feed the first N-1 reference tokens as generated inputs.
     n_steps = max(0, n_positions - 1)
-    forced_clause = f" --teacher-forcing {forced_arg}" if forced_ids else ""
-    script = f"""cd /home/nicolas/kimi-engine
-export PATH={NV_BIN}:{HPCX_BIN}:$PATH
-export LD_LIBRARY_PATH={HPCX_LIB}:${{LD_LIBRARY_PATH:-}}
+    forced_clause = " --teacher-forcing " + shlex.quote(forced_arg) if forced_ids else ""
+    path_parts = [p for p in (NV_BIN, HPCX_BIN) if p]
+    env_lines = []
+    if path_parts:
+        env_lines.append("export PATH=" + shlex.quote(":".join(path_parts)) + ":$PATH")
+    if HPCX_LIB:
+        env_lines.append("export LD_LIBRARY_PATH=" + shlex.quote(HPCX_LIB) + ":${LD_LIBRARY_PATH:-}")
+    env = "\n".join(env_lines)
+    script = f"""cd {shlex.quote(REMOTE_ROOT)}
+{env}
 export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_BIND=false
-oshrun -np 9 \\
-  --host gpu-5-ib:1,h262-1-ib:2,h262-2-ib:2,h262-3-ib:2,h262-4-ib:2 \\
+{shlex.quote(OSHRUN)} -np 9 \\
+  --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  build/test_decode '{GGUF}' --prompt {prompt_arg} --generate {n_steps}{forced_clause}
+  {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate {n_steps}{forced_clause}
 """
     try:
-        r = subprocess.run(["ssh", "gpu-5-ib", "bash"],
+        r = subprocess.run(["ssh", GPU_HOST, "bash"],
                            input=script, capture_output=True, text=True, timeout=300)
         return r.stdout + r.stderr
     except subprocess.TimeoutExpired:
@@ -124,7 +164,7 @@ def compute_metrics(ref_tokens, our_positions):
     }
 
 def kill_stale():
-    for node in ["h262-1-ib", "h262-2-ib", "h262-3-ib", "h262-4-ib", "gpu-5-ib"]:
+    for node in CLUSTER_SSH_HOSTS:
         subprocess.run(["ssh", "-o", "ConnectTimeout=2", node,
                         "pkill -9 -f test_decode; pkill -9 -f oshrun"],
                        capture_output=True, timeout=10)
