@@ -48,6 +48,13 @@ PTXAS    ?= $(if $(findstring /,$(NVCC)),$(dir $(NVCC))ptxas,ptxas)
 KIMI_K26_GGUF_DIR ?= $(HOME)/local-kimi/.ktransformers/models/unsloth/Kimi-K2.6-GGUF/UD-Q4_K_XL
 GGUF     ?= $(KIMI_K26_GGUF_DIR)/Kimi-K2.6-UD-Q4_K_XL-00001-of-00014.gguf
 CLUSTER_HOSTS ?= 10.10.10.75:1,10.10.10.71:2,10.10.10.72:2,10.10.10.73:2,10.10.10.74:2
+SMOKE_DEBUG_DUMPS ?= 0
+
+ifeq ($(SMOKE_DEBUG_DUMPS),1)
+SMOKE_TEST_ENV := env KIMI_DEBUG_DUMPS=1
+else
+SMOKE_TEST_ENV := env -u KIMI_DEBUG_DUMPS
+endif
 
 # --- Targets ---
 
@@ -515,9 +522,10 @@ CORE_SMOKE_BINS := $(BUILDDIR)/test_oracle_sanity \
 smoke-core:
 	@if [ "$$(hostname -s)" = "gpu-5" ] || [ "$$(hostname)" = "$(GPU_HOST)" ]; then \
 	  $(MAKE) FC=nvfortran smoke-core-local GGUF="$(GGUF)" BUILDDIR="$(BUILDDIR)" \
-	    LLAMA_DIR="$(LLAMA_DIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)"; \
+	    LLAMA_DIR="$(LLAMA_DIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)" \
+	    SMOKE_DEBUG_DUMPS="$(SMOKE_DEBUG_DUMPS)"; \
 	else \
-	  ssh $(GPU_HOST) 'KIMI_ENGINE_ROOT="$(CURDIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)" "$(CURDIR)/scripts/gpu-run.sh" make FC=nvfortran smoke-core-local GGUF="$(GGUF)" BUILDDIR="$(BUILDDIR)" LLAMA_DIR="$(LLAMA_DIR)"'; \
+	  ssh $(GPU_HOST) 'KIMI_ENGINE_ROOT="$(CURDIR)" NVHPC_HOME="$(NVHPC_HOME)" CUDA_HOME="$(CUDA_HOME)" "$(CURDIR)/scripts/gpu-run.sh" make FC=nvfortran smoke-core-local GGUF="$(GGUF)" BUILDDIR="$(BUILDDIR)" LLAMA_DIR="$(LLAMA_DIR)" SMOKE_DEBUG_DUMPS="$(SMOKE_DEBUG_DUMPS)"'; \
 	fi
 
 smoke-core-local: smoke-core-build smoke-core-run
@@ -528,13 +536,13 @@ smoke-core-build:
 
 smoke-core-run:
 	@test -f "$(GGUF)" || { echo "GGUF not found: $(GGUF)"; exit 1; }
-	$(BUILDDIR)/test_oracle_sanity
-	$(BUILDDIR)/test_logits
-	$(BUILDDIR)/test_rope
-	$(BUILDDIR)/test_attn "$(GGUF)"
-	$(BUILDDIR)/test_attn_kv "$(GGUF)"
-	$(BUILDDIR)/test_gemv "$(GGUF)"
-	$(BUILDDIR)/test_dense_ffn "$(GGUF)"
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_oracle_sanity
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_logits
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_rope
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn "$(GGUF)"
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_attn_kv "$(GGUF)"
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_gemv "$(GGUF)"
+	$(SMOKE_TEST_ENV) $(BUILDDIR)/test_dense_ffn "$(GGUF)"
 
 clean:
 	rm -rf $(BUILDDIR)
