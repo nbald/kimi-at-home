@@ -64,7 +64,7 @@ sleep 3
 MAX_TOK=$( [ "$MODE" = "--all" ] && echo 9999 || echo 50 )
 
 python3 - "$REF_DIR" "$LOG_DIR" "$MAX_TOK" "$GGUF" "$REMOTE_ROOT" "$NV_BIN" "$HPCX_BIN" "$HPCX_LIB" "$GPU_HOST" "$CLUSTER_HOSTS" "$OSHRUN" "$TEST_DECODE" << 'PYEOF'
-import json, subprocess, re, sys, time, os, struct, shlex
+import json, subprocess, sys, time, os, struct, shlex
 
 REF_DIR = sys.argv[1]
 LOG_DIR = sys.argv[2]
@@ -134,6 +134,31 @@ n_gen = 5  # compare first 5 generated tokens
 print(f"Testing {len(refs)} prompts (max {MAX_TOK} prompt tokens, {n_gen} gen tokens)")
 print()
 
+def parse_jsonl_argmax_ids(output):
+    """Return argmax token IDs from test_decode JSONL logprob records."""
+    records = []
+    errors = []
+    for lineno, line in enumerate(output.splitlines(), 1):
+        text = line.strip()
+        if not text.startswith("JSONL "):
+            continue
+        try:
+            record = json.loads(text[6:])
+        except json.JSONDecodeError as exc:
+            errors.append(f"line {lineno}: invalid JSONL record: {exc}")
+            continue
+        if record.get("type") != "logprobs":
+            continue
+        try:
+            position = int(record["position"])
+            argmax = int(record["argmax"])
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"line {lineno}: missing/invalid position or argmax: {exc}")
+            continue
+        records.append((position, argmax))
+    records.sort(key=lambda item: item[0])
+    return [argmax for _, argmax in records], errors
+
 pass_tests = 0
 fail_tests = 0
 total_pos = 0
@@ -175,6 +200,11 @@ for ti, ref in enumerate(refs):
         if name in os.environ:
             env_lines.append(f"export {name}=" + shlex.quote(os.environ[name]))
     env = "\n".join(env_lines)
+    # test_decode emits one scored position for the prompt tail, then one more
+    # after each generated input. Request n_gen-1 generated inputs so JSONL has
+    # exactly n_gen comparable scored positions.
+    n_engine_generate = max(0, n_gen - 1)
+
     script = f"""cd {shlex.quote(ROOT)}
 {env}
 export UCX_WARN_UNUSED_ENV_VARS=n
@@ -184,7 +214,7 @@ export OMP_PROC_BIND=false
 {shlex.quote(OSHRUN)} -np 9 \\
   --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  {shlex.quote(TEST_DECODE)} {shlex.quote(GGUF)} --prompt {shlex.quote(prompt_arg)} --generate {n_gen}
+  {shlex.quote(TEST_DECODE)} {shlex.quote(GGUF)} --prompt {shlex.quote(prompt_arg)} --generate {n_engine_generate} --jsonl
 """
 
     try:
@@ -199,16 +229,25 @@ export OMP_PROC_BIND=false
     with open(log_file, "w") as f:
         f.write(output)
 
-    # Parse engine argmax tokens
-    engine_ids = []
-    m = re.search(r'prefill argmax = (\d+)', output)
-    if m:
-        engine_ids.append(int(m.group(1)))
-    for m2 in re.finditer(r'\[\d+\] token=(\d+)', output):
-        engine_ids.append(int(m2.group(1)))
+    engine_ids, parse_errors = parse_jsonl_argmax_ids(output)
+    if parse_errors:
+        print(f"  Got:      INVALID JSONL")
+        for err in parse_errors[:3]:
+            print(f"    {err}")
+        fail_tests += 1
+        time.sleep(5)
+        continue
 
     if not engine_ids:
-        print(f"  Got:      CRASH/TIMEOUT")
+        print(f"  Got:      CRASH/TIMEOUT (no JSONL logprob records)")
+        print(f"  Log:      {log_file}")
+        fail_tests += 1
+        time.sleep(5)
+        continue
+
+    if len(engine_ids) < len(ref_tokens):
+        print(f"  Got:      INCOMPLETE ({len(engine_ids)}/{len(ref_tokens)} JSONL positions)")
+        print(f"  Log:      {log_file}")
         fail_tests += 1
         time.sleep(5)
         continue

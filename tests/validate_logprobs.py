@@ -5,7 +5,7 @@ Usage:
   # Generate reference vectors (one-time, needs internet):
   python3 tests/validate_logprobs.py --generate
 
-  # Run engine on cluster, capture output, then validate:
+  # Run engine on cluster with test_decode --jsonl, capture output, then validate:
   python3 tests/validate_logprobs.py --validate engine_output.log
 
   # Or in one shot (tokenize prompts for test_decode):
@@ -13,6 +13,9 @@ Usage:
 
   # Show reference vectors summary:
   python3 tests/validate_logprobs.py --show
+
+  # Exercise the JSONL/legacy parsers without model files:
+  python3 tests/validate_logprobs.py --self-test
 """
 import json, os, sys, struct, re, subprocess
 from pathlib import Path
@@ -168,13 +171,72 @@ def show_vectors():
         print(f"{vec['name']:12s} {vec['prompt'][:40]:40s} {tok0!r:12s} {lp0:8.4f} {margin:8.2f} {conf:>8s}")
 
 
+def parse_jsonl_argmax_ids(log):
+    """Parse argmax token IDs from machine-readable test_decode JSONL."""
+    ids = []
+    errors = []
+    saw_jsonl = False
+    for lineno, line in enumerate(log.splitlines(), 1):
+        text = line.strip()
+        if not text.startswith("JSONL "):
+            continue
+        saw_jsonl = True
+        try:
+            record = json.loads(text[6:])
+        except json.JSONDecodeError as exc:
+            errors.append(f"line {lineno}: invalid JSONL record: {exc}")
+            continue
+        if record.get("type") != "logprobs":
+            continue
+        try:
+            ids.append(int(record["argmax"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"line {lineno}: missing/invalid argmax: {exc}")
+    return ids, saw_jsonl, errors
+
+
+def parse_legacy_argmax_ids(log):
+    """Parse historical human-readable argmax lines from archived logs."""
+    return [
+        int(m.group(1))
+        for m in re.finditer(r'(?:prefill argmax|token)\s*=\s*(\d+)', log)
+    ]
+
+
+def parse_engine_argmax_ids(log):
+    """Prefer JSONL argmax records, with legacy parsing only for old logs."""
+    ids, saw_jsonl, errors = parse_jsonl_argmax_ids(log)
+    if saw_jsonl:
+        return ids, "JSONL", errors
+    return parse_legacy_argmax_ids(log), "legacy text", []
+
+
+def parser_self_test():
+    sample = """
+DBG should be ignored
+prefill argmax = 99  val = 1.0
+JSONL {"type":"logprobs","position":0,"phase":"prefill","input_token":7,"argmax":42,"forced":null,"top":[{"id":42,"logprob":-0.1}]}
+JSONL {"type":"logprobs","position":1,"phase":"generate","input_token":42,"argmax":8,"forced":42,"top":[{"id":8,"logprob":-0.2}]}
+"""
+    ids, source, errors = parse_engine_argmax_ids(sample)
+    assert ids == [42, 8], ids
+    assert source == "JSONL", source
+    assert errors == [], errors
+
+    legacy = "noise\n  prefill argmax = 5  val = 1.0\n  [1] token=9  val=0.5\n"
+    ids, source, errors = parse_engine_argmax_ids(legacy)
+    assert ids == [5, 9], ids
+    assert source == "legacy text", source
+    assert errors == [], errors
+    print("PASS: validate_logprobs parser self-test")
+
+
 def validate_output(log_file):
     """Parse engine output and compare against reference vectors.
 
-    Expected engine output format per generated token:
-      prefill argmax = <id>  val = <logit>
-      [1] token=<id>  val=<logit>
-      [2] token=<id>  val=<logit>
+    Current logs should contain one JSONL logprob record per scored position.
+    Historical human-readable argmax lines are accepted only as a compatibility
+    fallback for archived logs.
     """
     sys.path.insert(0, os.path.dirname(__file__))
     from tokenize import load_gguf_vocab, bpe_encode
@@ -188,18 +250,20 @@ def validate_output(log_file):
     with open(log_file) as f:
         log = f.read()
 
-    # Parse argmax tokens from engine output
-    # Pattern: "prefill argmax = <id>" and "[N] token=<id>"
-    engine_tokens = []
-    for m in re.finditer(r'(?:prefill argmax|token)\s*=\s*(\d+)', log):
-        engine_tokens.append(int(m.group(1)))
+    engine_tokens, source, parse_errors = parse_engine_argmax_ids(log)
+    if parse_errors:
+        print("ERROR: invalid JSONL logprob records")
+        for err in parse_errors[:5]:
+            print(f"  {err}")
+        sys.exit(1)
 
     if not engine_tokens:
         print("ERROR: no argmax tokens found in log file")
-        print("  Expected lines like: 'prefill argmax = 17374' or '[1] token=17374'")
+        print("  Expected test_decode --jsonl records like:")
+        print('  JSONL {"type":"logprobs","position":0,"argmax":17374,...}')
         sys.exit(1)
 
-    print(f"Found {len(engine_tokens)} generated tokens in {log_file}")
+    print(f"Found {len(engine_tokens)} generated tokens in {log_file} ({source})")
     print()
 
     # Match against each vector that was run
@@ -335,6 +399,8 @@ if __name__ == "__main__":
         tokenize_prompts()
     elif cmd == "--show":
         show_vectors()
+    elif cmd == "--self-test":
+        parser_self_test()
     elif cmd == "--validate":
         if len(sys.argv) < 3:
             print("Usage: validate_logprobs.py --validate <engine_output.log>")
