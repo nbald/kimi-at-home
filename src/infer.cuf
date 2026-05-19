@@ -760,7 +760,7 @@ contains
 
   ! Prefill + auto-regressive generation loop
   subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-       forced_ids, n_forced, jsonl, samp)
+       forced_ids, n_forced, jsonl, samp, eos_id)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_shutdown
     use moe, only: moe_config_t
@@ -772,6 +772,7 @@ contains
     integer, intent(in), optional :: forced_ids(:), n_forced
     logical, intent(in), optional :: jsonl
     type(sampling_params_t), intent(in), optional :: samp
+    integer, intent(in), optional :: eos_id
 
     real(4), device, allocatable :: d_logits(:)
     integer :: it, n_total, pos, cur_token, argmax, k, forced_limit, gen_pos
@@ -854,6 +855,13 @@ contains
         sampled = argmax
       end if
       pos = pos + 1
+
+      if (it > n_prompt .and. present(eos_id)) then
+        if (sampled - 1 == eos_id) then
+          write(*,'(a,i0)') '  EOS at position ', it - n_prompt
+          exit
+        end if
+      end if
 
       if (it < n_prompt) then
         write(*,'(a,i0,a,i0)') '  token ', it, ' / ', n_prompt

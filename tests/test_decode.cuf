@@ -10,6 +10,7 @@ program test_decode
   use model, only: model_t, model_params_t, model_load, model_load_params, model_unload
   use infer, only: engine_t, engine_load, engine_load_moe, engine_free, engine_generate
   use sampling, only: sampling_params_t, sampling_init
+  use tokenizer, only: vocab_t, vocab_load_gguf, tokenize, detokenize_token, vocab_free
   use dispatch, only: dispatch_t, dispatch_init, dispatch_free
   use moe, only: moe_config_t, moe_config_init
   use worker, only: worker_state_t, worker_init, worker_loop
@@ -18,7 +19,7 @@ program test_decode
   implicit none
 
   integer, parameter :: MAX_CTX = 512
-  integer, parameter :: MAX_PROMPT = 128
+  integer, parameter :: MAX_PROMPT = 4096
   integer, parameter :: MAX_FORCED = 512
 
   integer(c_int) :: me, npes, n_workers
@@ -33,11 +34,15 @@ program test_decode
   character(len=1024) :: prompt_str
   character(len=4096) :: forced_str
   logical :: prompt_seen = .false.
+  logical :: text_seen = .false.
   logical :: forced_seen = .false.
   logical :: jsonl_seen = .false.
   logical :: token_id_seen = .false.
   logical :: n_total_seen = .false.
   logical :: generate_seen = .false.
+  character(len=16384) :: text_input
+  type(vocab_t) :: vocab
+  logical :: vocab_ok
   real(real32) :: cfg_temperature = 0.0
   real(real32) :: cfg_top_p = 1.0
   integer :: cfg_top_k_samp = 0
@@ -68,7 +73,12 @@ program test_decode
     params = model_load_params(trim(gguf_path))
     call require_params_loaded(params)
   end if
-  call build_prompt()
+  if (text_seen .and. me == 0) then
+    call tokenize_text_input()
+  else
+    call build_prompt()
+  end if
+  if (text_seen .and. .not. generate_seen) n_generate = 64
   if (forced_seen .and. n_generate == 0) n_generate = n_forced
   call validate_prompt_ids(prompt_ids, n_prompt, params%vocab_size)
   if (forced_seen) call validate_token_list(forced_ids, n_forced, params%vocab_size, '--teacher-forcing')
@@ -135,9 +145,15 @@ contains
         if (n_generate < 0) call fatal('--generate must be non-negative')
         generate_seen = .true.
         i = i + 2
+      else if (arg == '--text') then
+        if (text_seen) call fatal('--text specified multiple times')
+        if (prompt_seen .or. token_id_seen) call fatal('--text cannot be combined with --prompt or token_id')
+        call get_required_value(i, arg, text_input)
+        text_seen = .true.
+        i = i + 2
       else if (arg == '--prompt') then
         if (prompt_seen) call fatal('--prompt specified multiple times')
-        if (token_id_seen) call fatal('--prompt cannot be combined with positional token_id')
+        if (token_id_seen .or. text_seen) call fatal('--prompt cannot be combined with --text or token_id')
         call get_required_value(i, arg, prompt_str)
         prompt_seen = .true.
         call parse_prompt_ids(prompt_str, prompt_ids, n_prompt)
@@ -215,7 +231,10 @@ contains
            ' top_p=', cfg_top_p, ' top_k=', cfg_top_k_samp, ' seed=', cfg_seed
     end if
 
-    if (forced_seen) then
+    if (text_seen) then
+      call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
+           jsonl=jsonl_seen, samp=samp_params, eos_id=vocab%eos_id)
+    else if (forced_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
            forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen, samp=samp_params)
     else
@@ -223,6 +242,7 @@ contains
            jsonl=jsonl_seen, samp=samp_params)
     end if
     call engine_free(eng)
+    if (text_seen) call vocab_free(vocab)
   end subroutine
 
   subroutine require_params_loaded(p)
@@ -245,6 +265,29 @@ contains
       prompt_ids(4) = 15383; prompt_ids(5) = 387
       n_prompt = 5
     end if
+  end subroutine
+
+  subroutine tokenize_text_input()
+    use gguf, only: gguf_file_t, gguf_load, gguf_unload
+    type(gguf_file_t) :: gf_tok
+    character(len=1) :: tbuf(16384)
+    integer :: tlen, i
+
+    gf_tok = gguf_load(trim(gguf_path))
+    if (.not. gf_tok%valid) call fatal('failed to load GGUF for tokenizer')
+    call vocab_load_gguf(gf_tok, vocab, vocab_ok)
+    if (.not. vocab_ok) call fatal('failed to load vocab from GGUF')
+    call gguf_unload(gf_tok)
+
+    tlen = len_trim(text_input)
+    if (tlen > 16384) call fatal('--text too long (max 16384 chars)')
+    do i = 1, tlen
+      tbuf(i) = text_input(i:i)
+    end do
+
+    call tokenize(vocab, tbuf, tlen, prompt_ids, n_prompt)
+    if (n_prompt <= 0) call fatal('tokenizer produced 0 tokens')
+    write(*,'(a,i0,a)') '  tokenized: ', n_prompt, ' tokens'
   end subroutine
 
   subroutine parse_prompt_ids(str, ids, n)
@@ -376,8 +419,9 @@ contains
     if (me == 0) then
       write(*,'(a)') 'Usage: test_decode <shard-1.gguf> [options] [token_id]'
       write(*,'(a)') 'Options:'
+      write(*,'(a)') '  --text "prompt"         Text prompt (tokenized internally)'
       write(*,'(a)') '  --prompt id,id,...      Comma-separated token IDs'
-      write(*,'(a)') '  --generate N            Number of tokens to generate'
+      write(*,'(a)') '  --generate N            Number of tokens to generate (default 64 for --text)'
       write(*,'(a)') '  --temperature F         Sampling temperature (0=greedy)'
       write(*,'(a)') '  --top-p F               Nucleus sampling threshold (0,1]'
       write(*,'(a)') '  --top-k N               Top-k sampling (0=disabled)'
