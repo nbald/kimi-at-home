@@ -5,10 +5,11 @@
 ! Usage: prepare_engine <shard-1.gguf>
 program prepare_engine
   use iso_c_binding
-  use iso_fortran_env, only: error_unit, int8, int64, real32
+  use iso_fortran_env, only: error_unit, int8, int64
   use engine_cache, only: engine_cache_layout_t, ENGINE_CACHE_HEADER_SIZE, &
        ENGINE_CACHE_HEADER_WORDS, engine_cache_fill_header, &
        engine_cache_layout_from_params, engine_cache_validate_header
+  use cache_bytes, only: cache_copy_bytes, cache_copy_real32_bytes
   use fmmap, only: mmap_t, mmap_open_rw, mmap_open_populate, mmap_close
   use model, only: model_t, model_load, model_unload, &
        model_require_f32_vector, model_require_f32_matrix, model_require_q8_matrix
@@ -24,8 +25,7 @@ program prepare_engine
   integer :: il
   integer(int64) :: t0, t1, trate
   type(c_ptr) :: tp
-  integer(int8), pointer :: shm_ptr(:), src_i8(:)
-  real(real32), pointer :: src_f32(:)
+  integer(int8), pointer :: shm_ptr(:)
   integer(int64), pointer :: hdr_i64(:)
   integer(c_intptr_t) :: base_addr
   type(c_ptr) :: pp
@@ -90,70 +90,49 @@ program prepare_engine
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_shexp.weight'
     call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
-    call c_f_pointer(tp, src_i8, [layout%shexp_gu_bytes])
-    shm_ptr(offset+1 : offset+layout%shexp_gu_bytes) = src_i8(1:layout%shexp_gu_bytes)
-    offset = offset + layout%shexp_gu_bytes
+    call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_gu_bytes, trim(tname))
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_up_shexp.weight'
     call model_require_q8_matrix(mdl, trim(tname), layout%n_embd, layout%n_ff_dense, tp)
-    call c_f_pointer(tp, src_i8, [layout%shexp_gu_bytes])
-    shm_ptr(offset+1 : offset+layout%shexp_gu_bytes) = src_i8(1:layout%shexp_gu_bytes)
-    offset = offset + layout%shexp_gu_bytes
+    call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_gu_bytes, trim(tname))
   end do
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_down_shexp.weight'
     call model_require_q8_matrix(mdl, trim(tname), layout%n_ff_dense, layout%n_embd, tp)
-    call c_f_pointer(tp, src_i8, [layout%shexp_d_bytes])
-    shm_ptr(offset+1 : offset+layout%shexp_d_bytes) = src_i8(1:layout%shexp_d_bytes)
-    offset = offset + layout%shexp_d_bytes
+    call cache_copy_bytes(shm_ptr, offset, tp, layout%shexp_d_bytes, trim(tname))
   end do
 
   ! Dense FFN layer 0
   write(*,'(a)') '  copying dense FFN...'
   call model_require_q8_matrix(mdl, 'blk.0.ffn_gate.weight', layout%n_embd, layout%n_ff_dense, tp)
-  call c_f_pointer(tp, src_i8, [layout%dense_gu_bytes])
-  shm_ptr(offset+1 : offset+layout%dense_gu_bytes) = src_i8(1:layout%dense_gu_bytes)
-  offset = offset + layout%dense_gu_bytes
+  call cache_copy_bytes(shm_ptr, offset, tp, layout%dense_gu_bytes, 'blk.0.ffn_gate.weight')
   call model_require_q8_matrix(mdl, 'blk.0.ffn_up.weight', layout%n_embd, layout%n_ff_dense, tp)
-  call c_f_pointer(tp, src_i8, [layout%dense_gu_bytes])
-  shm_ptr(offset+1 : offset+layout%dense_gu_bytes) = src_i8(1:layout%dense_gu_bytes)
-  offset = offset + layout%dense_gu_bytes
+  call cache_copy_bytes(shm_ptr, offset, tp, layout%dense_gu_bytes, 'blk.0.ffn_up.weight')
   call model_require_q8_matrix(mdl, 'blk.0.ffn_down.weight', layout%n_ff_dense, layout%n_embd, tp)
-  call c_f_pointer(tp, src_i8, [layout%dense_d_bytes])
-  shm_ptr(offset+1 : offset+layout%dense_d_bytes) = src_i8(1:layout%dense_d_bytes)
-  offset = offset + layout%dense_d_bytes
+  call cache_copy_bytes(shm_ptr, offset, tp, layout%dense_d_bytes, 'blk.0.ffn_down.weight')
 
   ! FFN norms (61 layers)
   write(*,'(a)') '  copying norms + router...'
   do il = 1, layout%n_layers
     write(tname, '(a,i0,a)') 'blk.', il-1, '.ffn_norm.weight'
     call model_require_f32_vector(mdl, trim(tname), layout%n_embd, tp)
-    call c_f_pointer(tp, src_f32, [layout%n_embd])
-    shm_ptr(offset+1 : offset+layout%n_embd*4) = &
-         transfer(src_f32(1:layout%n_embd), shm_ptr(1:layout%n_embd*4))
-    offset = offset + layout%n_embd * 4
+    call cache_copy_real32_bytes(shm_ptr, offset, tp, int(layout%n_embd, int64), trim(tname))
   end do
 
   ! Router gate_inp (60 layers)
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.ffn_gate_inp.weight'
     call model_require_f32_matrix(mdl, trim(tname), layout%n_embd, layout%n_expert, tp)
-    call c_f_pointer(tp, src_f32, [layout%n_embd * layout%n_expert])
-    shm_ptr(offset+1 : offset+layout%n_embd*layout%n_expert*4) = &
-         transfer(src_f32(1:layout%n_embd*layout%n_expert), &
-                  shm_ptr(1:layout%n_embd*layout%n_expert*4))
-    offset = offset + int(layout%n_embd, int64) * int(layout%n_expert, int64) * 4
+    call cache_copy_real32_bytes(shm_ptr, offset, tp, &
+         int(layout%n_embd, int64) * int(layout%n_expert, int64), trim(tname))
   end do
 
   ! exp_probs_b (60 layers)
   do il = layout%dense_lead, layout%n_layers - 1
     write(tname, '(a,i0,a)') 'blk.', il, '.exp_probs_b.bias'
     call model_require_f32_vector(mdl, trim(tname), layout%n_expert, tp)
-    call c_f_pointer(tp, src_f32, [layout%n_expert])
-    shm_ptr(offset+1 : offset+layout%n_expert*4) = &
-         transfer(src_f32(1:layout%n_expert), shm_ptr(1:layout%n_expert*4))
-    offset = offset + layout%n_expert * 4
+    call cache_copy_real32_bytes(shm_ptr, offset, tp, int(layout%n_expert, int64), trim(tname))
   end do
 
   if (offset /= layout%payload_bytes) then

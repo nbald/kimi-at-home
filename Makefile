@@ -67,7 +67,7 @@ all: dirs $(BUILDDIR)/bench_shmem $(BUILDDIR)/bench_q4_0 $(BUILDDIR)/bench_dot \
      $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
      $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
      $(BUILDDIR)/test_swiglu $(BUILDDIR)/test_model $(BUILDDIR)/test_router \
-     $(BUILDDIR)/test_engine_cache \
+     $(BUILDDIR)/test_engine_cache $(BUILDDIR)/test_cache_bytes \
      $(BUILDDIR)/test_dispatch_init $(BUILDDIR)/test_dispatch_timeout \
      $(BUILDDIR)/test_dispatch_zero_worker \
      $(BUILDDIR)/bench_moe $(BUILDDIR)/bench_moe_real
@@ -96,6 +96,9 @@ $(BUILDDIR)/model.o: $(SRCDIR)/model.f90 $(BUILDDIR)/gguf.o | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/engine_cache.o: $(SRCDIR)/engine_cache.f90 $(BUILDDIR)/model.o $(BUILDDIR)/quant.o | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/cache_bytes.o: $(SRCDIR)/cache_bytes.f90 | dirs
 	$(FC) $(FFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
@@ -181,6 +184,10 @@ $(BUILDDIR)/test_engine_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
                                $(BUILDDIR)/quant_avx2.o \
                                $(BUILDDIR)/engine_cache.o \
                                $(TESTDIR)/test_engine_cache.f90 | dirs
+	$(FC) $(FFLAGS) $^ -o $@
+
+$(BUILDDIR)/test_cache_bytes: $(BUILDDIR)/cache_bytes.o \
+                              $(TESTDIR)/test_cache_bytes.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
 $(BUILDDIR)/test_dispatch_init: $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o \
@@ -336,16 +343,17 @@ $(BUILDDIR)/prepare_cache: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/mo
 
 $(BUILDDIR)/prepare_engine: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILDDIR)/model.o \
                             $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
-                            $(BUILDDIR)/engine_cache.o \
+                            $(BUILDDIR)/engine_cache.o $(BUILDDIR)/cache_bytes.o \
                             tools/prepare_engine.f90 | dirs
 	$(FC) $(FFLAGS) $(filter-out %.cubin,$^) -o $@
 
 test: $(BUILDDIR)/test_fmmap $(BUILDDIR)/test_gguf $(BUILDDIR)/test_gguf_invalid \
       $(BUILDDIR)/test_quant $(BUILDDIR)/test_worker \
-      $(BUILDDIR)/test_engine_cache
+      $(BUILDDIR)/test_engine_cache $(BUILDDIR)/test_cache_bytes
 	$(MAKE) test-ieee-policy
 	$(IEEE_RUN) $(BUILDDIR)/test_fmmap
 	$(IEEE_RUN) $(BUILDDIR)/test_engine_cache
+	$(IEEE_RUN) $(BUILDDIR)/test_cache_bytes
 	$(IEEE_RUN) $(BUILDDIR)/test_gguf_invalid
 	$(IEEE_RUN) $(BUILDDIR)/test_gguf $(or $(GGUF),$(error set GGUF=/path/to/Kimi-K2.6 shard.gguf))
 	$(IEEE_RUN) $(BUILDDIR)/test_quant $(or $(GGUF_Q4),$(GGUF),$(error set GGUF_Q4=/path/to/Kimi-K2.6 shard with Q4_0 tensors))
