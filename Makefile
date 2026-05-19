@@ -114,6 +114,9 @@ $(BUILDDIR)/moe.o: $(SRCDIR)/moe.f90 | dirs
 $(BUILDDIR)/dispatch.o: $(SRCDIR)/dispatch.f90 $(BUILDDIR)/shmem.o $(BUILDDIR)/moe.o | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) -c $< -o $@
 
+$(BUILDDIR)/merge_cpu.o: $(SRCDIR)/merge_cpu.f90 | dirs
+	$(FC) $(FFLAGS) $(OMPFLAG) -c $< -o $@
+
 $(BUILDDIR)/worker.o: $(SRCDIR)/worker.f90 $(BUILDDIR)/fmmap.o \
                       $(BUILDDIR)/quant.o $(BUILDDIR)/dispatch.o | dirs
 	$(FC) $(FFLAGS) $(OSHFLAGS) $(OMPFLAG) -c $< -o $@
@@ -286,7 +289,7 @@ $(BUILDDIR)/test_debug: $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/debug.o \
 $(BUILDDIR)/attention.o: $(SRCDIR)/attention.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/debug.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
-$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/engine_cache.o $(BUILDDIR)/debug.o $(BUILDDIR)/utils.o $(BUILDDIR)/logits.o $(BUILDDIR)/sampling.o $(BUILDDIR)/attn_batch.o $(BUILDDIR)/hgemm_proj.o | dirs
+$(BUILDDIR)/infer.o: $(SRCDIR)/infer.cuf $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/attention.o $(BUILDDIR)/gpu_gemv_q8.o $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/model.o $(BUILDDIR)/dispatch.o $(BUILDDIR)/moe.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/quant.o $(BUILDDIR)/engine_cache.o $(BUILDDIR)/debug.o $(BUILDDIR)/utils.o $(BUILDDIR)/logits.o $(BUILDDIR)/sampling.o $(BUILDDIR)/attn_batch.o $(BUILDDIR)/hgemm_proj.o $(BUILDDIR)/merge_cpu.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) -c $< -o $@ -cudalib=cublas
 
 $(BUILDDIR)/test_logits: $(BUILDDIR)/cuda_checks.o $(BUILDDIR)/logits.o \
@@ -433,6 +436,7 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
                          $(BUILDDIR)/hgemm_proj.o $(BUILDDIR)/attn_prefill.o \
                          $(BUILDDIR)/attn_batch.o \
                          $(BUILDDIR)/logits.o $(BUILDDIR)/infer.o \
+                         $(BUILDDIR)/merge_cpu.o \
                          $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
                          $(TESTDIR)/test_decode.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \

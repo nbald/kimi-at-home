@@ -207,19 +207,18 @@ contains
     integer(1), intent(in) :: wire_bytes(*)
     integer, intent(in) :: tok, n_embd
     integer, parameter :: QK = 32, BB = 34
-    integer :: nb, ib, j, boff
+    integer :: nb, ib, src
     integer(4) :: hbits
 
     nb = n_embd / QK
-    boff = (tok - 1) * nb * BB
+    src = (tok - 1) * nb * BB
 
     do ib = 0, nb - 1
-      hbits = iand(int(wire_bytes(boff + ib * BB + 1), 4), 255) + &
-              ishft(iand(int(wire_bytes(boff + ib * BB + 2), 4), 255), 8)
+      hbits = iand(int(wire_bytes(src + 1), 4), 255) + &
+              ishft(iand(int(wire_bytes(src + 2), 4), 255), 8)
       buf_sce(ib + 1) = fp16_to_real32_bits(hbits)
-      do j = 1, QK
-        buf_q8e(ib * QK + j) = wire_bytes(boff + ib * BB + 2 + j)
-      end do
+      buf_q8e(ib * QK + 1 : ib * QK + QK) = wire_bytes(src + 3 : src + 2 + QK)
+      src = src + BB
     end do
   end subroutine
 

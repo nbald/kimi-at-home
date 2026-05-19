@@ -74,6 +74,7 @@ module infer
     integer :: cur_buf = 1
     logical :: loaded = .false.
     logical :: moe_loaded = .false.
+    logical :: profile = .false.
   end type
 
   public :: engine_load, engine_load_moe, engine_free
@@ -701,6 +702,7 @@ contains
     use gpu_launch, only: gpu_launch_gemv_s
     use gpu_gemv_q8, only: q8_0_quant_k, BB0
     use cublas_v2
+    use merge_cpu, only: merge_worker_responses
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
@@ -730,15 +732,17 @@ contains
     integer, save :: alloc_n = 0
     integer :: t, rc, blks, ne, nu, nf, off, ww, w, i_elem, wk_stride, nex, nb_e
     integer(c_size_t) :: q8_act_sz
-    ! Per-phase profiling (cumulative across layers, printed at last MoE layer)
+    ! Per-phase profiling (cumulative across layers, gated by env KIMI_PROFILE)
     real(real32), save :: t_route = 0, t_d2h = 0, t_pack = 0
     real(real32), save :: t_shexp = 0, t_dispatch = 0, t_wait = 0
     real(real32), save :: t_merge = 0, t_gpu_merge = 0
     integer(int64) :: clk0, clk1, clk_rate
+    logical :: do_profile
 
     ne = eng%n_embd
     nu = eng%n_used
     nb_e = ne / 32
+    do_profile = eng%profile
     if (il == 1) then
       t_route = 0; t_d2h = 0; t_pack = 0; t_shexp = 0
       t_dispatch = 0; t_wait = 0; t_merge = 0; t_gpu_merge = 0
@@ -785,7 +789,7 @@ contains
     end if
 
     nex = eng%n_expert
-    call system_clock(clk0, clk_rate)
+    if (do_profile) call system_clock(clk0, clk_rate)
     ! Batch route: 4 kernel launches instead of 4*C.
     ! 1. RMSNorm batch (C tokens)
     call rms_norm_batch_k<<<n_tokens,256,0,eng%stream>>>( &
@@ -824,16 +828,16 @@ contains
     call q8_0_quant_k<<<nb_e * n_tokens, 32, 0, eng%stream>>>( &
          d_norm_batch, d_norm_q8_batch, nb_e * n_tokens)
     rc = cudaStreamSynchronize(eng%stream)
-    call system_clock(clk1); t_route = t_route + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_route = t_route + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     ! Bulk D2H: routes + Q8_0 activations (7.6 KB/tok instead of 28.7 KB/tok)
     tok_ids_h(1:nu*n_tokens) = d_sel_ids_batch(1:nu*n_tokens)
     tok_wts_h(1:nu*n_tokens) = d_sel_wts_batch(1:nu*n_tokens)
     q8_act_sz = int(BB0, c_size_t) * int(nb_e, c_size_t) * int(n_tokens, c_size_t)
     h_norm_q8_batch(1:q8_act_sz) = d_norm_q8_batch(1:q8_act_sz)
 
-    call system_clock(clk1); t_d2h = t_d2h + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_d2h = t_d2h + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     ! Pack per-worker routes via backtracking load-balanced partition.
     ! Each token routed independently: moe_partition_routes assigns each
     ! expert-token pair to exactly one worker (primary or replica).
@@ -854,8 +858,8 @@ contains
       end do
     end do
 
-    call system_clock(clk1); t_pack = t_pack + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_pack = t_pack + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     ! Shared expert on shexp_stream — overlaps with worker dispatch+compute.
     ! Reads d_norm_batch (device). Dispatch reads h_norm_batch (host copy).
     ! No race: device and host buffers are independent.
@@ -875,45 +879,36 @@ contains
            eng%d_q8_inter, d_shexp_out_batch(off+1), eng%nb_ff, ne, eng%shexp_stream)
     end do
 
-    call system_clock(clk1); t_shexp = t_shexp + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_shexp = t_shexp + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     ! ONE dispatch per worker: activations broadcast + per-worker routes.
     ! Backtracking partition preserved: each expert-token pair assigned to
     ! exactly one worker. No replica double-counting.
     call dispatch_send_batch(disp, h_norm_q8_batch, q8_act_sz, n_tokens, &
          pw_nsel, pw_ids, pw_wts, il)
-    call system_clock(clk1); t_dispatch = t_dispatch + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_dispatch = t_dispatch + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     call dispatch_wait(disp)
-    call system_clock(clk1); t_wait = t_wait + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk1); t_wait = t_wait + real(clk1-clk0)/real(clk_rate)*1e3
 
-    call system_clock(clk0)
-    ! CPU-side merge with vectorizable inner loop.
-    ! Accumulates n_workers partials per element. resp_out is host SHMEM.
-    ! Loop order: elements (inner, vectorizable) × workers (outer).
+    if (do_profile) call system_clock(clk0)
+    ! CPU-side merge with OpenMP parallel loop (merge_cpu.f90).
     ! d_merged is a separate buffer — no race with d_norm_batch on shexp_stream.
     wk_stride = ne * n_tokens
-    h_merged(1:wk_stride) = disp%resp_out(1:wk_stride)
-    do w = 1, eng%n_workers - 1
-      !$omp simd
-      do i_elem = 1, wk_stride
-        h_merged(i_elem) = h_merged(i_elem) + &
-             disp%resp_out(w * wk_stride + i_elem)
-      end do
-    end do
-    d_merged(1:ne*n_tokens) = h_merged(1:ne*n_tokens)
+    call merge_worker_responses(h_merged, disp%resp_out, wk_stride, eng%n_workers)
+    d_merged(1:wk_stride) = h_merged(1:wk_stride)
 
-    call system_clock(clk1); t_merge = t_merge + real(clk1-clk0)/real(clk_rate)*1e3
-    call system_clock(clk0)
+    if (do_profile) call system_clock(clk1); t_merge = t_merge + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk0)
     rc = cudaStreamSynchronize(eng%shexp_stream)
     blks = (ne + 255) / 256
     call vec_add3_batch_k<<<dim3(blks, n_tokens, 1), 256, 0, eng%stream>>>( &
          d_hidden, d_output, d_merged, d_shexp_out_batch, ne, n_tokens)
     rc = cudaStreamSynchronize(eng%stream)
-    call system_clock(clk1); t_gpu_merge = t_gpu_merge + real(clk1-clk0)/real(clk_rate)*1e3
+    if (do_profile) call system_clock(clk1); t_gpu_merge = t_gpu_merge + real(clk1-clk0)/real(clk_rate)*1e3
 
-    ! Print profile at last MoE layer
-    if (il == eng%n_layers - 1) then
+    ! Print profile at last MoE layer (KIMI_PROFILE=1 to enable)
+    if (do_profile .and. il == eng%n_layers - 1) then
       write(*,'(a)') '  --- MoE batch profile (cumulative across all MoE layers) ---'
       write(*,'(a,f8.1,a)') '    route GPU:   ', t_route, ' ms'
       write(*,'(a,f8.1,a)') '    D2H:         ', t_d2h, ' ms'

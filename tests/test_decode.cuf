@@ -37,6 +37,7 @@ program test_decode
   logical :: text_seen = .false.
   logical :: forced_seen = .false.
   logical :: jsonl_seen = .false.
+  logical :: profile_seen = .false.
   logical :: token_id_seen = .false.
   logical :: n_total_seen = .false.
   logical :: generate_seen = .false.
@@ -195,6 +196,9 @@ contains
       else if (arg == '--jsonl') then
         jsonl_seen = .true.
         i = i + 1
+      else if (arg == '--profile') then
+        profile_seen = .true.
+        i = i + 1
       else if (is_help_arg(arg)) then
         call usage()
         call shmem_finalize(); stop
@@ -232,6 +236,7 @@ contains
            ' top_p=', cfg_top_p, ' top_k=', cfg_top_k_samp, ' seed=', cfg_seed
     end if
 
+    eng%profile = profile_seen
     if (text_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
            jsonl=jsonl_seen, samp=samp_params, eos_id=vocab%eos_id)
