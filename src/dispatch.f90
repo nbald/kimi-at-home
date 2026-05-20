@@ -229,12 +229,13 @@ contains
     real(real32), intent(in) :: h_norm(:)
     integer, intent(in) :: w_nsel(:), w_lids(:,:), layer_id
     real(real32), intent(in) :: w_wts(:,:)
-    integer(c_int) :: fbuf(1), nsel_buf(1), layer_buf(1)
+    integer(c_int) :: fbuf(1), nsel_buf(1), layer_buf(1), ntok_buf(1)
     integer :: ww
 
     d%global_layer = d%global_layer + 1
     d%n_active = 0
     d%active_workers = 0
+    ntok_buf(1) = 1
     do ww = 1, d%n_workers
       if (w_nsel(ww) > 0) then
         d%n_active = d%n_active + 1
@@ -249,6 +250,8 @@ contains
              int(d%n_used, c_size_t), int(ww, c_int))
         layer_buf(1) = layer_id
         call shmem_int_put(d%req_layer, layer_buf, 1_c_size_t, int(ww, c_int))
+        ! Reset ntok to 1 so workers use single-token path (not stale batch ntok)
+        call shmem_int_put_nbi(d%req_ntok, ntok_buf, 1_c_size_t, int(ww, c_int))
       else if (shmem_my_pe() == 0) then
         call clear_inactive_response_slot(d, ww)
       end if

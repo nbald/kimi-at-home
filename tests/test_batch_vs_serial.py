@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Compare batch prefill vs serial decode vs llama.cpp reference at pos 0.
+"""Compare batch prefill vs serial decode vs llama.cpp reference.
 
-Runs each prompt in two modes (batch, serial) and compares:
-  1. Batch vs serial argmax agreement (tests prefill correctness)
-  2. Both vs llama.cpp reference argmax/logprob (tests overall accuracy)
+Runs each prompt in two modes (batch, serial) with teacher-forced
+continuation, comparing top-20 logprob distributions at N_GEN positions
+(pos 0 = first token after prompt, pos 1..4 = teacher-forced).
 
 Usage:
   python3 tests/test_batch_vs_serial.py
 """
-import json, subprocess, re, sys, os, time, math, shlex
+import json, subprocess, sys, os, time, shlex
 from pathlib import Path
 
 ROOT = Path(os.environ.get(
@@ -80,6 +80,8 @@ HPCX_OMPI_HOME = os.environ.get("HPCX_OMPI_HOME", detect_hpcx_ompi())
 HPCX_BIN = os.environ.get("HPCX_BIN", str(Path(HPCX_OMPI_HOME) / "bin") if HPCX_OMPI_HOME else "")
 HPCX_LIB = os.environ.get("HPCX_LIB", str(Path(HPCX_OMPI_HOME) / "lib") if HPCX_OMPI_HOME else "")
 
+N_GEN = 5  # positions to compare (pos 0..4)
+
 def cluster_slot_sum(spec):
     total = 0
     for entry in spec.split(","):
@@ -103,19 +105,18 @@ try:
 except ValueError as exc:
     raise SystemExit("KIMI_NP must be a positive integer") from exc
 
-# ----- Prompts to test -----
 # Selected for diversity: short/medium/long, high/low margin at pos 0
 TEST_REFS = [
-    "ref_078",  # 5 tok, margin 2.16  (high, should match)
-    "ref_043",  # 8 tok, margin 1.10  (high)
-    "ref_052",  # 43 tok, margin 5.57 (very high)
-    "ref_031",  # 29 tok, margin 1.30 (high)
-    "ref_033",  # 26 tok, margin 0.74 (medium)
-    "ref_040",  # 34 tok, margin 0.03 (very low -- expect divergence)
-    "ref_060",  # 24 tok, margin 0.28 (low)
-    "ref_000",  # 74 tok, margin 2.76 (high)
-    "ref_022",  # 80 tok, margin 1.49 (high)
-    "ref_038",  # 130 tok, margin 3.48 (very high)
+    "ref_078",  # 5 tok, margin 2.16
+    "ref_043",  # 8 tok, margin 1.10
+    "ref_052",  # 43 tok, margin 5.57
+    "ref_031",  # 29 tok, margin 1.30
+    "ref_033",  # 26 tok, margin 0.74
+    "ref_040",  # 34 tok, margin 0.03 (very low)
+    "ref_000",  # 74 tok, margin 2.76
+    "ref_022",  # 80 tok, margin 1.49
+    "ref_038",  # 130 tok, margin 3.48
+    "ref_004",  # 145 tok, margin 1.49
 ]
 
 
@@ -125,10 +126,14 @@ def load_ref(name):
     return json.loads(raw)
 
 
-def run_engine(prompt_ids, serial=False):
-    """Run engine, return raw output."""
+def run_engine(prompt_ids, n_gen_steps, forced_ids, serial=False):
+    """Run engine with teacher-forcing, return raw output."""
     prompt_arg = ",".join(str(x) for x in prompt_ids)
+    forced_arg = ",".join(str(x) for x in forced_ids)
     serial_flag = " --serial" if serial else ""
+    forced_clause = ""
+    if forced_ids:
+        forced_clause = " --teacher-forcing " + shlex.quote(forced_arg)
     path_parts = [p for p in (NV_BIN, HPCX_BIN) if p]
     env_lines = []
     if path_parts:
@@ -145,11 +150,11 @@ export UCX_WARN_UNUSED_ENV_VARS=n OMP_NUM_THREADS=16 OMP_PLACES=cores OMP_PROC_B
 {shlex.quote(OSHRUN)} -np {NP} \\
   --host {shlex.quote(CLUSTER_HOSTS)} \\
   --bind-to socket --map-by :OVERSUBSCRIBE \\
-  {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate 1{serial_flag} --jsonl
+  {shlex.quote(TEST_DECODE)} {shlex.quote(str(GGUF))} --prompt {shlex.quote(prompt_arg)} --generate {n_gen_steps}{forced_clause}{serial_flag} --jsonl
 """
     try:
         r = subprocess.run(["ssh", GPU_HOST, "bash"],
-                           input=script, capture_output=True, text=True, timeout=300)
+                           input=script, capture_output=True, text=True, timeout=600)
         return r.stdout + r.stderr
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
@@ -196,172 +201,197 @@ def get_argmax(dist):
 def main():
     print("=" * 72)
     print("BATCH PREFILL vs SERIAL DECODE vs LLAMA.CPP REFERENCE")
+    print(f"Comparing {N_GEN} teacher-forced positions per prompt")
     print("=" * 72)
     print(f"Prompts: {len(TEST_REFS)}")
     print(f"Cluster: {CLUSTER_HOSTS}")
     print()
 
-    results = []
+    # Collect per-position data across all prompts
+    all_pos_data = []  # list of dicts, one per (prompt, position)
 
     for ti, ref_name in enumerate(TEST_REFS):
         ref = load_ref(ref_name)
         pid = ref["prompt_id"]
         n_prompt = ref["n_prompt_tokens"]
         prompt_ids = ref["prompt_token_ids"]
-        ref_tok = ref["tokens"][0]
-        ref_id = ref_tok["id"]
-        ref_lp = ref_tok["logprob"]
-        ref_top = ref_tok.get("top_logprobs", [])
-        ref_margin = abs(ref_top[0]["logprob"] - ref_top[1]["logprob"]) if len(ref_top) >= 2 else 99.0
+        ref_tokens = ref["tokens"][:N_GEN]
+        # teacher-forcing: feed the first N-1 ref tokens as forced inputs
+        forced_ids = [tok["id"] for tok in ref_tokens[:-1]]
+        n_gen_steps = max(0, len(ref_tokens) - 1)
 
-        print(f"[{ti+1}/{len(TEST_REFS)}] {ref_name} (pid={pid}, {n_prompt} tok, ref_margin={ref_margin:.3f})")
+        print(f"[{ti+1}/{len(TEST_REFS)}] {ref_name} (pid={pid}, {n_prompt} tok, {len(ref_tokens)} ref positions)")
 
         # --- Run batch prefill ---
         kill_stale()
-        print(f"  running BATCH...", end="", flush=True)
-        batch_out = run_engine(prompt_ids, serial=False)
-        batch_pos = parse_jsonl_lines(batch_out)
-        if not batch_pos:
+        print(f"  BATCH...", end="", flush=True)
+        batch_out = run_engine(prompt_ids, n_gen_steps, forced_ids, serial=False)
+        batch_positions = parse_jsonl_lines(batch_out)
+        if not batch_positions:
             print(" CRASH/TIMEOUT")
-            results.append({"ref_name": ref_name, "pid": pid, "n_prompt": n_prompt,
-                            "ref_margin": ref_margin, "batch": None, "serial": None})
             continue
-        batch_dist = batch_pos[0]  # pos 0 logprobs
-        batch_argmax = get_argmax(batch_dist)
-        print(f" argmax={batch_argmax}", end="", flush=True)
+        print(f" got {len(batch_positions)} pos", end="", flush=True)
 
         # --- Run serial decode ---
         kill_stale()
-        print(f"  running SERIAL...", end="", flush=True)
-        serial_out = run_engine(prompt_ids, serial=True)
-        serial_pos = parse_jsonl_lines(serial_out)
-        if not serial_pos:
+        print(f"  SERIAL...", end="", flush=True)
+        serial_out = run_engine(prompt_ids, n_gen_steps, forced_ids, serial=True)
+        serial_positions = parse_jsonl_lines(serial_out)
+        if not serial_positions:
             print(" CRASH/TIMEOUT")
-            results.append({"ref_name": ref_name, "pid": pid, "n_prompt": n_prompt,
-                            "ref_margin": ref_margin, "batch": batch_dist, "serial": None})
             continue
-        serial_dist = serial_pos[0]  # pos 0 logprobs
-        serial_argmax = get_argmax(serial_dist)
-        print(f" argmax={serial_argmax}")
+        print(f" got {len(serial_positions)} pos")
 
-        # --- Compare ---
-        batch_vs_serial = "MATCH" if batch_argmax == serial_argmax else "DIFFER"
-        batch_vs_ref = "MATCH" if batch_argmax == ref_id else "DIFFER"
-        serial_vs_ref = "MATCH" if serial_argmax == ref_id else "DIFFER"
+        # --- Compare per position ---
+        n_cmp = min(len(ref_tokens), len(batch_positions), len(serial_positions))
+        for i in range(n_cmp):
+            ref_id = ref_tokens[i]["id"]
+            ref_lp = ref_tokens[i]["logprob"]
+            ref_top = ref_tokens[i].get("top_logprobs", [])
+            ref_margin = abs(ref_top[0]["logprob"] - ref_top[1]["logprob"]) if len(ref_top) >= 2 else 99.0
 
-        # logprob delta at ref token
-        batch_delta = abs(batch_dist.get(ref_id, -99) - ref_lp) if ref_id in batch_dist else 99
-        serial_delta = abs(serial_dist.get(ref_id, -99) - ref_lp) if ref_id in serial_dist else 99
+            b_dist = batch_positions[i]
+            s_dist = serial_positions[i]
+            b_argmax = get_argmax(b_dist)
+            s_argmax = get_argmax(s_dist)
 
-        # logprob correlation between batch and serial for all shared tokens
-        shared_ids = set(batch_dist.keys()) & set(serial_dist.keys())
-        if shared_ids:
-            bs_deltas = [abs(batch_dist[tid] - serial_dist[tid]) for tid in shared_ids]
-            bs_max_delta = max(bs_deltas)
-            bs_mean_delta = sum(bs_deltas) / len(bs_deltas)
-        else:
-            bs_max_delta = 99
-            bs_mean_delta = 99
+            # batch vs serial: logprob delta on shared top-20 tokens
+            shared = set(b_dist.keys()) & set(s_dist.keys())
+            if shared:
+                bs_deltas = [abs(b_dist[tid] - s_dist[tid]) for tid in shared]
+                bs_max_delta = max(bs_deltas)
+                bs_mean_delta = sum(bs_deltas) / len(bs_deltas)
+            else:
+                bs_max_delta = 99
+                bs_mean_delta = 99
 
-        r = {
-            "ref_name": ref_name, "pid": pid, "n_prompt": n_prompt,
-            "ref_id": ref_id, "ref_lp": ref_lp, "ref_margin": ref_margin,
-            "batch_argmax": batch_argmax, "serial_argmax": serial_argmax,
-            "batch_vs_serial": batch_vs_serial,
-            "batch_vs_ref": batch_vs_ref, "serial_vs_ref": serial_vs_ref,
-            "batch_delta": batch_delta, "serial_delta": serial_delta,
-            "bs_max_delta": bs_max_delta, "bs_mean_delta": bs_mean_delta,
-            "batch_dist": batch_dist, "serial_dist": serial_dist,
-        }
-        results.append(r)
+            # delta at ref token
+            b_ref_delta = abs(b_dist[ref_id] - ref_lp) if ref_id in b_dist else 99
+            s_ref_delta = abs(s_dist[ref_id] - ref_lp) if ref_id in s_dist else 99
 
-        print(f"  batch_vs_serial={batch_vs_serial}  batch_vs_ref={batch_vs_ref}  serial_vs_ref={serial_vs_ref}")
-        print(f"  Dlp(batch,ref)={batch_delta:.4f}  Dlp(serial,ref)={serial_delta:.4f}")
-        print(f"  batch_vs_serial logprob: mean={bs_mean_delta:.4f}  max={bs_max_delta:.4f}")
+            d = {
+                "ref_name": ref_name, "pid": pid, "n_prompt": n_prompt,
+                "pos": i,
+                "ref_id": ref_id, "ref_lp": ref_lp, "ref_margin": ref_margin,
+                "b_argmax": b_argmax, "s_argmax": s_argmax,
+                "bs_argmax_match": b_argmax == s_argmax,
+                "b_ref_match": b_argmax == ref_id,
+                "s_ref_match": s_argmax == ref_id,
+                "b_ref_delta": b_ref_delta, "s_ref_delta": s_ref_delta,
+                "bs_max_delta": bs_max_delta, "bs_mean_delta": bs_mean_delta,
+                "b_dist": b_dist, "s_dist": s_dist,
+            }
+            all_pos_data.append(d)
+
+            tag = ""
+            if not d["bs_argmax_match"]:
+                tag = " <<< BATCH!=SERIAL"
+            elif not d["b_ref_match"]:
+                tag = " (both!=ref)"
+            print(f"    pos {i}: batch={b_argmax:6d} serial={s_argmax:6d} ref={ref_id:6d}  "
+                  f"Dlp(b,s)={bs_max_delta:.3f}  Dlp(b,ref)={b_ref_delta:.3f}  "
+                  f"Dlp(s,ref)={s_ref_delta:.3f}  margin={ref_margin:.3f}{tag}")
         print()
 
-    # === Summary ===
-    valid = [r for r in results if "batch_argmax" in r]
-    if not valid:
-        print("No valid results collected.")
+    # === SUMMARY ===
+    if not all_pos_data:
+        print("No results collected.")
         return 1
 
-    n = len(valid)
-    bs_match = sum(1 for r in valid if r["batch_vs_serial"] == "MATCH")
-    batch_ref_match = sum(1 for r in valid if r["batch_vs_ref"] == "MATCH")
-    serial_ref_match = sum(1 for r in valid if r["serial_vs_ref"] == "MATCH")
+    n_total = len(all_pos_data)
+    n_bs_match = sum(1 for d in all_pos_data if d["bs_argmax_match"])
+    n_b_ref = sum(1 for d in all_pos_data if d["b_ref_match"])
+    n_s_ref = sum(1 for d in all_pos_data if d["s_ref_match"])
 
     print("=" * 72)
-    print(f"SUMMARY ({n} prompts)")
+    print(f"SUMMARY ({n_total} position comparisons across {len(TEST_REFS)} prompts, {N_GEN} pos each)")
     print("=" * 72)
     print()
-    print(f"  batch vs serial argmax agreement: {bs_match}/{n} ({100*bs_match/n:.0f}%)")
-    print(f"  batch vs llama.cpp argmax match:   {batch_ref_match}/{n} ({100*batch_ref_match/n:.0f}%)")
-    print(f"  serial vs llama.cpp argmax match:  {serial_ref_match}/{n} ({100*serial_ref_match/n:.0f}%)")
+    print(f"  batch vs serial argmax:  {n_bs_match}/{n_total} ({100*n_bs_match/n_total:.0f}%)")
+    print(f"  batch vs ref argmax:     {n_b_ref}/{n_total} ({100*n_b_ref/n_total:.0f}%)")
+    print(f"  serial vs ref argmax:    {n_s_ref}/{n_total} ({100*n_s_ref/n_total:.0f}%)")
     print()
 
-    # Where batch != serial
-    bs_differ = [r for r in valid if r["batch_vs_serial"] == "DIFFER"]
+    # Per-position breakdown
+    print("  Per-position breakdown:")
+    print(f"  {'pos':>3}  {'bs_match':>10}  {'b_ref':>10}  {'s_ref':>10}  {'Dlp(b,s)_med':>14}  {'Dlp(b,s)_max':>14}")
+    for p in range(N_GEN):
+        at_p = [d for d in all_pos_data if d["pos"] == p]
+        if not at_p:
+            continue
+        n_p = len(at_p)
+        bs = sum(1 for d in at_p if d["bs_argmax_match"])
+        br = sum(1 for d in at_p if d["b_ref_match"])
+        sr = sum(1 for d in at_p if d["s_ref_match"])
+        bs_maxd = sorted([d["bs_max_delta"] for d in at_p if d["bs_max_delta"] < 90])
+        med = bs_maxd[len(bs_maxd)//2] if bs_maxd else 0
+        mx = max(bs_maxd) if bs_maxd else 0
+        print(f"  {p:>3}  {bs:>4}/{n_p:<4}  {br:>4}/{n_p:<4}  {sr:>4}/{n_p:<4}  {med:>14.4f}  {mx:>14.4f}")
+    print()
+
+    # batch vs serial divergences
+    bs_differ = [d for d in all_pos_data if not d["bs_argmax_match"]]
     if bs_differ:
-        print("  BATCH vs SERIAL DIVERGENCES:")
-        for r in bs_differ:
-            # get top-2 from batch and serial
-            b_sorted = sorted(r["batch_dist"].items(), key=lambda x: -x[1])[:3]
-            s_sorted = sorted(r["serial_dist"].items(), key=lambda x: -x[1])[:3]
+        print(f"  BATCH vs SERIAL DIVERGENCES ({len(bs_differ)} positions):")
+        for d in bs_differ:
+            b_sorted = sorted(d["b_dist"].items(), key=lambda x: -x[1])[:3]
+            s_sorted = sorted(d["s_dist"].items(), key=lambda x: -x[1])[:3]
             b_margin = abs(b_sorted[0][1] - b_sorted[1][1]) if len(b_sorted) >= 2 else 99
             s_margin = abs(s_sorted[0][1] - s_sorted[1][1]) if len(s_sorted) >= 2 else 99
-            print(f"    {r['ref_name']} ({r['n_prompt']} tok): "
-                  f"batch={r['batch_argmax']} serial={r['serial_argmax']} "
-                  f"ref={r['ref_id']} ref_margin={r['ref_margin']:.3f}")
-            print(f"      batch top3: {b_sorted[:3]}  batch_margin={b_margin:.4f}")
-            print(f"      serial top3: {s_sorted[:3]}  serial_margin={s_margin:.4f}")
-            print(f"      bs logprob max_delta={r['bs_max_delta']:.4f}")
+            print(f"    {d['ref_name']} pos {d['pos']}: batch={d['b_argmax']} serial={d['s_argmax']} "
+                  f"ref={d['ref_id']}  ref_margin={d['ref_margin']:.3f}  "
+                  f"batch_margin={b_margin:.3f}  serial_margin={s_margin:.3f}")
+        print()
+
+        # Check: are all divergences on tight margins?
+        tight = [d for d in bs_differ if d["ref_margin"] < 0.5]
+        print(f"    Of {len(bs_differ)} divergences: {len(tight)} have ref_margin < 0.5 nats")
+        wide = [d for d in bs_differ if d["ref_margin"] >= 0.5]
+        if wide:
+            print(f"    WARNING: {len(wide)} divergences have ref_margin >= 0.5 nats:")
+            for d in wide:
+                print(f"      {d['ref_name']} pos {d['pos']}: margin={d['ref_margin']:.3f}")
         print()
     else:
-        print("  No batch vs serial divergences -- batch prefill is numerically equivalent to serial decode!")
+        print("  No batch vs serial divergences at any position.")
         print()
 
-    # Where both differ from ref
-    ref_differ = [r for r in valid if r["batch_vs_ref"] == "DIFFER"]
-    if ref_differ:
-        print("  LLAMA.CPP REFERENCE DIVERGENCES (batch path):")
-        for r in ref_differ:
-            print(f"    {r['ref_name']} ({r['n_prompt']} tok): "
-                  f"ours={r['batch_argmax']} ref={r['ref_id']} "
-                  f"ref_margin={r['ref_margin']:.3f} Dlp={r['batch_delta']:.4f}")
-        print()
+    # logprob deltas summary
+    bs_maxd_all = sorted([d["bs_max_delta"] for d in all_pos_data if d["bs_max_delta"] < 90])
+    b_ref_all = sorted([d["b_ref_delta"] for d in all_pos_data if d["b_ref_delta"] < 90])
+    s_ref_all = sorted([d["s_ref_delta"] for d in all_pos_data if d["s_ref_delta"] < 90])
 
-    # logprob deltas (batch vs serial on shared top-20 tokens)
-    bs_mean_deltas = [r["bs_mean_delta"] for r in valid if r["bs_mean_delta"] < 90]
-    bs_max_deltas = [r["bs_max_delta"] for r in valid if r["bs_max_delta"] < 90]
-    if bs_mean_deltas:
-        bs_mean_deltas.sort()
-        bs_max_deltas.sort()
-        print(f"  batch vs serial logprob delta (top-20 tokens):")
-        print(f"    mean: median={bs_mean_deltas[len(bs_mean_deltas)//2]:.4f}  max={max(bs_mean_deltas):.4f}")
-        print(f"    max:  median={bs_max_deltas[len(bs_max_deltas)//2]:.4f}  max={max(bs_max_deltas):.4f}")
-        print()
+    def pct(vals, p):
+        if not vals:
+            return 0
+        i = min(int(len(vals) * p / 100), len(vals) - 1)
+        return vals[i]
 
-    # logprob deltas (batch vs ref)
-    batch_deltas = sorted([r["batch_delta"] for r in valid if r["batch_delta"] < 90])
-    serial_deltas = sorted([r["serial_delta"] for r in valid if r["serial_delta"] < 90])
-    if batch_deltas:
-        print(f"  batch vs llama.cpp logprob delta at ref token:")
-        print(f"    median={batch_deltas[len(batch_deltas)//2]:.4f}  max={max(batch_deltas):.4f}")
-    if serial_deltas:
-        print(f"  serial vs llama.cpp logprob delta at ref token:")
-        print(f"    median={serial_deltas[len(serial_deltas)//2]:.4f}  max={max(serial_deltas):.4f}")
+    if bs_maxd_all:
+        print(f"  batch vs serial max logprob delta (top-20 tokens):")
+        print(f"    median={pct(bs_maxd_all, 50):.4f}  p90={pct(bs_maxd_all, 90):.4f}  max={max(bs_maxd_all):.4f}")
+    if b_ref_all:
+        print(f"  batch vs ref logprob delta at ref token:")
+        print(f"    median={pct(b_ref_all, 50):.4f}  p90={pct(b_ref_all, 90):.4f}  max={max(b_ref_all):.4f}")
+    if s_ref_all:
+        print(f"  serial vs ref logprob delta at ref token:")
+        print(f"    median={pct(s_ref_all, 50):.4f}  p90={pct(s_ref_all, 90):.4f}  max={max(s_ref_all):.4f}")
     print()
 
     # Verdict
-    if bs_match == n:
-        print("VERDICT: Batch prefill is numerically equivalent to serial decode.")
-        print("         Divergence vs llama.cpp is the known Q8/F16 precision issue.")
-    elif bs_match >= n * 0.9:
-        print("VERDICT: Batch prefill agrees with serial on most prompts.")
-        print("         Disagreements are on tight-margin predictions (expected).")
+    if n_bs_match == n_total:
+        print("VERDICT: Batch prefill is numerically equivalent to serial decode at all positions.")
+    elif len(bs_differ) <= 3 and all(d["ref_margin"] < 0.5 for d in bs_differ):
+        print(f"VERDICT: Batch agrees with serial on {n_bs_match}/{n_total} positions.")
+        print(f"         {len(bs_differ)} divergences, all on tight margins (<0.5 nats).")
+        print(f"         This is consistent with F16 HGEMM vs Q8 GEMV precision difference.")
     else:
-        print("VERDICT: Batch prefill DIVERGES from serial decode -- likely a bug!")
+        wide_count = sum(1 for d in bs_differ if d["ref_margin"] >= 0.5)
+        print(f"VERDICT: Batch DIVERGES from serial on {len(bs_differ)}/{n_total} positions.")
+        if wide_count > 0:
+            print(f"         {wide_count} divergences on WIDE margins (>= 0.5 nats) -- possible bug.")
+        else:
+            print(f"         All divergences on tight margins -- F16 vs Q8 precision gap.")
 
     return 0
 
