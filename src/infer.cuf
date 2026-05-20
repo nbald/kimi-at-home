@@ -1068,7 +1068,7 @@ contains
 
   ! Prefill + auto-regressive generation loop
   subroutine engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-       forced_ids, n_forced, jsonl, samp, eos_id)
+       forced_ids, n_forced, jsonl, samp, eos_id, force_serial)
     use model, only: model_t
     use dispatch, only: dispatch_t, dispatch_shutdown
     use moe, only: moe_config_t
@@ -1081,6 +1081,7 @@ contains
     logical, intent(in), optional :: jsonl
     type(sampling_params_t), intent(in), optional :: samp
     integer, intent(in), optional :: eos_id
+    logical, intent(in), optional :: force_serial
 
     real(4), device, allocatable :: d_logits(:)
     integer :: it, n_total, pos, cur_token, argmax, k, forced_limit, gen_pos
@@ -1090,7 +1091,7 @@ contains
     real(4) :: top_vals(LOGITS_TOPK_MAX)
     integer(int64) :: t0, t1, trate, t_gen_start, t_gen_end
     logical :: is_last_prefill, use_forced, emit_jsonl
-    logical :: use_sampling
+    logical :: use_sampling, do_serial
     type(sampling_params_t) :: sp_default
 
     if (n_prompt <= 0) error stop 'engine_generate: prompt must not be empty'
@@ -1121,14 +1122,17 @@ contains
     pos = 0; argmax = 0; sampled = 0
     emit_jsonl = .false.
     if (present(jsonl)) emit_jsonl = jsonl
+    do_serial = .false.
+    if (present(force_serial)) do_serial = force_serial
     call system_clock(count_rate=trate)
 
     write(*,'(a,i0,a,i0,a)') '  prefill: ', n_prompt, ', generate: ', n_generate, ' tokens'
+    if (do_serial) write(*,'(a)') '  mode: serial decode (batch prefill disabled)'
     if (forced_limit > 0) &
       write(*,'(a,i0,a)') '  teacher forcing: ', forced_limit, ' generated input tokens'
 
     ! --- Batch prefill: process all prompt tokens at once ---
-    if (n_prompt > 1) then
+    if (n_prompt > 1 .and. .not. do_serial) then
       call system_clock(t0)
       call engine_prefill_chunk(eng, disp, mdl, prompt_ids, n_prompt, 0, moe_cfg)
       pos = n_prompt

@@ -38,6 +38,7 @@ program test_decode
   logical :: forced_seen = .false.
   logical :: jsonl_seen = .false.
   logical :: profile_seen = .false.
+  logical :: serial_seen = .false.
   logical :: token_id_seen = .false.
   logical :: n_total_seen = .false.
   logical :: generate_seen = .false.
@@ -199,6 +200,9 @@ contains
       else if (arg == '--profile') then
         profile_seen = .true.
         i = i + 1
+      else if (arg == '--serial') then
+        serial_seen = .true.
+        i = i + 1
       else if (is_help_arg(arg)) then
         call usage()
         call shmem_finalize(); stop
@@ -239,13 +243,14 @@ contains
     eng%profile = profile_seen
     if (text_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           jsonl=jsonl_seen, samp=samp_params, eos_id=vocab%eos_id)
+           jsonl=jsonl_seen, samp=samp_params, eos_id=vocab%eos_id, force_serial=serial_seen)
     else if (forced_seen) then
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen, samp=samp_params)
+           forced_ids=forced_ids, n_forced=n_forced, jsonl=jsonl_seen, samp=samp_params, &
+           force_serial=serial_seen)
     else
       call engine_generate(eng, disp, mdl, prompt_ids, n_prompt, n_generate, moe_cfg, &
-           jsonl=jsonl_seen, samp=samp_params)
+           jsonl=jsonl_seen, samp=samp_params, force_serial=serial_seen)
     end if
     call engine_free(eng)
     if (text_seen) call vocab_free(vocab)
@@ -434,6 +439,7 @@ contains
       write(*,'(a)') '  --seed N                Random seed (-1=random)'
       write(*,'(a)') '  --teacher-forcing ids   Forced token IDs during generation'
       write(*,'(a)') '  --n-total N             Expert placement (default: 86)'
+      write(*,'(a)') '  --serial                Force serial decode (disable batch prefill)'
       write(*,'(a)') '  --jsonl                 Emit JSONL logprob lines'
     end if
   end subroutine
