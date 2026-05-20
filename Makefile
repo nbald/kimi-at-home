@@ -267,6 +267,52 @@ $(BUILDDIR)/test_tokenizer_batch: $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o $(BUILD
                                    $(BUILDDIR)/tokenizer.o $(TESTDIR)/test_tokenizer_batch.f90 | dirs
 	$(FC) $(FFLAGS) $^ -o $@
 
+# === json-fortran (submodule) ===
+
+JSON_SRCDIR := deps/json-fortran/src
+JSON_SRCS := $(JSON_SRCDIR)/json_kinds.F90 \
+             $(JSON_SRCDIR)/json_parameters.F90 \
+             $(JSON_SRCDIR)/json_string_utilities.F90 \
+             $(JSON_SRCDIR)/json_value_module.F90 \
+             $(JSON_SRCDIR)/json_file_module.F90 \
+             $(JSON_SRCDIR)/json_module.F90
+
+ifeq ($(FC),nvfortran)
+  JSON_FFLAGS := $(FFLAGS) -Mpreprocess
+else
+  JSON_FFLAGS := $(FFLAGS) -cpp
+endif
+
+$(BUILDDIR)/json_kinds.o: $(JSON_SRCDIR)/json_kinds.F90 | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+$(BUILDDIR)/json_parameters.o: $(JSON_SRCDIR)/json_parameters.F90 $(BUILDDIR)/json_kinds.o | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+$(BUILDDIR)/json_string_utilities.o: $(JSON_SRCDIR)/json_string_utilities.F90 $(BUILDDIR)/json_kinds.o $(BUILDDIR)/json_parameters.o | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+$(BUILDDIR)/json_value_module.o: $(JSON_SRCDIR)/json_value_module.F90 $(BUILDDIR)/json_string_utilities.o | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+$(BUILDDIR)/json_file_module.o: $(JSON_SRCDIR)/json_file_module.F90 $(BUILDDIR)/json_value_module.o | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+$(BUILDDIR)/json_module.o: $(JSON_SRCDIR)/json_module.F90 $(BUILDDIR)/json_file_module.o | dirs
+	$(FC) $(JSON_FFLAGS) -c $< -o $@
+
+JSON_OBJS := $(BUILDDIR)/json_kinds.o $(BUILDDIR)/json_parameters.o \
+             $(BUILDDIR)/json_string_utilities.o $(BUILDDIR)/json_value_module.o \
+             $(BUILDDIR)/json_file_module.o $(BUILDDIR)/json_module.o
+
+# === HTTP server modules ===
+
+$(BUILDDIR)/posix_socket.o: $(SRCDIR)/posix_socket.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/http_parse.o: $(SRCDIR)/http_parse.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+$(BUILDDIR)/http_server.o: $(SRCDIR)/http_server.f90 $(BUILDDIR)/posix_socket.o $(BUILDDIR)/http_parse.o $(BUILDDIR)/json_module.o | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
+
+# === GPU targets (nvfortran only) ===
+
 $(BUILDDIR)/gpu_kernels.o: $(SRCDIR)/gpu_kernels.cuf $(BUILDDIR)/gpu_gemv_q8.o | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) -c $< -o $@
 
@@ -441,6 +487,30 @@ $(BUILDDIR)/test_decode: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/ggu
                          $(TESTDIR)/test_decode.cuf | dirs
 	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \
 	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) -lcudadevrt -lcuda -cudalib=cublas
+
+$(BUILDDIR)/server_main: $(BUILDDIR)/utils.o $(BUILDDIR)/fmmap.o $(BUILDDIR)/gguf.o \
+                         $(BUILDDIR)/model.o $(BUILDDIR)/shmem.o \
+                         $(BUILDDIR)/quant.o $(BUILDDIR)/quant_avx2.o \
+                         $(BUILDDIR)/dispatch.o $(BUILDDIR)/worker.o $(BUILDDIR)/moe.o \
+                         $(BUILDDIR)/engine_cache.o $(BUILDDIR)/sampling.o \
+                         $(BUILDDIR)/unicode_data.o $(BUILDDIR)/tokenizer.o \
+                         $(BUILDDIR)/cuda_checks.o \
+                         $(BUILDDIR)/gpu_asm_sm70.o $(BUILDDIR)/gpu_gemv_q8.o \
+                         $(BUILDDIR)/gpu_launch.o $(BUILDDIR)/debug.o $(BUILDDIR)/attention.o \
+                         $(BUILDDIR)/hgemm_proj.o $(BUILDDIR)/attn_prefill.o \
+                         $(BUILDDIR)/attn_batch.o \
+                         $(BUILDDIR)/logits.o $(BUILDDIR)/infer.o \
+                         $(BUILDDIR)/merge_cpu.o \
+                         $(JSON_OBJS) \
+                         $(BUILDDIR)/posix_socket.o $(BUILDDIR)/http_parse.o \
+                         $(BUILDDIR)/http_server.o $(BUILDDIR)/chat_template.o \
+                         $(BUILDDIR)/q8_gemv.cubin $(BUILDDIR)/mla_attn.cubin \
+                         $(SRCDIR)/server_main.cuf | dirs
+	$(FC) $(FFLAGS) $(CUDAFLAGS) $(OSHFLAGS) $(OMPFLAG) \
+	  $(filter-out %.cubin,$^) -o $@ $(OSHLIBS) -lcudadevrt -lcuda -cudalib=cublas
+
+$(BUILDDIR)/chat_template.o: $(SRCDIR)/chat_template.f90 | dirs
+	$(FC) $(FFLAGS) -c $< -o $@
 
 # === test / bench ===
 
