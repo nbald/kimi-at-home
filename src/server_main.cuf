@@ -37,6 +37,11 @@ program server_main
   character(len=512) :: gguf_path
   integer :: cfg_port, cfg_n_total
   character(len=256) :: cfg_api_key
+  character(len=512) :: cfg_route_csv = ''
+  integer :: request_counter = 0
+  logical :: cfg_serial = .false.
+  character(len=512) :: cfg_buddy_table = ''
+  integer :: cfg_moe_buddies_sub = 0
   logical :: cfg_ok
   character(len=160) :: cfg_reason
 
@@ -93,6 +98,7 @@ contains
 
   subroutine run_server()
     use gguf, only: gguf_file_t, gguf_load, gguf_unload
+    use buddy, only: buddy_table_load
     type(engine_t) :: eng
     type(http_server_t) :: srv
     type(vocab_t) :: vocab
@@ -117,6 +123,45 @@ contains
     call shmem_barrier_all()
     write(*,'(a)') '  all ready'
 
+    if (len_trim(cfg_route_csv) > 0) then
+      block
+        character(len=8192) :: hdr
+        integer :: hi
+        logical :: file_exists
+        hdr = 'id,pos,layer'
+        do hi = 0, 383
+          write(hdr, '(a,a,i0)') trim(hdr), ',s', hi
+        end do
+        inquire(file=trim(cfg_route_csv), exist=file_exists)
+        if (file_exists) then
+          open(newunit=eng%route_csv_unit, file=trim(cfg_route_csv), &
+               status='old', action='write', position='append')
+          write(*,'(a,a)') '  route logging (append): ', trim(cfg_route_csv)
+        else
+          open(newunit=eng%route_csv_unit, file=trim(cfg_route_csv), &
+               status='new', action='write')
+          write(eng%route_csv_unit, '(a)') trim(hdr)
+          write(*,'(a,a)') '  route logging (new): ', trim(cfg_route_csv)
+        end if
+      end block
+      eng%route_csv_prefix = '0'
+    end if
+
+    if (len_trim(cfg_buddy_table) > 0) then
+      block
+        logical :: bt_ok
+        character(len=160) :: bt_reason
+        call buddy_table_load(trim(cfg_buddy_table), eng%buddy_table, bt_ok, bt_reason)
+        if (.not. bt_ok) then
+          write(error_unit,'(a,a)') 'buddy table error: ', trim(bt_reason)
+          error stop 1
+        end if
+        eng%moe_buddies_sub = cfg_moe_buddies_sub
+        write(*,'(a,i0,a,a)') '  BuddyMoE rho=', eng%moe_buddies_sub, &
+             ' table=', trim(cfg_buddy_table)
+      end block
+    end if
+    if (cfg_serial) write(*,'(a)') '  mode: serial decode (batch prefill disabled)'
     call server_init(srv, cfg_port, trim(cfg_api_key))
 
     ! Accept loop: one request at a time
@@ -129,6 +174,7 @@ contains
   end subroutine
 
   subroutine handle_request(srv, eng, vocab)
+    use buddy, only: buddy_stats_reset, buddy_stats_print
     type(http_server_t), intent(in) :: srv
     type(engine_t), intent(inout) :: eng
     type(vocab_t), intent(in) :: vocab
@@ -147,6 +193,24 @@ contains
     if (.not. req%valid) then
       call socket_close(client_fd)
       return
+    end if
+
+    ! Buddy per-request override
+    if (req%moe_buddies_substitute >= 0) then
+      eng%moe_buddies_sub = req%moe_buddies_substitute
+    else
+      eng%moe_buddies_sub = cfg_moe_buddies_sub
+    end if
+    call buddy_stats_reset(eng%buddy_stats)
+
+    ! Update route log prefix for this request
+    if (eng%route_csv_unit /= -1) then
+      request_counter = request_counter + 1
+      if (len_trim(req%route_id) > 0) then
+        eng%route_csv_prefix = req%route_id
+      else
+        write(eng%route_csv_prefix, '(i0)') request_counter
+      end if
     end if
 
     ! Build prompt text
@@ -208,6 +272,9 @@ contains
            max_tokens, samp, req%format)
     end if
 
+    if (eng%moe_buddies_sub > 0) then
+      call buddy_stats_print(eng%buddy_stats, eng%n_moe_layers)
+    end if
     call socket_close(client_fd)
   end subroutine
 
@@ -273,12 +340,19 @@ contains
     character(len=1) :: tok_buf(256)
     integer :: tok_len
     character(len=256) :: tok_str
+    integer(int64) :: t_prefill_start, t_prefill_end, t_gen_start, t_gen_end, trate
     character(len=32) :: req_id
     logical :: use_sampling
     integer :: n_output
+    ! UTF-8 accumulator for partial multi-byte sequences
+    character(len=1) :: utf8_acc(256)
+    integer :: utf8_acc_len, utf8_flush_len, ui
 
     allocate(d_logits(eng%n_vocab))
     use_sampling = samp%initialized .and. samp%temperature > 0.0
+    utf8_acc_len = 0
+    call system_clock(count_rate=trate)
+    call system_clock(t_prefill_start)
 
     write(req_id, '(a,z8.8)') 'cmpl-', int(pos, c_int)
 
@@ -290,7 +364,7 @@ contains
 
     ! Prefill
     pos = 0
-    if (n_prompt > 1) then
+    if (n_prompt > 1 .and. .not. cfg_serial) then
       call engine_prefill_chunk(eng, disp, mdl, prompt_ids, n_prompt, 0, moe_cfg)
       pos = n_prompt
 
@@ -303,9 +377,23 @@ contains
         sampled = argmax
       end if
     else
-      ! Single-token prompt: decode it
-      call engine_decode_token(eng, disp, mdl, prompt_ids(1), 0, moe_cfg)
-      pos = 1
+      ! Serial prefill: decode tokens one at a time
+      do pos = 0, n_prompt - 1
+        call engine_decode_token(eng, disp, mdl, prompt_ids(pos+1), pos, moe_cfg)
+      end do
+      if (eng%cur_buf == 1) then
+        call engine_lm_head(eng, eng%d_ping, d_logits)
+      else
+        call engine_lm_head(eng, eng%d_pong, d_logits)
+      end if
+      call logits_sample_gpu(eng%sample_scratch, d_logits, eng%n_vocab, 20, eng%stream, &
+           argmax, max_val, lse, top_ids, top_vals)
+      if (use_sampling) then
+        sampled = sample_token(samp, top_ids, top_vals, 20)
+      else
+        sampled = argmax
+      end if
+      pos = n_prompt
       if (eng%cur_buf == 1) then
         call engine_lm_head(eng, eng%d_ping, d_logits)
       else
@@ -320,21 +408,35 @@ contains
       end if
     end if
 
+    call system_clock(t_prefill_end)
+    call system_clock(t_gen_start)
+
     ! Generate tokens
     n_output = 0
     do it = 1, max_tokens
       if (pos >= eng%max_ctx) exit
       if (sampled - 1 == vocab%eos_id) exit
 
-      ! Detokenize and send
+      ! Detokenize, accumulate UTF-8, send only complete sequences
       call detokenize_token(vocab, sampled - 1, tok_buf, tok_len)
-      if (tok_len > 0) then
-        tok_str = transfer_buf_to_str(tok_buf, tok_len)
-        if (api_format == api_format_openai) then
-          call send_sse_openai_delta(fd, trim(req_id), tok_str(1:tok_len), '')
-        else
-          call send_sse_anthropic_delta(fd, tok_str(1:tok_len))
+      do ui = 1, tok_len
+        if (utf8_acc_len < 256) then
+          utf8_acc_len = utf8_acc_len + 1
+          utf8_acc(utf8_acc_len) = tok_buf(ui)
         end if
+      end do
+      utf8_flush_len = utf8_complete_prefix(utf8_acc, utf8_acc_len)
+      if (utf8_flush_len > 0) then
+        tok_str = transfer_buf_to_str(utf8_acc, utf8_flush_len)
+        if (api_format == api_format_openai) then
+          call send_sse_openai_delta(fd, trim(req_id), tok_str(1:utf8_flush_len), '')
+        else
+          call send_sse_anthropic_delta(fd, tok_str(1:utf8_flush_len))
+        end if
+        do ui = 1, utf8_acc_len - utf8_flush_len
+          utf8_acc(ui) = utf8_acc(utf8_flush_len + ui)
+        end do
+        utf8_acc_len = utf8_acc_len - utf8_flush_len
       end if
       n_output = n_output + 1
 
@@ -356,6 +458,16 @@ contains
       end if
     end do
 
+    ! Flush remaining bytes in UTF-8 accumulator
+    if (utf8_acc_len > 0) then
+      tok_str = transfer_buf_to_str(utf8_acc, utf8_acc_len)
+      if (api_format == api_format_openai) then
+        call send_sse_openai_delta(fd, trim(req_id), tok_str(1:utf8_acc_len), '')
+      else
+        call send_sse_anthropic_delta(fd, tok_str(1:utf8_acc_len))
+      end if
+    end if
+
     ! Send final chunk
     if (api_format == api_format_openai) then
       call send_sse_openai_delta(fd, trim(req_id), '', 'stop')
@@ -364,8 +476,19 @@ contains
       call send_sse_anthropic_stop(fd, n_output)
     end if
 
+    call system_clock(t_gen_end)
     deallocate(d_logits)
-    write(*,'(a,i0,a)') '  generated ', n_output, ' tokens'
+    block
+      real :: prefill_ms, gen_ms, prefill_tps, gen_tps
+      prefill_ms = real(t_prefill_end - t_prefill_start) / real(trate) * 1e3
+      gen_ms = real(t_gen_end - t_gen_start) / real(trate) * 1e3
+      prefill_tps = 0.0; gen_tps = 0.0
+      if (prefill_ms > 0) prefill_tps = n_prompt * 1000.0 / prefill_ms
+      if (gen_ms > 0) gen_tps = n_output * 1000.0 / gen_ms
+      write(*,'(a,i0,a,f9.1,a,f6.1,a,i0,a,f9.1,a,f6.1,a)') &
+           '  prefill: ', n_prompt, ' tok ', prefill_ms, ' ms (', prefill_tps, &
+           ' tok/s)  decode: ', n_output, ' tok ', gen_ms, ' ms (', gen_tps, ' tok/s)'
+    end block
   end subroutine
 
   subroutine generate_full(fd, eng, vocab, prompt_ids, n_prompt, &
@@ -391,18 +514,20 @@ contains
 
     ! Prefill
     pos = 0
-    if (n_prompt > 1) then
+    if (n_prompt > 1 .and. .not. cfg_serial) then
       call engine_prefill_chunk(eng, disp, mdl, prompt_ids, n_prompt, 0, moe_cfg)
       pos = n_prompt
       call engine_lm_head(eng, eng%d_ping, d_logits)
     else
-      call engine_decode_token(eng, disp, mdl, prompt_ids(1), 0, moe_cfg)
-      pos = 1
+      do pos = 0, n_prompt - 1
+        call engine_decode_token(eng, disp, mdl, prompt_ids(pos+1), pos, moe_cfg)
+      end do
       if (eng%cur_buf == 1) then
         call engine_lm_head(eng, eng%d_ping, d_logits)
       else
         call engine_lm_head(eng, eng%d_pong, d_logits)
       end if
+      pos = n_prompt
     end if
     call logits_sample_gpu(eng%sample_scratch, d_logits, eng%n_vocab, 20, eng%stream, &
          argmax, max_val, lse, top_ids, top_vals)
@@ -566,6 +691,21 @@ contains
         call get_command_argument(i+1, val)
         read(val, *) cfg_n_total
         i = i + 2
+      case ('--route-csv')
+        call get_command_argument(i+1, cfg_route_csv)
+        i = i + 2
+      case ('--serial')
+        cfg_serial = .true.
+        i = i + 1
+      case ('--moe-buddies-table')
+        call get_command_argument(i+1, cfg_buddy_table)
+        i = i + 2
+      case ('--moe-buddies-substitute')
+        call get_command_argument(i+1, val)
+        read(val, *) cfg_moe_buddies_sub
+        i = i + 2
+      case ('--moe-leverage-idle')
+        i = i + 1
       case default
         i = i + 1
       end select
@@ -584,6 +724,35 @@ contains
     write(*,'(a)') '  --max-ctx N     Max context length (default 4096, up to 262144)'
     write(*,'(a)') '  --api-key KEY   API key (or set KIMI_API_KEY env var)'
     write(*,'(a)') '  --n-total N     Expert placement total'
+    write(*,'(a)') '  --serial        Force serial decode for prefill (no batch)'
+    write(*,'(a)') '  --route-csv F   Dump all 384 router scores to CSV'
   end subroutine
+
+  pure function utf8_complete_prefix(buf, n) result(complete)
+    character(len=1), intent(in) :: buf(:)
+    integer, intent(in) :: n
+    integer :: complete
+    integer :: pos, lead, needed
+
+    complete = 0
+    pos = 1
+    do while (pos <= n)
+      lead = iachar(buf(pos))
+      if (lead < 128) then
+        needed = 1
+      else if (iand(lead, 224) == 192) then
+        needed = 2
+      else if (iand(lead, 240) == 224) then
+        needed = 3
+      else if (iand(lead, 248) == 240) then
+        needed = 4
+      else
+        needed = 1  ! stray continuation byte, skip
+      end if
+      if (pos + needed - 1 > n) exit  ! incomplete sequence
+      complete = pos + needed - 1
+      pos = pos + needed
+    end do
+  end function
 
 end program
