@@ -9,6 +9,7 @@ module infer
   use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
                           QK, BB1, NWARPS, WS
   use sampling, only: sampling_params_t, sample_token
+  use buddy, only: buddy_table_t, buddy_stats_t
   implicit none
   private
 
@@ -81,6 +82,11 @@ module infer
     integer :: route_csv_pos  = -1
     character(len=64) :: route_csv_prefix = ''
     real(4), allocatable :: h_router_scores(:)
+    ! Buddy substitution
+    type(buddy_table_t) :: buddy_table
+    type(buddy_stats_t) :: buddy_stats
+    integer :: moe_buddies_sub = 0
+    logical :: moe_leverage_idle = .false.
   end type
 
   public :: engine_load, engine_load_moe, engine_free
@@ -156,6 +162,7 @@ contains
   end subroutine
 
   subroutine engine_free(eng)
+    use buddy, only: buddy_table_free
     type(engine_t), intent(inout) :: eng
     integer :: il
     if (eng%cg_ready) then
@@ -217,6 +224,8 @@ contains
       end do
       deallocate(eng%kv_caches)
     end if
+    if (allocated(eng%h_router_scores)) deallocate(eng%h_router_scores)
+    call buddy_table_free(eng%buddy_table)
     eng%loaded = .false.
     eng%moe_loaded = .false.
   end subroutine
@@ -658,6 +667,7 @@ contains
   subroutine engine_dispatch_moe_layer(eng, disp, moe_cfg, il)
     use dispatch, only: dispatch_t, dispatch_send, dispatch_wait
     use moe, only: moe_config_t, moe_partition_routes
+    use buddy, only: buddy_substitute
     type(engine_t), intent(inout) :: eng
     type(dispatch_t), intent(inout) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
@@ -674,8 +684,18 @@ contains
            (eng%h_router_scores(k), k=1,eng%n_expert)
       flush(eng%route_csv_unit)
     end if
-    call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
-         eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
+    if (eng%buddy_table%loaded .and. eng%moe_buddies_sub > 0) then
+      if (eng%route_csv_unit == -1) &
+        eng%h_router_scores(1:eng%n_expert) = eng%d_router_scores(1:eng%n_expert)
+      call buddy_substitute(eng%buddy_table, moe_cfg, &
+           eng%sel_ids, eng%sel_wts, eng%n_used, &
+           eng%n_expert, eng%n_workers, eng%moe_buddies_sub, il, &
+           eng%w_nsel, eng%w_lids, eng%w_wts, eng%buddy_stats, &
+           eng%h_router_scores)
+    else
+      call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
+           eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
+    end if
     call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
     call dispatch_wait(disp)
   end subroutine

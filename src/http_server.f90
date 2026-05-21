@@ -39,6 +39,9 @@ module http_server
     real    :: temperature = 0.0
     real    :: top_p = 1.0
     integer :: top_k = 0
+    character(len=64) :: route_id = ''
+    integer :: moe_buddies_substitute = -1
+    integer :: moe_leverage_idle = -1
     logical :: valid = .false.
   end type
 
@@ -388,6 +391,9 @@ contains
     call jf%get('max_tokens', req%max_tokens, found)
     call jf%get('temperature', req%temperature, found)
     call jf%get('top_p', req%top_p, found)
+    call jf%get('route_id', str_val, found); if (found) req%route_id = str_val
+    call jf%get('moe_buddies_substitute', req%moe_buddies_substitute, found)
+    call jf%get('moe_leverage_idle', req%moe_leverage_idle, found)
 
     ! Parse messages array
     call jf%info('messages', found, n_children=n_msg)
@@ -428,6 +434,9 @@ contains
     call jf%get('max_tokens', req%max_tokens, found)
     call jf%get('temperature', req%temperature, found)
     call jf%get('top_p', req%top_p, found)
+    call jf%get('route_id', str_val, found); if (found) req%route_id = str_val
+    call jf%get('moe_buddies_substitute', req%moe_buddies_substitute, found)
+    call jf%get('moe_leverage_idle', req%moe_leverage_idle, found)
 
     call jf%destroy()
     req%valid = .true.
@@ -457,6 +466,8 @@ contains
     call jf%get('temperature', req%temperature, found)
     call jf%get('top_p', req%top_p, found)
     call jf%get('top_k', req%top_k, found)
+    call jf%get('moe_buddies_substitute', req%moe_buddies_substitute, found)
+    call jf%get('moe_leverage_idle', req%moe_leverage_idle, found)
 
     ! Anthropic: system is top-level
     call jf%get('system', str_val, found)
