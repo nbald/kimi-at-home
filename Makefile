@@ -598,14 +598,14 @@ bench-dot: $(BUILDDIR)/bench_dot
 decode: $(BUILDDIR)/test_decode
 	$(OSHRUN) -np $(OSHRUN_NP) \
 	  --host $(CLUSTER_HOSTS) \
-	  --bind-to socket --map-by :OVERSUBSCRIBE \
+	  --bind-to none --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/test_decode \
 	  $(GGUF)
 
 bench-moe: $(BUILDDIR)/bench_moe
 	$(OSHRUN) -np $(OSHRUN_NP) \
 	  --host $(CLUSTER_HOSTS) \
-	  --bind-to socket --map-by :OVERSUBSCRIBE \
+	  --bind-to none --map-by :OVERSUBSCRIBE \
 	  $(BUILDDIR)/bench_moe
 
 # === Oracle ggml (CPU reference, upstream vierge) ===

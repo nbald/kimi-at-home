@@ -265,7 +265,7 @@ remote_script+=(
   "$(shell_join "$OSHRUN" -np "$N_PES" \
       --host "$CLUSTER_HOSTS" \
       --wdir "$remote_root" \
-      --bind-to socket --map-by :OVERSUBSCRIBE \
+      --bind-to none --map-by :OVERSUBSCRIBE \
       "$REMOTE_BUILDDIR/test_decode" "$GGUF" "${EXTRA_ARGS[@]}")"
 )
 
