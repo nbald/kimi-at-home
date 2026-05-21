@@ -425,6 +425,7 @@ contains
     logical :: have_header
 
     ws%w_id = me
+    call worker_pin_socket(me)
     ws%n_embd = n_embd
     ws%n_ff = n_ff
     ws%n_moe_layers = n_moe_layers
@@ -819,6 +820,69 @@ contains
     addr = transfer(base, addr) + int(layer_offset + within_layer, c_intptr_t)
     p = transfer(addr, p)
     call c_f_pointer(p, slice, [int(expert_bytes)])
+  end subroutine
+
+  subroutine worker_pin_socket(me)
+    use iso_c_binding, only: c_int, c_long, c_size_t
+    !$ use omp_lib, only: omp_get_max_threads, omp_set_num_threads
+    integer, intent(in) :: me
+    integer :: socket, cpu, pkg, first_sib, u, ios
+    integer :: n_total, n_physical
+    integer(c_long) :: mask(16)  ! 1024 bits
+    character(len=128) :: path, buf
+
+    interface
+      integer(c_int) function sched_setaffinity(pid, cpusetsize, mask) bind(C)
+        import :: c_int, c_size_t, c_long
+        integer(c_int), value :: pid
+        integer(c_size_t), value :: cpusetsize
+        integer(c_long), intent(in) :: mask(*)
+      end function
+    end interface
+
+    socket = mod(me - 1, 2)
+    mask = 0
+    n_total = 0
+    n_physical = 0
+
+    do cpu = 0, 1023
+      ! Check socket
+      write(path, '(a,i0,a)') &
+           '/sys/devices/system/cpu/cpu', cpu, '/topology/physical_package_id'
+      open(newunit=u, file=trim(path), status='old', action='read', iostat=ios)
+      if (ios /= 0) exit
+      read(u, *, iostat=ios) pkg
+      close(u)
+      if (pkg /= socket) cycle
+
+      ! This CPU is on our socket — add to affinity mask (physical + SMT)
+      mask(cpu / 64 + 1) = ior(mask(cpu / 64 + 1), ishft(1_c_long, mod(cpu, 64)))
+      n_total = n_total + 1
+
+      ! Check if this is a physical core (first in siblings list)
+      write(path, '(a,i0,a)') &
+           '/sys/devices/system/cpu/cpu', cpu, '/topology/thread_siblings_list'
+      open(newunit=u, file=trim(path), status='old', action='read', iostat=ios)
+      if (ios /= 0) cycle
+      read(u, '(a)', iostat=ios) buf
+      close(u)
+      read(buf, *, iostat=ios) first_sib
+      if (first_sib == cpu) n_physical = n_physical + 1
+    end do
+
+    if (n_total > 0) then
+      ios = sched_setaffinity(0, int(size(mask) * 8, c_size_t), mask)
+      if (ios == 0) then
+        !$ call omp_set_num_threads(n_physical)
+        write(*, '(a,i0,a,i0,a,i0,a,i0,a)', advance='no') &
+             '  PE ', me, ': socket ', socket, &
+             ' (', n_physical, ' cores, ', n_total, ' hw threads)'
+        !$ write(*, '(a,i0,a)', advance='no') ' omp_max=', omp_get_max_threads(), ','
+        write(*, '(a)') ''
+      else
+        write(*, '(a,i0,a)') '  PE ', me, ': pin failed (non-fatal)'
+      end if
+    end if
   end subroutine
 
 end module worker
