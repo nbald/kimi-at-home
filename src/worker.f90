@@ -746,6 +746,8 @@ contains
         partial = 0.0_real32
 
         if (ns > 0) then
+          call ensure_bufs(ws%n_embd, ws%n_ff)
+          call q8_0_quantize_row(disp%req_act, ws%n_embd, buf_q8e, buf_sce)
           do k = 1, ns
             lid = disp%req_ids(k)
             offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
@@ -759,7 +761,8 @@ contains
                  ws%down_exp_bytes, d_slice)
 
             call worker_swiglu_expert(g_slice, u_slice, d_slice, &
-                 disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM)
+                 disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM, &
+                 pre_quantized=.true.)
             do il = 1, ws%n_embd
               partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
             end do
