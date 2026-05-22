@@ -738,8 +738,9 @@ contains
         end block
 
         resp_off = (ws%w_id - 1) * (ws%n_embd * ntok) + 1
-        call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd * ntok - 1), &
-             batch_out(1:ws%n_embd * ntok), int(ws%n_embd * ntok, c_size_t), 0_c_int)
+        call shmem_putmem_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd * ntok - 1), &
+             batch_out(1:ws%n_embd * ntok), &
+             int(ws%n_embd * ntok, c_size_t) * 4_c_size_t, 0_c_int)
       else
         ! --- Single-token path (unchanged) ---
         ns = disp%req_nsel(1)
@@ -770,8 +771,8 @@ contains
         end if
 
         resp_off = (ws%w_id - 1) * ws%n_embd + 1
-        call shmem_float_put_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
-             partial, int(ws%n_embd, c_size_t), 0_c_int)
+        call shmem_putmem_nbi(disp%resp_out(resp_off:resp_off + ws%n_embd - 1), &
+             partial, int(ws%n_embd, c_size_t) * 4_c_size_t, 0_c_int)
       end if
 
       fbuf(1) = request_id
