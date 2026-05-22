@@ -343,3 +343,18 @@ Append-only notes for the `ref_078` optimization effort.
 - Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
 - Notes: among the tested caps 18, 19, 20, 21, and 22, 21 is the fastest on this serial prompt; this remains an exact scheduling change inside the existing worker path.
 - Outcome: commit this attempt.
+
+## 2026-05-22 05:33 CEST - Attempt 22: add barrier between gate and up projections
+
+- Change: replaced the `!$omp end do nowait` between the Q4 worker `gate` projection and `up` projection with `!$omp end do`, forcing all threads to finish the first memory stream before starting the second.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt22_gate_up_barrier_ref078_serial_20260522_051537.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=21`.
+- Speed gate vs current committed best: PASS, `4 tokens in 317.7 ms`, `12.6 tok/s`, faster than the best `319.9 ms`.
+- Quick quality gate: PASS with `TEST_DECODE=/home/nicolas/kimi-engine/build/serial_wrapper python3 -u tests/test_logprobs.py --quick`.
+- Quick quality log: `build/opt_logs/kimi_attempt22_test_logprobs_quick_serial_20260522_051652.log`
+- Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
+- Notes: the worker kernel is memory-stream dominated, and avoiding overlapping gate/up row streams appears to reduce contention slightly; the change is exact and local to the existing OpenMP schedule.
+- Outcome: commit this attempt.

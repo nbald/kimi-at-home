@@ -272,7 +272,7 @@ contains
           transfer(base_g + int(row, c_intptr_t) * int(rb_gu, c_intptr_t), qs_p), &
           qs_p, sc_p, nb_gu)
       end do
-      !$omp end do nowait
+      !$omp end do
       !$omp do schedule(static)
       do row = 0, n_ff - 1
         buf_up(row + 1) = c_q4_0_dot_avx2( &
