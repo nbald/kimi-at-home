@@ -876,7 +876,7 @@ contains
     if (n_total > 0) then
       ios = sched_setaffinity(0, int(size(mask) * 8, c_size_t), mask)
       if (ios == 0) then
-        !$ call omp_set_num_threads(min(20, n_physical))
+        !$ call omp_set_num_threads(min(21, n_physical))
         write(*, '(a,i0,a,i0,a,i0,a,i0,a)', advance='no') &
              '  PE ', me, ': socket ', socket, &
              ' (', n_physical, ' cores, ', n_total, ' hw threads)'

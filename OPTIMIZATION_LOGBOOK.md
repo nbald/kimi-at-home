@@ -289,3 +289,57 @@ Append-only notes for the `ref_078` optimization effort.
 - Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
 - Notes: this is a scheduling/runtime tuning change within the existing worker path; no quantization, routing, or expert approximation changed.
 - Outcome: commit this attempt.
+
+## 2026-05-22 04:52 CEST - Attempt 18: cap worker OpenMP threads at 18
+
+- Change: changed `worker_pin_socket` to call `omp_set_num_threads(min(18, n_physical))`, testing whether a lower worker thread count reduced socket contention further than the validated 20-thread cap.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt18_omp18_ref078_serial_20260522_045044.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=18`.
+- Speed gate vs current committed best: FAIL, `4 tokens in 325.7 ms`, `12.3 tok/s`, slower than the best `322.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: 18 threads under-parallelizes the worker path on this prompt compared with the validated 20-thread cap.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 17 state; no commit.
+
+## 2026-05-22 04:53 CEST - Attempt 19: cap worker OpenMP threads at 22
+
+- Change: changed `worker_pin_socket` to call `omp_set_num_threads(min(22, n_physical))`, testing whether restoring some parallelism above the validated 20-thread cap improved worker compute time.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt19_omp22_ref078_serial_20260522_045219.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=22`.
+- Speed gate vs current committed best: FAIL, `4 tokens in 335.1 ms`, `11.9 tok/s`, slower than the best `322.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: 22 threads reintroduces enough socket contention to be much worse than the validated 20-thread cap.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 17 state; no commit.
+
+## 2026-05-22 04:56 CEST - Attempt 20: cap worker OpenMP threads at 19
+
+- Change: changed `worker_pin_socket` to call `omp_set_num_threads(min(19, n_physical))`, testing the integer point between the failed 18-thread cap and the validated 20-thread cap.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt20_omp19_ref078_serial_20260522_045504.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=19`.
+- Speed gate vs current committed best: FAIL, `4 tokens in 327.1 ms`, `12.2 tok/s`, slower than the best `322.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: 19 threads still underperforms the validated 20-thread cap, so the local optimum on this prompt remains 20 among 18, 19, 20, and 22.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 17 state; no commit.
+
+## 2026-05-22 05:14 CEST - Attempt 21: cap worker OpenMP threads at 21
+
+- Change: changed `worker_pin_socket` to call `omp_set_num_threads(min(21, n_physical))`, testing the remaining integer point between the validated 20-thread cap and the failed 22-thread cap.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt21_omp21_ref078_serial_20260522_045638.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=21`.
+- Speed gate vs current committed best: PASS, `4 tokens in 319.9 ms`, `12.5 tok/s`, faster than the best `322.7 ms`.
+- Quick quality gate: PASS with `TEST_DECODE=/home/nicolas/kimi-engine/build/serial_wrapper python3 -u tests/test_logprobs.py --quick`.
+- Quick quality log: `build/opt_logs/kimi_attempt21_test_logprobs_quick_serial_20260522_045754.log`
+- Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
+- Notes: among the tested caps 18, 19, 20, 21, and 22, 21 is the fastest on this serial prompt; this remains an exact scheduling change inside the existing worker path.
+- Outcome: commit this attempt.
