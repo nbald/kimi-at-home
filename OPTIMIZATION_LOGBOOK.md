@@ -248,3 +248,44 @@ Append-only notes for the `ref_078` optimization effort.
 - Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
 - Notes: this is a small exact kernel cleanup, not a quantization change or a new subsystem.
 - Outcome: commit this attempt.
+
+## 2026-05-22 04:26 CEST - Attempt 15: remove ASM vzeroupper
+
+- Change: removed `vzeroupper` at return from the existing AVX2 Q4_0xQ8_0 and Q8_0xQ8_0 dot kernels, testing whether repeated row-level AVX cleanup was costing more than any caller transition penalty.
+- Files changed during attempt: `src/quant_avx2.S`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt15_no_vzeroupper_ref078_serial_20260522_042532.log`
+- Ref_078 quality: PASS, inference complete.
+- Speed gate vs current committed best: FAIL, `4 tokens in 335.6 ms`, `11.9 tok/s`, below `12.3 tok/s`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: keeping `vzeroupper` is faster here; removing it likely triggers AVX/SSE transition penalties in the caller path.
+- Outcome: reverted `src/quant_avx2.S` to the committed Attempt 14 state; no commit.
+
+## 2026-05-22 04:28 CEST - Attempt 16: farther ASM prefetch
+
+- Change: added farther manual prefetches to the existing AVX2 dot kernels: `prefetcht0 288(%rdi)` for Q4_0 blocks and `prefetcht0 544(%rdi)` for Q8_0 blocks.
+- Files changed during attempt: `src/quant_avx2.S`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt16_far_prefetch_ref078_serial_20260522_042721.log`
+- Ref_078 quality: PASS, inference complete.
+- Speed gate vs current committed best: FAIL, `4 tokens in 329.2 ms`, `12.2 tok/s`, slower than the best `324.3 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: prefetching farther ahead is better than the original near prefetch in some runs, but still worse than letting hardware prefetch handle the sequential stream.
+- Outcome: reverted `src/quant_avx2.S` to the committed Attempt 14 state; no commit.
+
+## 2026-05-22 04:49 CEST - Attempt 17: cap worker OpenMP threads at 20
+
+- Change: changed `worker_pin_socket` to call `omp_set_num_threads(min(20, n_physical))`, keeping one worker per socket but leaving four physical cores per socket unused to reduce worker-side contention.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt17_omp20_ref078_serial_20260522_043131.log`
+- Ref_078 quality: PASS, inference complete; worker logs confirmed `omp_max=20`.
+- Speed gate vs current committed best: PASS, `4 tokens in 322.7 ms`, `12.4 tok/s`, faster than the best `324.3 ms`.
+- Quick quality gate: PASS with `TEST_DECODE=/home/nicolas/kimi-engine/build/serial_wrapper python3 -u tests/test_logprobs.py --quick`.
+- Quick quality log: `build/opt_logs/kimi_attempt17_test_logprobs_quick_serial_20260522_043245.log`
+- Quick aggregate: `34` prompts, argmax median `100%`, mean `97%`, min `80%`; delta mean median `0.051`, p90 `0.131`, p99 `0.316`; delta max median `0.134`, p90 `0.515`, p99 `1.325`; worst rank median `1`, p90 `2`, p99 `8`.
+- Notes: this is a scheduling/runtime tuning change within the existing worker path; no quantization, routing, or expert approximation changed.
+- Outcome: commit this attempt.
