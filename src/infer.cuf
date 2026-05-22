@@ -6,8 +6,8 @@ module infer
   use attention
   use logits, only: logits_sample_scratch_t, logits_sample_alloc, &
                     logits_sample_free, logits_sample_gpu, LOGITS_TOPK_MAX
-  use gpu_gemv_q8, only: q8_gemv, q8_1_quant_k, q8_0_q8_1_gemv_k, &
-                          QK, BB1, NWARPS, WS
+  use gpu_gemv_q8, only: q8_gemv, q8_0_quant_k, q8_1_quant_k, &
+                          q8_0_q8_1_gemv_k, QK, BB0, BB1, NWARPS, WS
   use sampling, only: sampling_params_t, sample_token
   use buddy, only: buddy_table_t, buddy_stats_t
   implicit none
@@ -37,6 +37,7 @@ module infer
     real(4), device, allocatable :: d_router_scores(:)
     real(4), device, allocatable :: d_router_biased(:)
     real(4), device, allocatable :: d_norm_buf(:)
+    integer(1), device, allocatable :: d_dispatch_q8(:)
     integer, device, allocatable :: d_sel_ids(:)
     real(4), device, allocatable :: d_sel_wts(:)
     real(4), device, allocatable :: d_worker_buf(:)
@@ -57,6 +58,7 @@ module infer
     integer, allocatable :: sel_ids(:), w_nsel(:), w_lids(:,:)
     real(real32), allocatable :: sel_wts(:), w_wts(:,:)
     real(real32), allocatable :: h_norm(:)
+    integer(1), allocatable :: h_dispatch_q8(:)
     ! Dimensions
     integer :: n_layers = 0
     integer :: n_embd   = 0
@@ -190,6 +192,7 @@ contains
     if (allocated(eng%d_router_scores)) deallocate(eng%d_router_scores)
     if (allocated(eng%d_router_biased)) deallocate(eng%d_router_biased)
     if (allocated(eng%d_norm_buf))      deallocate(eng%d_norm_buf)
+    if (allocated(eng%d_dispatch_q8))   deallocate(eng%d_dispatch_q8)
     if (allocated(eng%d_sel_ids))       deallocate(eng%d_sel_ids)
     if (allocated(eng%d_sel_wts))       deallocate(eng%d_sel_wts)
     if (allocated(eng%d_worker_buf))    deallocate(eng%d_worker_buf)
@@ -217,6 +220,7 @@ contains
     if (allocated(eng%w_lids))  deallocate(eng%w_lids)
     if (allocated(eng%w_wts))   deallocate(eng%w_wts)
     if (allocated(eng%h_norm))  deallocate(eng%h_norm)
+    if (allocated(eng%h_dispatch_q8)) deallocate(eng%h_dispatch_q8)
     ! KV caches
     if (allocated(eng%kv_caches)) then
       do il = 1, size(eng%kv_caches)
@@ -557,6 +561,7 @@ contains
     allocate(eng%d_exp_probs(n_expert * n_moe_layers)); eng%d_exp_probs = lep
     allocate(eng%d_router_logits(n_expert), eng%d_router_scores(n_expert), eng%d_router_biased(n_expert))
     allocate(eng%d_norm_buf(eng%n_embd), eng%d_sel_ids(n_used), eng%d_sel_wts(n_used))
+    allocate(eng%d_dispatch_q8(eng%nb_embd * BB0))
     eng%d_sel_ids = 0; eng%d_sel_wts = 0.0
     allocate(eng%d_worker_buf(eng%n_embd * n_workers))
 
@@ -593,6 +598,7 @@ contains
     if (.not. allocated(eng%h_router_scores)) allocate(eng%h_router_scores(n_expert))
     allocate(eng%w_nsel(n_workers), eng%w_lids(n_used, n_workers), eng%w_wts(n_used, n_workers))
     allocate(eng%h_norm(eng%n_embd))
+    allocate(eng%h_dispatch_q8(eng%nb_embd * BB0))
 
     eng%moe_loaded = .true.
   end subroutine
@@ -672,11 +678,17 @@ contains
     type(dispatch_t), intent(inout) :: disp
     type(moe_config_t), intent(in) :: moe_cfg
     integer, intent(in) :: il
-    integer :: k
+    integer :: k, q8_act_n
 
     eng%sel_ids(1:eng%n_used) = eng%d_sel_ids(1:eng%n_used)
     eng%sel_wts(1:eng%n_used) = eng%d_sel_wts(1:eng%n_used)
-    eng%h_norm(1:eng%n_embd) = eng%d_norm_buf(1:eng%n_embd)
+    q8_act_n = BB0 * eng%nb_embd
+    call q8_0_quant_k<<<eng%nb_embd,32,0,eng%stream>>>( &
+         eng%d_norm_buf, eng%d_dispatch_q8, eng%nb_embd)
+    call cuda_check_last('engine_dispatch_moe_layer q8 quant launch')
+    call cuda_check(cudaStreamSynchronize(eng%stream), &
+         'engine_dispatch_moe_layer q8 quant sync')
+    eng%h_dispatch_q8(1:q8_act_n) = eng%d_dispatch_q8(1:q8_act_n)
     if (eng%route_csv_unit /= -1) then
       eng%h_router_scores(1:eng%n_expert) = eng%d_router_scores(1:eng%n_expert)
       write(eng%route_csv_unit, '(*(g0,:,","))') &
@@ -696,7 +708,8 @@ contains
       call moe_partition_routes(moe_cfg, eng%sel_ids, eng%sel_wts, eng%n_used, &
            eng%n_expert, eng%n_workers, eng%w_nsel, eng%w_lids, eng%w_wts)
     end if
-    call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il)
+    call dispatch_send(disp, eng%h_norm, eng%w_nsel, eng%w_lids, eng%w_wts, il, &
+         eng%h_dispatch_q8, int(q8_act_n, c_size_t))
     call dispatch_wait(disp)
   end subroutine
 
@@ -735,7 +748,6 @@ contains
     use dispatch, only: dispatch_t, dispatch_send_batch, dispatch_wait
     use moe, only: moe_config_t
     use gpu_launch, only: gpu_launch_gemv_s
-    use gpu_gemv_q8, only: q8_0_quant_k, BB0
     use cublas_v2
     use merge_cpu, only: merge_worker_responses
     type(engine_t), intent(inout) :: eng

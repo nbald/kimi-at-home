@@ -748,7 +748,15 @@ contains
 
         if (ns > 0) then
           call ensure_bufs(ws%n_embd, ws%n_ff)
-          call q8_0_quantize_row(disp%req_act, ws%n_embd, buf_q8e, buf_sce)
+          if (ntok == -1) then
+            block
+              integer(1), pointer :: act_bytes(:)
+              call c_f_pointer(disp%act_cp, act_bytes, [34 * (ws%n_embd / 32)])
+              call q8_0_unpack_to_bufs(act_bytes, 1, ws%n_embd)
+            end block
+          else
+            call q8_0_quantize_row(disp%req_act, ws%n_embd, buf_q8e, buf_sce)
+          end if
           do k = 1, ns
             lid = disp%req_ids(k)
             offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes

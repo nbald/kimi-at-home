@@ -224,24 +224,40 @@ contains
     end if
   end subroutine
 
-  subroutine dispatch_send(d, h_norm, w_nsel, w_lids, w_wts, layer_id)
+  subroutine dispatch_send(d, h_norm, w_nsel, w_lids, w_wts, layer_id, &
+       h_act_q8, act_bytes)
     type(dispatch_t), intent(inout) :: d
     real(real32), intent(in) :: h_norm(:)
     integer, intent(in) :: w_nsel(:), w_lids(:,:), layer_id
     real(real32), intent(in) :: w_wts(:,:)
+    integer(1), intent(in), optional :: h_act_q8(*)
+    integer(c_size_t), intent(in), optional :: act_bytes
     integer(c_int) :: fbuf(1), nsel_buf(1), layer_buf(1), ntok_buf(1)
     integer :: ww
+    logical :: q8_mode
 
     d%global_layer = d%global_layer + 1
     d%n_active = 0
     d%active_workers = 0
-    ntok_buf(1) = 1
+    q8_mode = present(h_act_q8)
+    if (q8_mode .neqv. present(act_bytes)) then
+      error stop 'dispatch_send: q8 activation arguments must be provided together'
+    end if
+    if (q8_mode) then
+      ntok_buf(1) = -1
+    else
+      ntok_buf(1) = 1
+    end if
     do ww = 1, d%n_workers
       if (w_nsel(ww) > 0) then
         d%n_active = d%n_active + 1
         d%active_workers(d%n_active) = ww
-        call shmem_float_put_nbi(d%req_act, h_norm, &
-             int(d%n_embd, c_size_t), int(ww, c_int))
+        if (q8_mode) then
+          call shmem_putmem_nbi(d%req_act, h_act_q8, act_bytes, int(ww, c_int))
+        else
+          call shmem_float_put_nbi(d%req_act, h_norm, &
+               int(d%n_embd, c_size_t), int(ww, c_int))
+        end if
         nsel_buf(1) = w_nsel(ww)
         call shmem_int_put(d%req_nsel, nsel_buf, 1_c_size_t, int(ww, c_int))
         call shmem_int_put_nbi(d%req_ids, w_lids(1:d%n_used, ww), &
