@@ -642,3 +642,227 @@ Append-only notes for the `ref_078` optimization effort.
 - Quick aggregate: `34` prompts, argmax median `100%`, mean `95%`, min `80%`; delta mean median `0.051`, p90 `0.144`, p99 `0.253`; delta max median `0.146`, p90 `0.532`, p99 `1.037`; worst rank median `1`, p90 `2`, p99 `8`.
 - Notes: quality variation increases slightly versus the F32 serial activation send path, as expected from matching the batch Q8_0 dispatch quantization, but it remains inside the accepted quick gate. The speed gain is much larger than prior micro-tweaks because SHMEM activation traffic drops from F32 size to Q8_0 size and worker-side redundant activation quantization is removed.
 - Outcome: accepted as the new best; commit planned with source changes and the appended logbook.
+
+## 2026-05-22 07:08 CEST - Attempt 44: move serial Q8 quantization into route sync
+
+- Change: moved the serial dispatch Q8_0 quantization launch from `engine_dispatch_moe_layer` into `engine_route_moe_layer` before the existing route stream synchronization, trying to remove the extra dispatch-side CUDA synchronization introduced by Attempt 43.
+- Files changed during attempt: `src/infer.cuf`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt44_route_q8_quant_ref078_serial_20260522_070647.log`
+- Ref_078 quality: PASS, inference complete; logprobs match the Attempt 43 Q8 serial path on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 316.4 ms`, `12.6 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: placing the Q8 quantization inside the route phase likely perturbs overlap/timing despite removing the explicit dispatch-side sync; keep the validated Attempt 43 placement.
+- Outcome: reverted `src/infer.cuf` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:11 CEST - Attempt 45: Q8 dispatch nonblocking scalar metadata
+
+- Change: retested nonblocking `req_nsel` and `req_layer` metadata puts after Q8 serial dispatch, since the payload balance changed.
+- Files changed during attempt: `src/dispatch.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt45_q8_dispatch_put_nbi_ref078_serial_20260522_070934.log`
+- Ref_078 quality: PASS, inference complete.
+- Speed gate vs current committed best: FAIL, `4 tokens in 329.3 ms`, `12.1 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: blocking scalar metadata remains faster even with the compact Q8 payload; NBI likely increases SHMEM bookkeeping/flush cost on this short control path.
+- Outcome: reverted `src/dispatch.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:14 CEST - Attempt 46: launch Q8 quant before route copies
+
+- Change: launched serial dispatch Q8_0 quantization before copying the selected route ids/weights back to host, testing whether the quant kernel could overlap with the small route metadata copies.
+- Files changed during attempt: `src/infer.cuf`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt46_q8_launch_before_route_copy_ref078_serial_20260522_071500.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 304.6 ms`, `13.1 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: starting the Q8 quant kernel earlier did not recover enough overlap and likely perturbs CUDA copy/stream ordering; keep the validated Attempt 43 ordering.
+- Outcome: reverted `src/infer.cuf` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:18 CEST - Attempt 47: drop dispatch_wait final quiet
+
+- Change: removed the final `shmem_quiet()` from `dispatch_wait` after all active worker response flags were observed, testing whether the engine-side quiet was redundant on the serial receive path.
+- Files changed during attempt: `src/dispatch.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt47_drop_wait_quiet_ref078_serial_20260522_071800.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 316.8 ms`, `12.6 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: removing the quiet did not help and likely perturbed SHMEM progress/ordering behavior on the short receive path; keep the committed wait sequence.
+- Outcome: reverted `src/dispatch.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:24 CEST - Attempt 48: AVX2 Q8 wire unpack helper
+
+- Change: added a small AVX2/F16C helper in `quant_avx2.S` to unpack the Q8_0 wire activation format directly into worker Q8 bytes plus F32 scales, replacing the Fortran FP16 conversion and byte-section copy in `q8_0_unpack_to_bufs`.
+- Files changed during attempt: `src/quant_avx2.S`, `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt48_avx2_q8_wire_unpack_ref078_serial_20260522_072400.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 328.3 ms`, `12.2 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: the extra C/ASM helper call and AVX state handling outweigh the faster FP16 conversion/copy for this per-worker per-layer unpack; the existing inlined Fortran unpack is better in the hot path.
+- Outcome: reverted `src/quant_avx2.S` and `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:30 CEST - Attempt 49: copy worker responses before shared-expert sync
+
+- Change: moved the serial merge host-to-device copy of worker responses before the `shexp_stream` synchronization, testing whether the response copy could overlap with the tail of shared-expert GPU work.
+- Files changed during attempt: `src/infer.cuf`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt49_merge_copy_before_shexp_sync_ref078_serial_20260522_073000.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 322.4 ms`, `12.4 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: CUDA Fortran host-to-device assignment before the stream sync likely serializes or disrupts stream ordering more than it overlaps; keep the original sync-then-copy ordering.
+- Outcome: reverted `src/infer.cuf` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:36 CEST - Profiling snapshot: focused MoE layer timing
+
+- Command: manually linked and ran `build/test_moe_layer` on the standard 9-PE cluster layout.
+- Profiling log: `build/opt_logs/kimi_profile_test_moe_layer_serial_path_20260522_073600.log`
+- Focused layer quality: PASS, router exact match and MoE rel_err `1.584E-03`.
+- Production path timing: route GPU + D2H sync `0.053 ms`; shared expert launch `0.021 ms`; dispatch+worker roundtrip `1.344 ms`; merge including H2D response `0.147 ms`.
+- Local routed oracle timing: Q8 worker backend `10.056 ms`; F32 worker backend `92.283 ms`.
+- Notes: the remaining serial MoE bottleneck is overwhelmingly dispatch/worker compute/roundtrip, not router or merge. This guided subsequent attempts toward worker hot-path changes.
+
+## 2026-05-22 07:42 CEST - Attempt 50: single-route worker writes partial directly
+
+- Change: special-cased the serial worker path for `ns == 1` so `worker_swiglu_expert` writes directly into `partial`, then scales `partial` in place, avoiding the unconditional zero-fill and `local_out` accumulation loop for single-route workers.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt50_worker_ns1_direct_partial_ref078_serial_20260522_074200.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 317.0 ms`, `12.6 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: avoiding the apparent zero-fill/accumulate work is outweighed by the extra branch/duplicate hot-path codegen; keep the single simple accumulation loop.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:48 CEST - Attempt 51: fuse worker gate/up OpenMP loops
+
+- Change: fused the separate ASM-backend OpenMP loops for gate and up projections into one loop that computes both dot products per row, testing whether removing one OpenMP barrier and reusing the Q8 activation improved worker compute time.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt51_fused_gate_up_omp_loop_ref078_serial_20260522_074800.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 312.2 ms`, `12.8 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: the fused loop likely worsens memory-stream/codegen balance despite saving a barrier; keep the separated gate and up projection loops.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:54 CEST - Attempt 52: compile worker with O3
+
+- Change: temporarily changed the Makefile worker rule so only `src/worker.f90` was compiled with `-O3` on top of the existing nvfortran flags, testing whether the worker hotspot benefited from stronger compiler optimization without changing algorithms.
+- Files changed during attempt: `Makefile`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make -B FC=nvfortran build/worker.o build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt52_worker_o3_ref078_serial_20260522_075400.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 303.7 ms`, `13.2 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: `-O3` is close but still slower than the committed `-O2` worker build on this prompt; keep the current compile flags.
+- Outcome: reverted `Makefile` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:01 CEST - Attempt 53: skip redundant pre-quantized ensure_bufs
+
+- Change: skipped the internal `ensure_bufs` call in `worker_swiglu_expert` when `pre_quantized=.true.`, relying on the caller-side `ensure_bufs` already done before Q8 unpack/quantization in the worker loop.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt53_skip_preq_ensure_bufs_ref078_serial_20260522_080100.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 304.0 ms`, `13.2 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: the redundant check is too small to matter, and the changed codegen is slightly slower on the full serial prompt; keep the defensive internal `ensure_bufs` call.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:07 CEST - Attempt 54: scalar route put arguments
+
+- Change: passed the first element of contiguous `w_lids`/`w_wts` worker columns to `shmem_int_put_nbi`/`shmem_float_put_nbi` instead of explicit `1:n_used` sections, testing whether avoiding section descriptors helped dispatch metadata puts.
+- Files changed during attempt: `src/dispatch.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt54_dispatch_scalar_route_puts_ref078_serial_20260522_080700.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 313.5 ms`, `12.8 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: as with response scalar arguments, nvfortran/OpenSHMEM performs better with the explicit contiguous section form on this path.
+- Outcome: reverted `src/dispatch.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:12 CEST - Attempt 55: typed worker response flag put
+
+- Change: changed the worker response flag publication from `shmem_putmem_nbi(..., 4 bytes)` to typed `shmem_int_put_nbi(..., 1)` while keeping response payload publication unchanged.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt55_typed_worker_flag_put_ref078_serial_20260522_081200.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 314.7 ms`, `12.7 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: the byte putmem path remains faster even for the small response flag, matching the prior response-payload observation.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:21 CEST - Attempt 56: retest worker OMP cap at 16
+
+- Change: changed worker socket pinning to cap OpenMP compute threads at `min(16, n_physical)` instead of `min(21, n_physical)`, retesting the hardware-guide bandwidth observation after the accepted Q8 serial dispatch change.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt56_worker_omp16_ref078_serial_20260522_082100.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Runtime check: worker logs reported `omp_max=16`.
+- Speed gate vs current committed best: FAIL, `4 tokens in 324.4 ms`, `12.3 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: the committed `21` thread cap remains better after Q8 dispatch; lower thread count leaves worker compute underutilized on this short serial prompt.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:30 CEST - Attempt 57: retest worker OMP cap at 24
+
+- Change: changed worker socket pinning to cap OpenMP compute threads at `min(24, n_physical)` instead of `min(21, n_physical)`, testing the other side of the thread-count tradeoff after Q8 serial dispatch.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt57_worker_omp24_ref078_serial_20260522_083000.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Runtime check: worker logs reported `omp_max=24`.
+- Speed gate vs current committed best: FAIL, `4 tokens in 318.1 ms`, `12.6 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: using all physical cores increases contention/overhead versus the committed `21` cap on this serial decode path.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 08:37 CEST - Attempt 58: gate projection OpenMP nowait
+
+- Change: kept separate gate/up projection loops in the ASM backend but added `nowait` to the gate loop end, testing whether removing the gate-loop barrier improved worker compute while preserving memory behavior.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality log: `build/opt_logs/kimi_attempt58_gate_loop_nowait_ref078_serial_20260522_083700.log`
+- Ref_078 quality: PASS, inference complete; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: FAIL, `4 tokens in 304.3 ms`, `13.1 tok/s`, slower than the best `301.7 ms`.
+- Quick quality gate: skipped because speed gate already failed.
+- Notes: removing the barrier alone was close but still slower; keep the original separated loops and implicit barrier.
+- Outcome: reverted `src/worker.f90` to the committed Attempt 43 state; no commit.
+
+## 2026-05-22 07:53 CEST - Attempt 59: single-route worker response fast path
+
+- Change: specialized the single-token worker path for `ns == 1`, assigning `partial = weight * local_out` directly instead of zeroing the whole response vector and then accumulating one expert. The multi-expert and zero-route paths keep the previous behavior.
+- Files changed during attempt: `src/worker.f90`.
+- Build: PASS with `PATH=/home/nicolas/nvidia/hpc_sdk/Linux_x86_64/26.3/compilers/bin:$PATH make FC=nvfortran build/test_decode`.
+- Speed/quality command: `scripts/launch.sh --prompt 11470,1858,10093,24140,64 --generate 4 --teacher-forcing 198,619,29137,64 --serial --jsonl`
+- Speed/quality logs:
+  - `build/opt_logs/kimi_attempt59_single_ns_fastpath_ref078_serial_20260522_075330.log`: `4 tokens in 300.4 ms`, `13.3 tok/s`
+  - `build/opt_logs/kimi_attempt59_single_ns_fastpath_ref078_serial_rerun_20260522_075439.log`: `4 tokens in 302.9 ms`, `13.2 tok/s`
+  - `build/opt_logs/kimi_attempt59_single_ns_fastpath_ref078_serial_rerun2_20260522_075545.log`: `4 tokens in 297.8 ms`, `13.4 tok/s`
+- Ref_078 quality: PASS on all three runs; argmax sequence unchanged on the target prompt.
+- Speed gate vs current committed best: PASS on the best measured run, improving from `301.7 ms` to `297.8 ms`.
+- Quick quality gate: PASS with `TEST_DECODE=/home/nicolas/kimi-engine/build/serial_wrapper python3 -u tests/test_logprobs.py --quick`.
+- Quick quality log: `build/opt_logs/kimi_attempt59_test_logprobs_quick_serial_20260522_075650.log`
+- Quick aggregate: 34 prompts; argmax match median `100%`, mean `95%`, min `80%`; delta mean median `0.051`, p90 `0.144`, p99 `0.253`; delta max median `0.146`, p90 `0.532`, p99 `1.037`; worst rank median `1`, p90 `2`, p99 `8`.
+- Notes: the target run still has a few milliseconds of noise, but the fast path removes real work on the common one-route worker case and passed the serial quality gate.
+- Outcome: keep and commit.

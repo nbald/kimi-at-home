@@ -742,9 +742,8 @@ contains
              batch_out(1:ws%n_embd * ntok), &
              int(ws%n_embd * ntok, c_size_t) * 4_c_size_t, 0_c_int)
       else
-        ! --- Single-token path (unchanged) ---
+        ! --- Single-token path ---
         ns = disp%req_nsel(1)
-        partial = 0.0_real32
 
         if (ns > 0) then
           call ensure_bufs(ws%n_embd, ws%n_ff)
@@ -757,8 +756,8 @@ contains
           else
             call q8_0_quantize_row(disp%req_act, ws%n_embd, buf_q8e, buf_sce)
           end if
-          do k = 1, ns
-            lid = disp%req_ids(k)
+          if (ns == 1) then
+            lid = disp%req_ids(1)
             offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
             call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
                  ws%gate_exp_bytes, g_slice)
@@ -773,9 +772,32 @@ contains
                  disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM, &
                  pre_quantized=.true.)
             do il = 1, ws%n_embd
-              partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
+              partial(il) = disp%req_wts(1) * local_out(il)
             end do
-          end do
+          else
+            partial = 0.0_real32
+            do k = 1, ns
+              lid = disp%req_ids(k)
+              offset = int(moe_layer - 1, int64) * ws%layer_gate_bytes
+              call get_slice_cp(ws%gate_cp, offset, lid, ws%n_total, &
+                   ws%gate_exp_bytes, g_slice)
+              offset = int(moe_layer - 1, int64) * ws%layer_up_bytes
+              call get_slice_cp(ws%up_cp, offset, lid, ws%n_total, &
+                   ws%up_exp_bytes, u_slice)
+              offset = int(moe_layer - 1, int64) * ws%layer_down_bytes
+              call get_slice_cp(ws%down_cp, offset, lid, ws%n_total, &
+                   ws%down_exp_bytes, d_slice)
+
+              call worker_swiglu_expert(g_slice, u_slice, d_slice, &
+                   disp%req_act, ws%n_embd, ws%n_ff, local_out, WORKER_BACKEND_ASM, &
+                   pre_quantized=.true.)
+              do il = 1, ws%n_embd
+                partial(il) = partial(il) + disp%req_wts(k) * local_out(il)
+              end do
+            end do
+          end if
+        else
+          partial = 0.0_real32
         end if
 
         resp_off = (ws%w_id - 1) * ws%n_embd + 1
