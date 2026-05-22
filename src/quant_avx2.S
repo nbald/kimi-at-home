@@ -39,9 +39,6 @@ q4_0_dot_q8_0_avx2:
 
     .p2align 4
 .Ldot_loop:
-    # Prefetch next Q4_0 block (18 bytes ahead) into L1
-    prefetcht0      18(%rdi)
-
     # --- Q4_0 scale: FP16 → FP32 via vcvtph2ps (F16C) ---
     movzwl          (%rdi), %r8d
     vmovd           %r8d, %xmm1
@@ -179,8 +176,6 @@ q8_0_dot_q8_0_avx2:
 
     .p2align 4
 .Lq8_loop:
-    prefetcht0      34(%rdi)
-
     # Weight scale: FP16 → FP32, multiply with activation scale
     movzwl          (%rdi), %r8d
     vmovd           %r8d, %xmm1
